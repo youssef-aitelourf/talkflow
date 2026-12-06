@@ -35,6 +35,9 @@ final class NativeKeyboardGridView: UIView {
     var onReturnTap: (() -> Void)?
     var onNextKeyboard: (() -> Void)?
     var onPageChange: ((KeyboardPage) -> Void)?
+    var onTrackpadStart: (() -> Void)?
+    var onTrackpadMove: ((Int) -> Void)?
+    var onTrackpadEnd: (() -> Void)?
 
     private(set) var layoutMode: KeyboardLayoutMode = .azerty
     private(set) var page: KeyboardPage = .letters
@@ -48,6 +51,11 @@ final class NativeKeyboardGridView: UIView {
     private var popupPool: [KeyPressPopupView] = []
     private var longPressTimers: [ObjectIdentifier: Timer] = [:]
     private var backspaceLongPressActive = false
+    private var pendingSpaceTouchID: ObjectIdentifier?
+    private var spaceBeganX: CGFloat = 0
+    private var trackpadTouchID: ObjectIdentifier?
+    private var trackpadLastX: CGFloat = 0
+    private var trackpadResidualX: CGFloat = 0
 
     /// Visual padding inside the edge-to-edge touch canvas so outer margins still capture touches (zero dead zones).
     var contentInsets: UIEdgeInsets = .zero {
@@ -370,12 +378,32 @@ final class NativeKeyboardGridView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Ignore stray touches while spacebar trackpad cursor mode is active
+        if trackpadTouchID != nil { return }
+
         for touch in touches {
             let pt = touch.location(in: self)
             guard let key = nearestKey(to: pt) else { continue }
             let tid = ObjectIdentifier(touch)
+
+            // Fast two-thumb roll-over: if user pressed Space and tapped next letter before lifting Space,
+            // flush Space immediately so typing order is 100% preserved with zero lag!
+            if key.action != .space, let pendingID = pendingSpaceTouchID {
+                flushPendingSpace(touchID: pendingID)
+            }
+
             activeTouches[tid] = key
             key.setHighlighted(true)
+
+            if key.action == .space {
+                pendingSpaceTouchID = tid
+                spaceBeganX = pt.x
+                trackpadLastX = pt.x
+                trackpadResidualX = 0
+                scheduleSpaceTrackpadTimer(touchID: tid)
+                continue
+            }
+
             // Show Apple-style magnified keycap preview BEFORE firing action (which may clear one-shot Shift)
             if case .character(let base) = key.action {
                 let displayChar = page == .letters
@@ -388,22 +416,62 @@ final class NativeKeyboardGridView: UIView {
         }
     }
 
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let tid = ObjectIdentifier(touch)
+            let pt = touch.location(in: self)
+
+            if trackpadTouchID == tid {
+                let dx = pt.x - trackpadLastX
+                trackpadLastX = pt.x
+                trackpadResidualX += dx
+
+                // Smooth Apple-like cursor scrubbing: ~9 pt/char normal, ~6 pt/char on swift drags
+                let stepWidth: CGFloat = abs(dx) > 14.0 ? 6.0 : 9.0
+                let steps = Int(trackpadResidualX / stepWidth)
+                if steps != 0 {
+                    trackpadResidualX -= CGFloat(steps) * stepWidth
+                    onTrackpadMove?(steps)
+                }
+            } else if pendingSpaceTouchID == tid {
+                trackpadLastX = pt.x
+                // Deliberate horizontal slide on Space (>22 pt) enters trackpad immediately
+                if abs(pt.x - spaceBeganX) >= 22.0 {
+                    activateTrackpadMode(for: tid, currentX: pt.x)
+                }
+            }
+        }
+    }
+
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            finishTouch(ObjectIdentifier(touch))
+            finishTouch(ObjectIdentifier(touch), cancelled: false)
         }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            finishTouch(ObjectIdentifier(touch))
+            finishTouch(ObjectIdentifier(touch), cancelled: true)
         }
     }
 
-    private func finishTouch(_ tid: ObjectIdentifier) {
+    private func finishTouch(_ tid: ObjectIdentifier, cancelled: Bool) {
         longPressTimers[tid]?.invalidate()
         longPressTimers[tid] = nil
         dismissKeyPopup(for: tid, immediate: false)
+
+        if trackpadTouchID == tid {
+            trackpadTouchID = nil
+            trackpadResidualX = 0
+            setTrackpadVisualMode(false)
+            onTrackpadEnd?()
+        } else if pendingSpaceTouchID == tid {
+            pendingSpaceTouchID = nil
+            if !cancelled {
+                onSpaceTap?()
+            }
+        }
+
         if let key = activeTouches.removeValue(forKey: tid) {
             if !activeTouches.values.contains(where: { $0 === key }) {
                 key.setHighlighted(false)
@@ -420,6 +488,13 @@ final class NativeKeyboardGridView: UIView {
             timer.invalidate()
         }
         longPressTimers.removeAll()
+        pendingSpaceTouchID = nil
+        if trackpadTouchID != nil {
+            trackpadTouchID = nil
+            trackpadResidualX = 0
+            setTrackpadVisualMode(false)
+            onTrackpadEnd?()
+        }
         for tid in Array(activePopups.keys) {
             dismissKeyPopup(for: tid, immediate: true)
         }
@@ -430,6 +505,44 @@ final class NativeKeyboardGridView: UIView {
         if backspaceLongPressActive {
             backspaceLongPressActive = false
             onBackspaceHoldEnd?()
+        }
+    }
+
+    private func scheduleSpaceTrackpadTimer(touchID: ObjectIdentifier) {
+        longPressTimers[touchID]?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingSpaceTouchID == touchID else { return }
+                self.activateTrackpadMode(for: touchID, currentX: self.trackpadLastX)
+            }
+        }
+        longPressTimers[touchID] = timer
+    }
+
+    private func activateTrackpadMode(for touchID: ObjectIdentifier, currentX: CGFloat) {
+        longPressTimers[touchID]?.invalidate()
+        longPressTimers[touchID] = nil
+        pendingSpaceTouchID = nil
+        trackpadTouchID = touchID
+        trackpadLastX = currentX
+        trackpadResidualX = 0
+        setTrackpadVisualMode(true)
+        onTrackpadStart?()
+    }
+
+    private func flushPendingSpace(touchID: ObjectIdentifier) {
+        longPressTimers[touchID]?.invalidate()
+        longPressTimers[touchID] = nil
+        pendingSpaceTouchID = nil
+        onSpaceTap?()
+    }
+
+    private func setTrackpadVisualMode(_ active: Bool) {
+        let targetAlpha: CGFloat = active ? 0.14 : 1.0
+        UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            for key in self.allKeys {
+                key.setContentAlpha(targetAlpha)
+            }
         }
     }
 
@@ -755,6 +868,11 @@ final class KeyCapView: UIView {
         if imageView.isHidden { imageView.isHidden = false }
         imageView.image = UIImage(systemName: name, withConfiguration: config)
         imageView.tintColor = fgColor
+    }
+
+    func setContentAlpha(_ alpha: CGFloat) {
+        label.alpha = alpha
+        imageView.alpha = alpha
     }
 }
 
