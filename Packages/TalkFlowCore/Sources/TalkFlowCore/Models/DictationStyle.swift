@@ -49,6 +49,7 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
 
     public func buildSystemPrompt(
         customDictionary: [String] = [],
+        snippets: [VoiceSnippet] = [],
         customInstructions: String = ""
     ) -> String {
         var sections: [String] = [
@@ -76,6 +77,22 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
                 """
                 CUSTOM DICTIONARY (use exact spelling/casing when these terms, names, or products are spoken):
                 \(cleanedTerms.joined(separator: ", "))
+                """
+            )
+        }
+
+        let activeSnippets = snippets.filter {
+            !$0.trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.expansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if !activeSnippets.isEmpty {
+            let lines = activeSnippets.map { snippet in
+                "- When the speaker says \"\(snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines))\", expand it exactly to: \(snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines))"
+            }
+            sections.append(
+                """
+                VOICE SNIPPETS (replace trigger phrases with their exact expansion):
+                \(lines.joined(separator: "\n"))
                 """
             )
         }

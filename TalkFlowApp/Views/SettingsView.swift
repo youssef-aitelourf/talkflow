@@ -7,7 +7,9 @@ struct SettingsView: View {
 
     @State private var apiKeyDraft: String = ""
     @State private var modelDraft: String = ""
-    @State private var dictionaryDraft: String = ""
+    @State private var newWordDraft: String = ""
+    @State private var newSnippetTrigger: String = ""
+    @State private var newSnippetExpansion: String = ""
     @State private var keychainFeedback: String?
 
     var body: some View {
@@ -17,7 +19,9 @@ struct SettingsView: View {
                 providerSection
                 apiKeySection
                 modelSection
-                styleAndDictionarySection
+                styleSection
+                dictionarySection
+                snippetsSection
                 behaviorSection
             }
             .navigationTitle("Réglages")
@@ -32,7 +36,6 @@ struct SettingsView: View {
             }
             .onAppear {
                 syncDraftsForCurrentProvider()
-                dictionaryDraft = viewModel.settings.customDictionary.joined(separator: ", ")
             }
             .onChange(of: viewModel.settings.provider) { _, _ in
                 syncDraftsForCurrentProvider()
@@ -44,6 +47,13 @@ struct SettingsView: View {
 
     private var keyboardSetupSection: some View {
         Section {
+            Picker("Disposition du clavier", selection: $viewModel.settings.keyboardLayout) {
+                ForEach(KeyboardLayoutMode.allCases) { layout in
+                    Text(layout.displayName).tag(layout)
+                }
+            }
+            .pickerStyle(.segmented)
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("1. Ouvre Réglages iOS → Général → Clavier → Claviers → Ajouter un clavier → TalkFlow.")
                 Text("2. Appuie sur TalkFlow puis active « Autoriser l'accès complet » (indispensable pour lancer la dictée et insérer le texte).")
@@ -216,7 +226,7 @@ struct SettingsView: View {
         }
     }
 
-    private var styleAndDictionarySection: some View {
+    private var styleSection: some View {
         Section {
             Picker("Style par défaut", selection: $viewModel.settings.style) {
                 ForEach(DictationStyle.allCases) { style in
@@ -229,29 +239,103 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Dictionnaire personnel (séparé par des virgules)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                TextField("SideStore, OpenRouter, Supabase, iPhone 17 Pro...", text: $dictionaryDraft, axis: .vertical)
-                    .lineLimit(2...4)
-                    .font(.footnote)
-                    .onChange(of: dictionaryDraft) { _, newValue in
-                        viewModel.settings.customDictionary = parseDictionary(newValue)
-                    }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
                 Text("Règles supplémentaires (optionnel)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                TextField("Ex. Toujours tutoyer, pas de point final sur les messages courts...", text: $viewModel.settings.customInstructions, axis: .vertical)
+                TextField("Ex. Toujours tutoyer, pas de point final sur les messages courts…", text: $viewModel.settings.customInstructions, axis: .vertical)
                     .lineLimit(2...5)
                     .font(.footnote)
             }
         } header: {
-            Text("Templates Wispr Flow & Dictionnaire")
+            Text("Templates façon Wispr Flow")
         } footer: {
-            Text("Tous les templates gèrent nativement le français, l'anglais, le franglais sans traduction et les auto-corrections (« mardi... plutôt lundi »).")
+            Text("Gère nativement français, anglais, franglais sans traduction et auto-corrections (« mardi… plutôt lundi »).")
+        }
+    }
+
+    private var dictionarySection: some View {
+        Section {
+            HStack(spacing: 8) {
+                TextField("Ajouter un mot (ex. SideStore, Youssef…)", text: $newWordDraft)
+                    .autocorrectionDisabled()
+                    .onSubmit {
+                        addWord()
+                    }
+                Button("Ajouter") {
+                    addWord()
+                }
+                .disabled(newWordDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if viewModel.settings.customDictionary.isEmpty {
+                Text("Aucun mot personnalisé pour l'instant.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(viewModel.settings.customDictionary, id: \.self) { word in
+                    Text(word)
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                viewModel.removeDictionaryWord(word)
+                            } label: {
+                                Label("Supprimer", systemImage: "trash")
+                            }
+                        }
+                }
+            }
+        } header: {
+            Text("Dictionnaire personnel")
+        } footer: {
+            Text("Garantit l'orthographe exacte de tes prénoms, acronymes et outils tech.")
+        }
+    }
+
+    private var snippetsSection: some View {
+        Section {
+            VStack(spacing: 8) {
+                TextField("Déclencheur vocal (ex. mon mail)", text: $newSnippetTrigger)
+                    .font(.subheadline)
+                TextField("Texte inséré (ex. youssef@icloud.com)", text: $newSnippetExpansion, axis: .vertical)
+                    .lineLimit(1...3)
+                    .font(.subheadline)
+                Button {
+                    addSnippet()
+                } label: {
+                    Label("Ajouter le snippet", systemImage: "plus.circle.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(
+                    newSnippetTrigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || newSnippetExpansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+            .padding(.vertical, 4)
+
+            if viewModel.settings.snippets.isEmpty {
+                Text("Ex. dis « mon mail » → insère automatiquement ton adresse email.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(viewModel.settings.snippets) { snippet in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("« \(snippet.trigger) »")
+                            .font(.subheadline.weight(.semibold))
+                        Text(snippet.expansion)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            viewModel.deleteSnippet(id: snippet.id)
+                        } label: {
+                            Label("Supprimer", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("Snippets vocaux (raccourcis)")
         }
     }
 
@@ -280,14 +364,17 @@ struct SettingsView: View {
 
     private func commitDrafts() {
         viewModel.settings.setModel(modelDraft, for: viewModel.settings.provider)
-        viewModel.settings.customDictionary = parseDictionary(dictionaryDraft)
     }
 
-    private func parseDictionary(_ raw: String) -> [String] {
-        raw
-            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    private func addWord() {
+        viewModel.addDictionaryWord(newWordDraft)
+        newWordDraft = ""
+    }
+
+    private func addSnippet() {
+        viewModel.addSnippet(trigger: newSnippetTrigger, expansion: newSnippetExpansion)
+        newSnippetTrigger = ""
+        newSnippetExpansion = ""
     }
 
     private func saveKey() {

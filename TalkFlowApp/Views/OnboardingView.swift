@@ -238,9 +238,9 @@ struct OnboardingView: View {
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                instructionRow(number: "1", text: "Appuie sur « Ouvrir les Réglages » ci-dessous.")
-                instructionRow(number: "2", text: "Va dans Claviers → active TalkFlow.")
-                instructionRow(number: "3", text: "Active « Autoriser l'accès complet » (requis pour lancer la dictée et insérer le texte).")
+                instructionRow(number: "1", text: "Ouvre Réglages iOS → Général → Clavier → Claviers.")
+                instructionRow(number: "2", text: "Appuie sur « Ajouter un clavier… » → sélectionne TalkFlow.")
+                instructionRow(number: "3", text: "Appuie sur TalkFlow dans la liste et active « Autoriser l'accès complet » (indispensable pour le bouton Dicter et l'insertion).")
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -12,44 +12,50 @@ struct HistoryView: View {
                     ContentUnavailableView(
                         "Aucune dictée",
                         systemImage: "waveform",
-                        description: Text("Tes 50 dernières transcriptions apparaîtront ici.")
+                        description: Text("Tes 50 dernières transcriptions et tes statistiques apparaîtront ici.")
                     )
                 } else {
                     List {
-                        ForEach(viewModel.history) { record in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(record.text)
-                                    .font(.body)
-                                    .lineLimit(4)
+                        Section {
+                            statsCard
+                        }
 
-                                HStack {
-                                    Text(record.createdAt, style: .relative)
-                                    Text("•")
-                                    Text("\(Int(round(record.durationSeconds)))s")
-                                    Text("•")
-                                    Text(record.provider.shortName)
-                                    Spacer()
-                                    Button {
-                                        viewModel.copyText(record.text)
-                                    } label: {
-                                        Label("Copier", systemImage: "doc.on.doc")
-                                            .font(.caption.weight(.semibold))
+                        Section("Dictées récentes") {
+                            ForEach(viewModel.history) { record in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(record.text)
+                                        .font(.body)
+                                        .lineLimit(4)
+
+                                    HStack {
+                                        Text(record.createdAt, style: .relative)
+                                        Text("•")
+                                        Text("\(Int(round(record.durationSeconds)))s")
+                                        Text("•")
+                                        Text(record.provider.shortName)
+                                        Spacer()
+                                        Button {
+                                            viewModel.copyText(record.text)
+                                        } label: {
+                                            Label("Copier", systemImage: "doc.on.doc")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                viewModel.selectHistoryRecord(record)
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    viewModel.deleteHistoryRecord(id: record.id)
-                                } label: {
-                                    Label("Supprimer", systemImage: "trash")
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    viewModel.selectHistoryRecord(record)
+                                }
+                                .swipeActions(edge: .trailing) {
+                                    Button(role: .destructive) {
+                                        viewModel.deleteHistoryRecord(id: record.id)
+                                    } label: {
+                                        Label("Supprimer", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
@@ -74,5 +80,28 @@ struct HistoryView: View {
                 }
             }
         }
+    }
+
+    private var statsCard: some View {
+        let stats = viewModel.stats
+        return HStack(spacing: 12) {
+            statTile(value: "\(stats.totalDictations)", label: "Dictées")
+            Divider()
+            statTile(value: "\(stats.totalWords)", label: "Mots")
+            Divider()
+            statTile(value: String(format: "%.1f min", stats.estimatedSavedMinutes), label: "Gagnées")
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func statTile(value: String, label: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.headline.monospacedDigit())
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 }

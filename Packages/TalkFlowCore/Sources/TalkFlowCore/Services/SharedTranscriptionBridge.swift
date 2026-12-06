@@ -34,6 +34,7 @@ public final class SharedTranscriptionBridge {
     private static let latestPayloadKey = "talkflow.bridge.latestPayload.v1"
     private static let lastInsertedIDKey = "talkflow.bridge.lastInsertedID.v1"
     private static let preferredStyleKey = "talkflow.bridge.preferredStyle.v1"
+    private static let preferredLayoutKey = "talkflow.bridge.preferredLayout.v1"
 
     public let appGroupID: String?
     private let defaults: UserDefaults?
@@ -100,6 +101,17 @@ public final class SharedTranscriptionBridge {
             return nil
         }
         return DictationStyle(rawValue: raw)
+    }
+
+    public func savePreferredLayout(_ layout: KeyboardLayoutMode) {
+        defaults?.set(layout.rawValue, forKey: Self.preferredLayoutKey)
+    }
+
+    public func readPreferredLayout() -> KeyboardLayoutMode? {
+        guard let raw = defaults?.string(forKey: Self.preferredLayoutKey) else {
+            return nil
+        }
+        return KeyboardLayoutMode(rawValue: raw)
     }
 
     public static func discoverAppGroupID(bundle: Bundle = .main) -> String? {

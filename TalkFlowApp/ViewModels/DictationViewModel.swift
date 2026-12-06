@@ -26,6 +26,7 @@ final class DictationViewModel {
         didSet {
             settingsStore.save(settings)
             sharedBridge.savePreferredStyle(settings.style)
+            sharedBridge.savePreferredLayout(settings.keyboardLayout)
             if oldValue.provider != settings.provider {
                 refreshSetupStatus()
             }
@@ -126,6 +127,33 @@ final class DictationViewModel {
 
     var isAppGroupActive: Bool {
         sharedBridge.isAppGroupAvailable
+    }
+
+    var stats: DictationStats {
+        DictationStats(records: history)
+    }
+
+    func addDictionaryWord(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !settings.customDictionary.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            settings.customDictionary.append(trimmed)
+        }
+    }
+
+    func removeDictionaryWord(_ word: String) {
+        settings.customDictionary.removeAll { $0 == word }
+    }
+
+    func addSnippet(trigger: String, expansion: String) {
+        let cleanTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExpansion = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTrigger.isEmpty, !cleanExpansion.isEmpty else { return }
+        settings.snippets.append(VoiceSnippet(trigger: cleanTrigger, expansion: cleanExpansion))
+    }
+
+    func deleteSnippet(id: UUID) {
+        settings.snippets.removeAll { $0.id == id }
     }
 
     // MARK: - Deep links (Keyboard Extension & Action Button / Shortcuts)

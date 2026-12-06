@@ -110,13 +110,36 @@ targets:
         Release:
           SWIFT_COMPILATION_MODE: wholemodule
 
+  TalkFlowUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: TalkFlowUITests
+    dependencies:
+      - target: TalkFlow
+    settings:
+      base:
+        PRODUCT_NAME: TalkFlowUITests
+        PRODUCT_BUNDLE_IDENTIFIER: com.youssef.talkflow.uitests
+        TEST_TARGET_NAME: TalkFlow
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+
 schemes:
   TalkFlow:
     build:
       targets:
         TalkFlow: all
         TalkFlowKeyboard: all
+        TalkFlowUITests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - TalkFlowUITests
     archive:
       config: Release
