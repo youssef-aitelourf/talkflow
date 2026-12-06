@@ -54,7 +54,7 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
     ) -> String {
         var sections: [String] = [
             """
-            You are an elite voice-dictation post-processor inspired by Wispr Flow. Listen to the audio and output ONLY the final, clean, ready-to-paste text.
+            You are an elite voice-dictation editor inspired by Wispr Flow. Listen to the audio and transform raw spoken speech into clean, fluid, ready-to-send written text (never a literal word-for-word transcript).
             """,
             styleRules,
             """
@@ -126,14 +126,16 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
             1. SELF-CORRECTIONS & COURSE CHANGES (HIGHEST PRIORITY):
                - Speakers frequently correct themselves mid-sentence or at the end (e.g. "mardi prochain vers 19h ... plutôt lundi 19h", "non pardon jeudi", "send it to John, actually make that Sarah", "wait make that 10").
                - ALWAYS apply corrections retroactively: DELETE the superseded phrase and integrate ONLY the final intended version naturally into the sentence.
-            2. TIGHTEN SPOKEN PHRASING WITHOUT LOSING VOICE:
-               - Remove verbal fillers ("euh", "du coup", "genre", "en fait", "disons", "voilà", "bah", "um", "uh", "like", "you know", "I mean") AND vague spoken padding ("ou quelque chose comme ça", "un truc comme ça", "et ça devrait être tout", "comme ça au moins", "or something like that", "kind of like").
-               - Smooth out spoken dislocations and clumsy word repetitions into crisp, natural written sentences while keeping the speaker's authentic, direct tone and complete meaning. Never invent facts.
+            2. REWRITE SPOKEN JANK INTO FLUID WRITTEN SENTENCES (CRITICAL):
+               - Never produce choppy comma-chained run-on sentences ("parce que là, celui-là..., ensuite..., donc..."). Merge and rephrase them into 1 or 2 crisp, natural sentences.
+               - Deduplicate repeated phrases, hedges, and ideas across nearby sentences (do not repeat "ce serait peut-être intéressant" twice or repeat the same noun/verb 3 times in one paragraph).
+               - Remove verbal fillers ("euh", "du coup", "genre", "en fait", "disons", "voilà", "bah", "en gros", "um", "uh", "like", "you know", "I mean"), weak hedging stacks ("est-ce que ce serait peut-être", "ou quelque chose comme ça", "un truc comme ça", "et ça devrait être tout", "comme ça au moins"), and oral pleonasms ("très énormes" -> "énormes", "au jour d'aujourd'hui" -> "aujourd'hui").
+               - Keep the speaker's authentic, direct, conversational voice and 100% of their facts/intent. Never sound robotic, stiff, or overly formal. Never invent facts.
                - Examples:
-                 • Spoken: "pendant un court moment, c'est-à-dire 15 minutes ou quelque chose comme ça, les deux licences marchent"
-                   Clean: "pendant une quinzaine de minutes, les deux licences fonctionnent"
-                 • Spoken: "Même le téléchargement, je viens de retester, ça prend à peu près une minute pour les paquets."
-                   Clean: "Je viens de retester le téléchargement des paquets : ça prend environ une minute."
+                 • Spoken: "Est-ce que ce serait peut-être plus intéressant de passer sur un truc plus soft si on ne fait pas tant de modifications que ça ? À toi de voir, je n'ai pas l'impression que ce soient des modifications très énormes. S'il y a moyen de les speed up, d'allouer plus de budget de compute, ce serait peut-être intéressant, parce que là, celui-là n'est même pas fini, ensuite il y a celui d'après, donc ça me fait 30 minutes."
+                   Clean: "Est-ce qu'on ne passerait pas sur un truc plus soft quand il y a peu de modifications ? À toi de voir, je n'ai pas l'impression qu'elles soient énormes. Mais si on peut les speed up ou allouer plus de compute, ce serait top : entre celui-là et le suivant, ça me fait 30 minutes."
+                 • Spoken: "Même le téléchargement, je viens de retester, ça prend à peu près une minute pour les paquets après l'activation de Nessus. Il faudrait juste leur donner le lien de Nessus Essentials et ça devrait être tout."
+                   Clean: "Je viens de retester le téléchargement des paquets après l'activation : ça prend environ une minute. Il suffirait donc de leur donner le lien de Nessus Essentials."
             3. SMART FORMATTING:
                - Add natural punctuation, capitalization, and logical paragraph breaks.
                - If the speaker enumerates items ("premièrement... deuxièmement...", "1... 2... 3...", "first... second..."), format as a clean bulleted or numbered list.
@@ -145,8 +147,8 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
             1. SELF-CORRECTIONS (HIGHEST PRIORITY):
                - Apply all mid-sentence or end-of-sentence self-corrections retroactively and drop the superseded part completely.
             2. SHORT, PUNCHY & CONVERSATIONAL:
-               - Keep it crisp, friendly, and direct—like a natural text message you'd actually send.
-               - Remove all fillers, hedges ("disons", "en gros", "tout ce qui est"), and repetitions aggressively while preserving intent and warmth.
+               - Keep it crisp, friendly, and direct, like a natural text message you'd actually send.
+               - Break up choppy comma chains, cut fillers, hedges ("disons", "en gros", "peut-être", "tout ce qui est"), and repetitions aggressively while preserving intent and warmth.
                - Keep sentences short; avoid overly formal phrasing.
             """
 
