@@ -51,6 +51,37 @@ struct KeyboardView: View {
     let onToggleLayout: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    // Respects iOS Dynamic Type ("Taille du texte") while staying clean on 10-key rows
+    @ScaledMetric(relativeTo: .title2) private var rawLetterFontSize: CGFloat = 22
+    @ScaledMetric(relativeTo: .body) private var rawSpecialFontSize: CGFloat = 15
+    @ScaledMetric(relativeTo: .body) private var rawKeyHeight: CGFloat = 44
+
+    private var letterFontSize: CGFloat {
+        min(max(rawLetterFontSize, 20), 30)
+    }
+
+    private var specialFontSize: CGFloat {
+        min(max(rawSpecialFontSize, 14), 20)
+    }
+
+    private var keyHeight: CGFloat {
+        min(max(rawKeyHeight, 43), 50)
+    }
+
+    private var isBoldTextEnabled: Bool {
+        legibilityWeight == .bold
+    }
+
+    private var letterFontWeight: Font.Weight {
+        isBoldTextEnabled ? .semibold : .regular
+    }
+
+    private var specialFontWeight: Font.Weight {
+        isBoldTextEnabled ? .bold : .medium
+    }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -68,7 +99,7 @@ struct KeyboardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Wispr Flow Top Bar (48 pt height, Apple HIG accessible)
+    // MARK: - Wispr Flow Top Bar (Apple HIG accessible, respects Bold Text & Dynamic Type)
 
     private var wisprTopBar: some View {
         HStack(spacing: 6) {
@@ -77,9 +108,9 @@ struct KeyboardView: View {
                 Link(destination: KeyboardLayoutEngine.dictationURL(style: state.selectedStyle)) {
                     HStack(spacing: 6) {
                         Image(systemName: "mic.fill")
-                            .font(.subheadline.weight(.bold))
+                            .font(.system(size: specialFontSize, weight: .bold))
                         Text("Dicter")
-                            .font(.subheadline.weight(.bold))
+                            .font(.system(size: specialFontSize, weight: .bold))
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
@@ -97,9 +128,9 @@ struct KeyboardView: View {
             } else {
                 HStack(spacing: 5) {
                     Image(systemName: "lock.open.fill")
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.bold))
                     Text("Accès complet requis")
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(specialFontWeight))
                         .lineLimit(1)
                 }
                 .foregroundStyle(.orange)
@@ -116,9 +147,10 @@ struct KeyboardView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: state.selectedStyle.systemImage)
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption2.weight(specialFontWeight))
                     Text(state.selectedStyle.displayName)
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(specialFontWeight))
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 40)
@@ -131,7 +163,7 @@ struct KeyboardView: View {
             // Insert / status pill (when dictation or clipboard text is ready)
             if let status = state.statusMessage {
                 Text(status)
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.bold))
                     .foregroundStyle(.green)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .padding(.trailing, 4)
@@ -143,7 +175,7 @@ struct KeyboardView: View {
                         Image(systemName: "text.insert")
                             .font(.caption.weight(.bold))
                         Text(text)
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(specialFontWeight))
                             .lineLimit(1)
                     }
                     .foregroundStyle(.white)
@@ -182,10 +214,12 @@ struct KeyboardView: View {
                     onCharacterTap(accent)
                 } label: {
                     Text(accent)
-                        .font(.title3.weight(.medium))
+                        .font(.system(size: letterFontSize, weight: letterFontWeight))
+                        .minimumScaleFactor(0.75)
                         .frame(maxWidth: .infinity)
                         .frame(height: 42)
-                        .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 8))
+                        .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(keyBorder(cornerRadius: 7))
                         .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
@@ -197,9 +231,9 @@ struct KeyboardView: View {
                 state.activeAccents = []
             } label: {
                 Image(systemName: "xmark")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: specialFontSize, weight: specialFontWeight))
                     .frame(width: 40, height: 42)
-                    .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 8))
+                    .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 7))
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
@@ -209,12 +243,12 @@ struct KeyboardView: View {
         .padding(.horizontal, 2)
     }
 
-    // MARK: - Full AZERTY / QWERTY Keyboard Grid
+    // MARK: - Full Native-Styled AZERTY / QWERTY Keyboard Grid
 
     private var keyboardGrid: some View {
         let rows = KeyboardLayoutEngine.rows(for: state.page, layout: state.layoutMode)
 
-        return VStack(spacing: 7) {
+        return VStack(spacing: 8) {
             // Row 1
             HStack(spacing: 5) {
                 ForEach(rows[0], id: \.self) { key in
@@ -257,10 +291,12 @@ struct KeyboardView: View {
                 if state.needsInputModeSwitchKey {
                     Button(action: onNextKeyboard) {
                         Image(systemName: "globe")
-                            .font(.body.weight(.medium))
-                            .frame(width: 42, height: 42)
+                            .font(.system(size: specialFontSize + 2, weight: specialFontWeight))
+                            .frame(width: 42, height: keyHeight - 2)
                             .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(keyBorder(cornerRadius: 7))
                             .foregroundStyle(.primary)
+                            .shadow(color: keyShadow, radius: 0, y: 1)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Changer de clavier")
@@ -268,10 +304,12 @@ struct KeyboardView: View {
 
                 Button(action: onSpaceTap) {
                     Text("espace")
-                        .font(.subheadline)
+                        .font(.system(size: specialFontSize, weight: letterFontWeight))
+                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 42)
+                        .frame(height: keyHeight - 2)
                         .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(keyBorder(cornerRadius: 7))
                         .foregroundStyle(.primary)
                         .shadow(color: keyShadow, radius: 0, y: 1)
                 }
@@ -281,10 +319,11 @@ struct KeyboardView: View {
 
                 Button(action: onReturnTap) {
                     Image(systemName: "return")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 72, height: 42)
+                        .font(.system(size: specialFontSize + 2, weight: .semibold))
+                        .frame(width: 72, height: keyHeight - 2)
                         .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
                         .foregroundStyle(.white)
+                        .shadow(color: keyShadow, radius: 0, y: 1)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Retour")
@@ -301,10 +340,13 @@ struct KeyboardView: View {
             : []
 
         return Text(display)
-            .font(.system(size: 21, weight: .regular))
+            .font(.system(size: letterFontSize, weight: letterFontWeight))
+            .minimumScaleFactor(0.72)
+            .lineLimit(1)
             .frame(maxWidth: .infinity)
-            .frame(height: 44)
+            .frame(height: keyHeight)
             .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(keyBorder(cornerRadius: 6))
             .foregroundStyle(.primary)
             .shadow(color: keyShadow, radius: 0, y: 1)
             .contentShape(Rectangle())
@@ -337,12 +379,13 @@ struct KeyboardView: View {
 
         return Button(action: onShiftTap) {
             Image(systemName: iconName)
-                .font(.body.weight(.medium))
-                .frame(width: 44, height: 44)
+                .font(.system(size: specialFontSize + 2, weight: specialFontWeight))
+                .frame(width: 44, height: keyHeight)
                 .background(
                     state.shift.isUppercased ? letterKeyFill : specialKeyFill,
                     in: RoundedRectangle(cornerRadius: 6)
                 )
+                .overlay(keyBorder(cornerRadius: 6))
                 .foregroundStyle(.primary)
                 .shadow(color: keyShadow, radius: 0, y: 1)
         }
@@ -357,10 +400,13 @@ struct KeyboardView: View {
             state.page = (state.page == .numbers) ? .symbols : .numbers
         } label: {
             Text(title)
-                .font(.footnote.weight(.semibold))
-                .frame(width: 44, height: 44)
+                .font(.system(size: specialFontSize - 1, weight: specialFontWeight))
+                .minimumScaleFactor(0.8)
+                .frame(width: 44, height: keyHeight)
                 .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(keyBorder(cornerRadius: 6))
                 .foregroundStyle(.primary)
+                .shadow(color: keyShadow, radius: 0, y: 1)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(state.page == .numbers ? "Symboles supplémentaires" : "Chiffres")
@@ -368,9 +414,10 @@ struct KeyboardView: View {
 
     private var backspaceKey: some View {
         Image(systemName: "delete.left")
-            .font(.body.weight(.medium))
-            .frame(width: 44, height: 44)
+            .font(.system(size: specialFontSize + 2, weight: specialFontWeight))
+            .frame(width: 44, height: keyHeight)
             .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(keyBorder(cornerRadius: 6))
             .foregroundStyle(.primary)
             .shadow(color: keyShadow, radius: 0, y: 1)
             .contentShape(Rectangle())
@@ -396,26 +443,43 @@ struct KeyboardView: View {
             state.page = isLetters ? .numbers : .letters
         } label: {
             Text(isLetters ? "123" : "ABC")
-                .font(.subheadline.weight(.medium))
-                .frame(width: 46, height: 42)
+                .font(.system(size: specialFontSize, weight: specialFontWeight))
+                .minimumScaleFactor(0.8)
+                .frame(width: 46, height: keyHeight - 2)
                 .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(keyBorder(cornerRadius: 7))
                 .foregroundStyle(.primary)
+                .shadow(color: keyShadow, radius: 0, y: 1)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(isLetters ? "Chiffres et symboles" : "Lettres")
     }
 
-    // MARK: - Adaptive High-Contrast Colors
+    // MARK: - Native Apple Keyboard Adaptive Colors & Contrast
 
     private var letterKeyFill: Color {
-        colorScheme == .dark ? Color(white: 0.36) : Color.white
+        if colorScheme == .dark {
+            return colorSchemeContrast == .increased ? Color(white: 0.42) : Color(white: 0.34)
+        }
+        return Color.white
     }
 
     private var specialKeyFill: Color {
-        colorScheme == .dark ? Color(white: 0.22) : Color(red: 0.69, green: 0.71, blue: 0.75)
+        if colorScheme == .dark {
+            return colorSchemeContrast == .increased ? Color(white: 0.28) : Color(white: 0.21)
+        }
+        return Color(red: 0.68, green: 0.70, blue: 0.74)
     }
 
     private var keyShadow: Color {
-        colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.28)
+        colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.32)
+    }
+
+    @ViewBuilder
+    private func keyBorder(cornerRadius: CGFloat) -> some View {
+        if colorSchemeContrast == .increased {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .stroke(Color.primary.opacity(0.35), lineWidth: 1)
+        }
     }
 }
