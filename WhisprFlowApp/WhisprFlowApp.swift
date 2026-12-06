@@ -10,6 +10,9 @@ struct WhisprFlowApp: App {
                 .onOpenURL { url in
                     viewModel.handleIncomingURL(url)
                 }
+                .onReceive(NotificationCenter.default.publisher(for: .whisprFlowStartDictationFromIntent)) { _ in
+                    viewModel.handleShortcutTrigger()
+                }
         }
     }
 }

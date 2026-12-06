@@ -7,15 +7,17 @@ struct SettingsView: View {
 
     @State private var apiKeyDraft: String = ""
     @State private var modelDraft: String = ""
+    @State private var dictionaryDraft: String = ""
     @State private var keychainFeedback: String?
 
     var body: some View {
         NavigationStack {
             Form {
+                keyboardSetupSection
                 providerSection
                 apiKeySection
                 modelSection
-                promptSection
+                styleAndDictionarySection
                 behaviorSection
             }
             .navigationTitle("Réglages")
@@ -23,19 +25,40 @@ struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Fermer") {
-                        commitModelDraft()
+                        commitDrafts()
                         dismiss()
                     }
                 }
             }
             .onAppear {
                 syncDraftsForCurrentProvider()
+                dictionaryDraft = viewModel.settings.customDictionary.joined(separator: ", ")
             }
             .onChange(of: viewModel.settings.provider) { _, _ in
                 syncDraftsForCurrentProvider()
                 viewModel.connectionTestState = .idle
                 keychainFeedback = nil
             }
+        }
+    }
+
+    private var keyboardSetupSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("1. Ouvre Réglages iOS → Général → Clavier → Claviers → Ajouter un clavier → WhisprFlow.")
+                Text("2. Appuie sur WhisprFlow puis active « Autoriser l'accès complet » (indispensable pour lancer la dictée et insérer le texte).")
+                Text("3. Bonus iPhone 17 Pro : dans Réglages → Bouton Action → Raccourci, choisis « Dicter avec WhisprFlow ».")
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+
+            Button {
+                viewModel.openSystemSettings()
+            } label: {
+                Label("Ouvrir les Réglages iOS", systemImage: "keyboard")
+            }
+        } header: {
+            Text("Clavier iOS & Bouton Action")
         }
     }
 
@@ -95,7 +118,7 @@ struct SettingsView: View {
             }
 
             Button {
-                commitModelDraft()
+                commitDrafts()
                 Task {
                     await viewModel.testActiveConnection(overrideKey: apiKeyDraft.isEmpty ? nil : apiKeyDraft)
                 }
@@ -154,7 +177,7 @@ struct SettingsView: View {
                 .autocorrectionDisabled()
                 .font(.body.monospaced())
                 .onSubmit {
-                    commitModelDraft()
+                    commitDrafts()
                 }
                 .onChange(of: modelDraft) { _, newValue in
                     viewModel.settings.setModel(newValue, for: viewModel.settings.provider)
@@ -180,24 +203,46 @@ struct SettingsView: View {
         } header: {
             Text("Modèle audio")
         } footer: {
-            Text("Choisis un modèle multimodal qui accepte l'audio (ex. Gemini 3.5 Flash ou Flash Lite).")
+            Text("gemini-3.8-flash : meilleur équilibre qualité/prix (~0,0013 $/paragraphe). gemini-3.5-flash-lite : ultra-rapide (~1,4 s).")
         }
     }
 
-    private var promptSection: some View {
+    private var styleAndDictionarySection: some View {
         Section {
-            TextEditor(text: $viewModel.settings.systemPrompt)
-                .frame(minHeight: 110)
-                .font(.footnote)
-
-            Button("Réinitialiser le prompt bilingue FR/EN") {
-                viewModel.resetSystemPrompt()
+            Picker("Style par défaut", selection: $viewModel.settings.style) {
+                ForEach(DictationStyle.allCases) { style in
+                    Text(style.displayName).tag(style)
+                }
             }
-            .font(.footnote)
+
+            Text(viewModel.settings.style.subtitle)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Dictionnaire personnel (séparé par des virgules)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("SideStore, OpenRouter, Supabase, iPhone 17 Pro...", text: $dictionaryDraft, axis: .vertical)
+                    .lineLimit(2...4)
+                    .font(.footnote)
+                    .onChange(of: dictionaryDraft) { _, newValue in
+                        viewModel.settings.customDictionary = parseDictionary(newValue)
+                    }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Règles supplémentaires (optionnel)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("Ex. Toujours tutoyer, pas de point final sur les messages courts...", text: $viewModel.settings.customInstructions, axis: .vertical)
+                    .lineLimit(2...5)
+                    .font(.footnote)
+            }
         } header: {
-            Text("Prompt de nettoyage")
+            Text("Templates Wispr Flow & Dictionnaire")
         } footer: {
-            Text("Optimisé par défaut pour le français, l'anglais et le franglais sans traduction.")
+            Text("Tous les templates gèrent nativement le français, l'anglais, le franglais sans traduction et les auto-corrections (« mardi... plutôt lundi »).")
         }
     }
 
@@ -224,8 +269,16 @@ struct SettingsView: View {
         modelDraft = viewModel.settings.activeModel
     }
 
-    private func commitModelDraft() {
+    private func commitDrafts() {
         viewModel.settings.setModel(modelDraft, for: viewModel.settings.provider)
+        viewModel.settings.customDictionary = parseDictionary(dictionaryDraft)
+    }
+
+    private func parseDictionary(_ raw: String) -> [String] {
+        raw
+            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     private func saveKey() {

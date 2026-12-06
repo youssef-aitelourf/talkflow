@@ -6,11 +6,17 @@ struct DictationView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 providerStatusBar
+
+                styleSelectorBar
 
                 if !viewModel.hasActiveAPIKey {
                     missingKeyBanner
+                }
+
+                if viewModel.showKeyboardReadyBanner {
+                    keyboardReadyBanner
                 }
 
                 if let errorMessage = viewModel.errorMessage {
@@ -56,6 +62,7 @@ struct DictationView: View {
                 }
             }
             .animation(.snappy, value: viewModel.showCopiedBanner)
+            .animation(.snappy, value: viewModel.showKeyboardReadyBanner)
             .animation(.snappy, value: viewModel.state)
             .sheet(isPresented: $viewModel.showSettingsSheet) {
                 SettingsView(viewModel: viewModel)
@@ -88,6 +95,56 @@ struct DictationView: View {
             .background(.thinMaterial, in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+
+    private var styleSelectorBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(DictationStyle.allCases) { style in
+                    let selected = viewModel.settings.style == style
+                    Button {
+                        viewModel.settings.style = style
+                    } label: {
+                        Label(style.displayName, systemImage: style.systemImage)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                selected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    private var keyboardReadyBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Dictée prête pour ton clavier !")
+                    .font(.subheadline.weight(.semibold))
+                Text("Appuie sur la flèche retour en haut à gauche pour revenir sur ton app et insérer le texte.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                viewModel.showKeyboardReadyBanner = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var missingKeyBanner: some View {
@@ -150,11 +207,14 @@ struct DictationView: View {
             ZStack(alignment: .topLeading) {
                 if viewModel.currentText.isEmpty && viewModel.state != .transcribing {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Prêt à dicter")
+                        Text("Mode \(viewModel.settings.style.displayName)")
                             .font(.headline)
                             .foregroundStyle(.secondary)
-                        Text("Parle naturellement en français, en anglais ou un mix des deux. Les hésitations sont retirées automatiquement.")
+                        Text(viewModel.settings.style.subtitle)
                             .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                        Text("Parle naturellement en français, anglais ou franglais — corrige-toi en cours de phrase si tu changes d'avis.")
+                            .font(.caption)
                             .foregroundStyle(.tertiary)
                     }
                     .padding(18)
@@ -171,7 +231,7 @@ struct DictationView: View {
                     VStack(spacing: 12) {
                         ProgressView()
                             .scaleEffect(1.2)
-                        Text("Transcription et nettoyage...")
+                        Text("Nettoyage (\(viewModel.settings.style.displayName))…")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
@@ -179,7 +239,7 @@ struct DictationView: View {
                     .background(.ultraThinMaterial)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 200, maxHeight: .infinity)
 
             Divider()
 
@@ -212,7 +272,7 @@ struct DictationView: View {
     }
 
     private var recordingDock: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             Group {
                 switch viewModel.state {
                 case .idle:
@@ -220,9 +280,18 @@ struct DictationView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 case .recording:
-                    Text("\(formatDuration(viewModel.audioRecorder.elapsedSeconds)) / \(formatDuration(TimeInterval(viewModel.settings.maxRecordingSeconds)))")
-                        .font(.footnote.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.red)
+                    HStack(spacing: 6) {
+                        if viewModel.isKeyboardSession {
+                            Text("CLAVIER")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.2), in: Capsule())
+                        }
+                        Text("\(formatDuration(viewModel.audioRecorder.elapsedSeconds)) / \(formatDuration(TimeInterval(viewModel.settings.maxRecordingSeconds)))")
+                            .font(.footnote.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
                 case .transcribing:
                     Text("Envoi vers \(viewModel.settings.provider.shortName)…")
                         .font(.footnote)

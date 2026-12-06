@@ -49,7 +49,11 @@ fi
 echo "==> Packaging de ${IPA_PATH}..."
 cp -R "${APP_PATH}" "${PAYLOAD_DIR}/WhisprFlow.app"
 
-echo "==> Ad-hoc fakesign (ajout LC_CODE_SIGNATURE pour compatibilité SideStore/AltSign)..."
+echo "==> Ad-hoc fakesign inside-out (PlugIns puis App pour compatibilité SideStore/iLoader)..."
+if [[ -d "${PAYLOAD_DIR}/WhisprFlow.app/PlugIns" ]]; then
+  find "${PAYLOAD_DIR}/WhisprFlow.app/PlugIns" -maxdepth 1 -name "*.appex" -exec \
+    codesign --force --sign "-" --timestamp=none {} +
+fi
 codesign --force --sign "-" --timestamp=none "${PAYLOAD_DIR}/WhisprFlow.app"
 
 (

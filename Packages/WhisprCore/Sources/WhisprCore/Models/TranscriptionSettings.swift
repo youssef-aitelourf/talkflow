@@ -1,32 +1,59 @@
 import Foundation
 
 public struct TranscriptionSettings: Codable, Equatable, Sendable {
-    public static let defaultSystemPrompt = """
-    Transcris l'audio puis nettoie le texte : ajoute la ponctuation naturelle, corrige la mise en forme et supprime les hésitations (« euh », « um », « like », « genre », répétitions et faux départs) sans jamais changer le sens. \
-    Le locuteur parle en français, en anglais ou mélange les deux (franglais / code-switching) : conserve exactement chaque mot et expression dans sa langue d'origine, sans jamais traduire. \
-    Renvoie uniquement le texte final prêt à être collé, sans commentaire, sans préface et sans guillemets.
-    """
-
+    public static let defaultSystemPrompt = DictationStyle.natural.buildSystemPrompt()
     public static let defaultMaxRecordingSeconds = 300
 
     public var provider: TranscriptionProvider
     public var modelByProvider: [String: String]
-    public var systemPrompt: String
+    public var style: DictationStyle
+    public var customDictionary: [String]
+    public var customInstructions: String
     public var autoCopyToClipboard: Bool
+    public var autoInsertFromKeyboard: Bool
     public var maxRecordingSeconds: Int
 
     public init(
         provider: TranscriptionProvider = .googleAIStudio,
         modelByProvider: [String: String] = [:],
-        systemPrompt: String = TranscriptionSettings.defaultSystemPrompt,
+        style: DictationStyle = .natural,
+        customDictionary: [String] = [],
+        customInstructions: String = "",
         autoCopyToClipboard: Bool = true,
+        autoInsertFromKeyboard: Bool = true,
         maxRecordingSeconds: Int = TranscriptionSettings.defaultMaxRecordingSeconds
     ) {
         self.provider = provider
         self.modelByProvider = modelByProvider
-        self.systemPrompt = systemPrompt
+        self.style = style
+        self.customDictionary = customDictionary
+        self.customInstructions = customInstructions
         self.autoCopyToClipboard = autoCopyToClipboard
+        self.autoInsertFromKeyboard = autoInsertFromKeyboard
         self.maxRecordingSeconds = maxRecordingSeconds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case provider
+        case modelByProvider
+        case style
+        case customDictionary
+        case customInstructions
+        case autoCopyToClipboard
+        case autoInsertFromKeyboard
+        case maxRecordingSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.provider = try container.decodeIfPresent(TranscriptionProvider.self, forKey: .provider) ?? .googleAIStudio
+        self.modelByProvider = try container.decodeIfPresent([String: String].self, forKey: .modelByProvider) ?? [:]
+        self.style = try container.decodeIfPresent(DictationStyle.self, forKey: .style) ?? .natural
+        self.customDictionary = try container.decodeIfPresent([String].self, forKey: .customDictionary) ?? []
+        self.customInstructions = try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? ""
+        self.autoCopyToClipboard = try container.decodeIfPresent(Bool.self, forKey: .autoCopyToClipboard) ?? true
+        self.autoInsertFromKeyboard = try container.decodeIfPresent(Bool.self, forKey: .autoInsertFromKeyboard) ?? true
+        self.maxRecordingSeconds = try container.decodeIfPresent(Int.self, forKey: .maxRecordingSeconds) ?? Self.defaultMaxRecordingSeconds
     }
 
     public var activeModel: String {
@@ -53,7 +80,9 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     }
 
     public var effectiveSystemPrompt: String {
-        let trimmed = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? Self.defaultSystemPrompt : trimmed
+        style.buildSystemPrompt(
+            customDictionary: customDictionary,
+            customInstructions: customInstructions
+        )
     }
 }

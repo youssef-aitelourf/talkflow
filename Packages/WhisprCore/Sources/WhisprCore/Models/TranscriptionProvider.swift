@@ -36,9 +36,9 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
     public var defaultModel: String {
         switch self {
         case .googleAIStudio:
-            return "gemini-3.5-flash"
+            return "gemini-3.8-flash"
         case .openRouter:
-            return "google/gemini-3.5-flash"
+            return "google/gemini-3.8-flash"
         }
     }
 
@@ -46,16 +46,16 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
         switch self {
         case .googleAIStudio:
             return [
+                "gemini-3.8-flash",
                 "gemini-3.5-flash",
                 "gemini-3.5-flash-lite",
-                "gemini-3.8-flash",
                 "gemini-flash-latest",
             ]
         case .openRouter:
             return [
+                "google/gemini-3.8-flash",
                 "google/gemini-3.5-flash",
                 "google/gemini-3.5-flash-lite",
-                "google/gemini-3.8-flash",
             ]
         }
     }
@@ -76,9 +76,9 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
     public var helperDescription: String {
         switch self {
         case .googleAIStudio:
-            return "Compatible avec les 10 $/mois de crédits API Gemini inclus dans Google AI Pro (et le tier gratuit AI Studio)."
+            return "Compatible avec les crédits API Gemini (Google AI Pro / AI Studio). Recommandé : gemini-3.8-flash (~0,0013 $/paragraphe)."
         case .openRouter:
-            return "Routeur multi-modèles (Gemini Flash, GPT Audio, etc.) facturé à l'usage avec ta clé OpenRouter."
+            return "Routeur multi-modèles (Gemini Flash, etc.) facturé à l'usage avec ta clé OpenRouter."
         }
     }
 

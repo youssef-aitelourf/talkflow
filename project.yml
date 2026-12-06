@@ -20,6 +20,8 @@ targets:
       - path: WhisprFlowApp
     dependencies:
       - package: WhisprCore
+      - target: WhisprFlowKeyboard
+        embed: true
     info:
       path: WhisprFlowApp/Resources/Info.plist
       properties:
@@ -42,8 +44,8 @@ targets:
       base:
         PRODUCT_NAME: WhisprFlow
         PRODUCT_BUNDLE_IDENTIFIER: com.youssef.whisprflow
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -61,11 +63,59 @@ targets:
         Release:
           SWIFT_COMPILATION_MODE: wholemodule
 
+  WhisprFlowKeyboard:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: WhisprFlowKeyboard
+    dependencies:
+      - package: WhisprCore
+    info:
+      path: WhisprFlowKeyboard/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: WhisprFlow
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationQueriesSchemes:
+          - whisprflow
+        NSExtension:
+          NSExtensionAttributes:
+            IsASCIICapable: true
+            PrefersRightToLeft: false
+            PrimaryLanguage: mul
+            RequestsOpenAccess: true
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+    settings:
+      base:
+        PRODUCT_NAME: WhisprFlowKeyboard
+        PRODUCT_BUNDLE_IDENTIFIER: com.youssef.whisprflow.keyboard
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+      configs:
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: -Onone
+        Release:
+          SWIFT_COMPILATION_MODE: wholemodule
+
 schemes:
   WhisprFlow:
     build:
       targets:
         WhisprFlow: all
+        WhisprFlowKeyboard: all
     run:
       config: Debug
     archive:

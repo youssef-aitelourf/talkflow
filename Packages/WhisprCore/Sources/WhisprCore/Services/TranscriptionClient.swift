@@ -45,15 +45,18 @@ public struct TranscriptionClient: Sendable {
             ? provider.defaultModel
             : model.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let reasoningEffort = Self.defaultReasoningEffort(for: resolvedModel, provider: provider)
+
         let payload = ChatCompletionRequest(
             model: resolvedModel,
             temperature: 0.1,
+            reasoningEffort: reasoningEffort,
             messages: [
                 .text(role: "system", text: systemPrompt),
                 .multimodal(
                     role: "user",
                     parts: [
-                        .text("Transcris puis nettoie cet enregistrement audio."),
+                        .text("Transcribe and clean this audio dictation."),
                         .inputAudio(
                             data: audioData.base64EncodedString(),
                             format: audioFormat
@@ -98,6 +101,18 @@ public struct TranscriptionClient: Sendable {
         guard !responseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TranscriptionError.emptyResponse
         }
+    }
+
+    private static func defaultReasoningEffort(
+        for model: String,
+        provider: TranscriptionProvider
+    ) -> String? {
+        guard provider == .googleAIStudio else { return nil }
+        let lower = model.lowercased()
+        if lower.contains("gemini-3.8") || lower.contains("gemini-3.7") || lower.contains("gemini-3.6") {
+            return "low"
+        }
+        return nil
     }
 
     private func send(
@@ -210,17 +225,20 @@ private struct ChatCompletionRequest: Encodable {
     let model: String
     let temperature: Double
     let maxTokens: Int?
+    let reasoningEffort: String?
     let messages: [ChatMessage]
 
     init(
         model: String,
         temperature: Double,
         maxTokens: Int? = nil,
+        reasoningEffort: String? = nil,
         messages: [ChatMessage]
     ) {
         self.model = model
         self.temperature = temperature
         self.maxTokens = maxTokens
+        self.reasoningEffort = reasoningEffort
         self.messages = messages
     }
 
@@ -228,6 +246,7 @@ private struct ChatCompletionRequest: Encodable {
         case model
         case temperature
         case maxTokens = "max_tokens"
+        case reasoningEffort = "reasoning_effort"
         case messages
     }
 }

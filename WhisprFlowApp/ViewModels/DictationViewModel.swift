@@ -24,6 +24,7 @@ final class DictationViewModel {
     var settings: TranscriptionSettings {
         didSet {
             settingsStore.save(settings)
+            sharedBridge.savePreferredStyle(settings.style)
         }
     }
 
@@ -32,6 +33,8 @@ final class DictationViewModel {
     var currentText: String = ""
     var errorMessage: String?
     var showCopiedBanner: Bool = false
+    var showKeyboardReadyBanner: Bool = false
+    var isKeyboardSession: Bool = false
     var showSettingsSheet: Bool = false
     var showHistorySheet: Bool = false
     var connectionTestState: ConnectionTestState = .idle
@@ -43,6 +46,7 @@ final class DictationViewModel {
     private let client: TranscriptionClient
     private let historyStore: TranscriptionHistoryStore
     private let settingsStore: TranscriptionSettingsStore
+    private let sharedBridge: SharedTranscriptionBridge
     private var copiedBannerTask: Task<Void, Never>?
 
     init(
@@ -50,13 +54,15 @@ final class DictationViewModel {
         secretStore: any SecretStoring = KeychainSecretStore(),
         client: TranscriptionClient = TranscriptionClient(),
         historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
-        settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore()
+        settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
+        sharedBridge: SharedTranscriptionBridge = SharedTranscriptionBridge()
     ) {
         self.audioRecorder = audioRecorder
         self.secretStore = secretStore
         self.client = client
         self.historyStore = historyStore
         self.settingsStore = settingsStore
+        self.sharedBridge = sharedBridge
         self.settings = settingsStore.load()
         self.history = historyStore.load()
         refreshAPIKeyStatuses()
@@ -74,12 +80,28 @@ final class DictationViewModel {
         lastRecordedAudio != nil && state == .idle
     }
 
-    // MARK: - Deep links (Phase 2 keyboard & Shortcuts ready)
+    var isAppGroupActive: Bool {
+        sharedBridge.isAppGroupAvailable
+    }
+
+    // MARK: - Deep links (Keyboard Extension & Action Button / Shortcuts)
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "whisprflow" else { return }
         let host = url.host?.lowercased() ?? ""
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let queryItems = components?.queryItems ?? []
+
+        if let styleParam = queryItems.first(where: { $0.name == "style" })?.value,
+           let parsedStyle = DictationStyle(rawValue: styleParam) {
+            settings.style = parsedStyle
+        }
+
+        let fromKeyboard = queryItems.first(where: { $0.name == "source" })?.value == "keyboard"
+
         if host == "dictate" || host == "record" {
+            isKeyboardSession = fromKeyboard
+            showKeyboardReadyBanner = false
             if state == .idle {
                 Task {
                     await startRecording()
@@ -90,11 +112,24 @@ final class DictationViewModel {
         }
     }
 
+    func handleShortcutTrigger() {
+        isKeyboardSession = false
+        showKeyboardReadyBanner = false
+        if state == .idle {
+            Task {
+                await startRecording()
+            }
+        } else if state == .recording {
+            stopAndTranscribe()
+        }
+    }
+
     // MARK: - Recording & Transcription
 
     func toggleRecording() {
         switch state {
         case .idle:
+            showKeyboardReadyBanner = false
             Task {
                 await startRecording()
             }
@@ -108,6 +143,7 @@ final class DictationViewModel {
     func startRecording() async {
         guard state == .idle else { return }
         errorMessage = nil
+        showKeyboardReadyBanner = false
 
         guard hasActiveAPIKey else {
             errorMessage = TranscriptionError.missingAPIKey(settings.provider).localizedDescription
@@ -140,6 +176,7 @@ final class DictationViewModel {
         guard state == .recording else { return }
         audioRecorder.cancelRecording()
         state = .idle
+        isKeyboardSession = false
         triggerImpactHaptic(style: .light)
     }
 
@@ -174,7 +211,9 @@ final class DictationViewModel {
 
         let provider = settings.provider
         let model = settings.activeModel
+        let style = settings.style
         let prompt = settings.effectiveSystemPrompt
+        let fromKeyboard = isKeyboardSession
 
         let apiKey: String
         do {
@@ -208,10 +247,24 @@ final class DictationViewModel {
             )
             history = historyStore.append(record)
 
-            if settings.autoCopyToClipboard {
+            // Publish to App Group bridge (if available) + always copy to clipboard when from keyboard or autoCopy enabled
+            sharedBridge.publish(
+                SharedDictationPayload(
+                    text: text,
+                    style: style,
+                    sourceWasKeyboard: fromKeyboard
+                )
+            )
+
+            if fromKeyboard || settings.autoCopyToClipboard {
                 copyText(text)
             } else {
                 triggerSuccessHaptic()
+            }
+
+            if fromKeyboard {
+                showKeyboardReadyBanner = true
+                isKeyboardSession = false
             }
         } catch {
             state = .idle
@@ -243,6 +296,7 @@ final class DictationViewModel {
     func clearCurrentText() {
         currentText = ""
         errorMessage = nil
+        showKeyboardReadyBanner = false
     }
 
     func selectHistoryRecord(_ record: TranscriptionRecord) {
@@ -325,8 +379,9 @@ final class DictationViewModel {
         }
     }
 
-    func resetSystemPrompt() {
-        settings.systemPrompt = TranscriptionSettings.defaultSystemPrompt
+    func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     // MARK: - Haptics

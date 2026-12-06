@@ -23,7 +23,7 @@ struct TranscriptionHistoryStoreTests {
                     text: "Note \(index)",
                     durationSeconds: Double(index),
                     provider: .googleAIStudio,
-                    model: "gemini-2.5-flash"
+                    model: "gemini-3.8-flash"
                 )
             )
         }
@@ -38,7 +38,7 @@ struct TranscriptionHistoryStoreTests {
         #expect(store.load().isEmpty)
     }
 
-    @Test("Settings persist per-provider models and bilingual FR/EN default prompt")
+    @Test("Settings persist per-provider models, Wispr Flow styles, and custom dictionary")
     func settingsPersistence() {
         let (defaults, suiteName) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -46,22 +46,57 @@ struct TranscriptionHistoryStoreTests {
         let store = TranscriptionSettingsStore(defaults: defaults)
         var settings = store.load()
 
-        #expect(settings.systemPrompt.contains("français"))
-        #expect(settings.systemPrompt.contains("anglais"))
-        #expect(settings.systemPrompt.contains("code-switching"))
-        #expect(settings.model(for: .googleAIStudio) == "gemini-3.5-flash")
-        #expect(settings.model(for: .openRouter) == "google/gemini-3.5-flash")
+        #expect(settings.style == .natural)
+        #expect(settings.effectiveSystemPrompt.contains("SELF-CORRECTIONS"))
+        #expect(settings.effectiveSystemPrompt.contains("Franglais"))
+        #expect(settings.model(for: .googleAIStudio) == "gemini-3.8-flash")
+        #expect(settings.model(for: .openRouter) == "google/gemini-3.8-flash")
 
         settings.provider = .openRouter
         settings.setModel("google/gemini-3.5-flash-lite", for: .openRouter)
+        settings.style = .professional
+        settings.customDictionary = ["SideStore", "iPhone 17 Pro", "OpenRouter"]
+        settings.customInstructions = "Toujours tutoyer."
         settings.autoCopyToClipboard = false
         store.save(settings)
 
         let reloaded = store.load()
         #expect(reloaded.provider == .openRouter)
         #expect(reloaded.activeModel == "google/gemini-3.5-flash-lite")
-        #expect(reloaded.model(for: .googleAIStudio) == "gemini-3.5-flash")
+        #expect(reloaded.model(for: .googleAIStudio) == "gemini-3.8-flash")
+        #expect(reloaded.style == .professional)
+        #expect(reloaded.customDictionary == ["SideStore", "iPhone 17 Pro", "OpenRouter"])
+        #expect(reloaded.effectiveSystemPrompt.contains("SideStore, iPhone 17 Pro, OpenRouter"))
+        #expect(reloaded.effectiveSystemPrompt.contains("Toujours tutoyer."))
         #expect(reloaded.autoCopyToClipboard == false)
+    }
+
+    @Test("SharedTranscriptionBridge publishes, reads pending once, and syncs preferred style")
+    func sharedBridgeLifecycle() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let bridge = SharedTranscriptionBridge(defaults: defaults)
+        #expect(bridge.isAppGroupAvailable)
+        #expect(bridge.readPendingPayload() == nil)
+
+        let payload = SharedDictationPayload(
+            text: "Rendez-vous lundi prochain vers 19h.",
+            style: .message,
+            sourceWasKeyboard: true
+        )
+        bridge.publish(payload)
+
+        let pending = bridge.readPendingPayload()
+        #expect(pending?.id == payload.id)
+        #expect(pending?.text == "Rendez-vous lundi prochain vers 19h.")
+
+        bridge.markInserted(id: payload.id)
+        #expect(bridge.readPendingPayload() == nil)
+        #expect(bridge.readLatestPayload()?.id == payload.id)
+
+        bridge.savePreferredStyle(.professional)
+        #expect(bridge.readPreferredStyle() == .professional)
     }
 
     @Test("InMemorySecretStore saves, trims, reads, and deletes secrets")

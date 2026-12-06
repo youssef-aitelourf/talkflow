@@ -1,0 +1,130 @@
+import Foundation
+
+public struct SharedDictationPayload: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let text: String
+    public let createdAt: Date
+    public let style: DictationStyle
+    public let sourceWasKeyboard: Bool
+
+    public init(
+        id: UUID = UUID(),
+        text: String,
+        createdAt: Date = Date(),
+        style: DictationStyle,
+        sourceWasKeyboard: Bool
+    ) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+        self.style = style
+        self.sourceWasKeyboard = sourceWasKeyboard
+    }
+
+    public func isFresh(within seconds: TimeInterval = 180, now: Date = Date()) -> Bool {
+        now.timeIntervalSince(createdAt) <= seconds
+    }
+}
+
+/// Bridges state between the host app and the Custom Keyboard Extension.
+/// Automatically discovers SideStore / AltStore rewritten App Groups when available,
+/// and degrades gracefully when a free Apple account does not provision an App Group
+/// (in which case the keyboard falls back to UIPasteboard with Full Access).
+public final class SharedTranscriptionBridge {
+    private static let latestPayloadKey = "whisprflow.bridge.latestPayload.v1"
+    private static let lastInsertedIDKey = "whisprflow.bridge.lastInsertedID.v1"
+    private static let preferredStyleKey = "whisprflow.bridge.preferredStyle.v1"
+
+    public let appGroupID: String?
+    private let defaults: UserDefaults?
+
+    public init(appGroupID: String? = SharedTranscriptionBridge.discoverAppGroupID()) {
+        self.appGroupID = appGroupID
+        if let appGroupID, let shared = UserDefaults(suiteName: appGroupID) {
+            self.defaults = shared
+        } else {
+            self.defaults = nil
+        }
+    }
+
+    /// Testing initializer with an explicit UserDefaults suite.
+    public init(defaults: UserDefaults, appGroupID: String? = "group.whisprflow.test") {
+        self.appGroupID = appGroupID
+        self.defaults = defaults
+    }
+
+    public var isAppGroupAvailable: Bool {
+        defaults != nil
+    }
+
+    public func publish(_ payload: SharedDictationPayload) {
+        guard let defaults, let data = try? JSONEncoder().encode(payload) else {
+            return
+        }
+        defaults.set(data, forKey: Self.latestPayloadKey)
+    }
+
+    public func readLatestPayload() -> SharedDictationPayload? {
+        guard let defaults,
+              let data = defaults.data(forKey: Self.latestPayloadKey),
+              let payload = try? JSONDecoder().decode(SharedDictationPayload.self, from: data)
+        else {
+            return nil
+        }
+        return payload
+    }
+
+    public func readPendingPayload(maxAgeSeconds: TimeInterval = 180, now: Date = Date()) -> SharedDictationPayload? {
+        guard let payload = readLatestPayload(),
+              payload.isFresh(within: maxAgeSeconds, now: now)
+        else {
+            return nil
+        }
+        let lastInserted = defaults?.string(forKey: Self.lastInsertedIDKey)
+        if lastInserted == payload.id.uuidString {
+            return nil
+        }
+        return payload
+    }
+
+    public func markInserted(id: UUID) {
+        defaults?.set(id.uuidString, forKey: Self.lastInsertedIDKey)
+    }
+
+    public func savePreferredStyle(_ style: DictationStyle) {
+        defaults?.set(style.rawValue, forKey: Self.preferredStyleKey)
+    }
+
+    public func readPreferredStyle() -> DictationStyle? {
+        guard let raw = defaults?.string(forKey: Self.preferredStyleKey) else {
+            return nil
+        }
+        return DictationStyle(rawValue: raw)
+    }
+
+    public static func discoverAppGroupID(bundle: Bundle = .main) -> String? {
+        var candidates: [String] = []
+
+        if let altGroups = bundle.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
+            candidates.append(contentsOf: altGroups)
+        }
+
+        if let bundleID = bundle.bundleIdentifier, !bundleID.isEmpty {
+            let rootBundleID: String
+            if bundleID.hasSuffix(".keyboard") {
+                rootBundleID = String(bundleID.dropLast(".keyboard".count))
+            } else {
+                rootBundleID = bundleID
+            }
+            candidates.append("group.\(rootBundleID)")
+        }
+
+        for candidate in candidates {
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
+                return candidate
+            }
+        }
+
+        return nil
+    }
+}
