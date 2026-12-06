@@ -213,13 +213,8 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
 
-        if hasFullAccess,
-           let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !clip.isEmpty {
-            state.availableText = clip
-        } else {
-            state.availableText = nil
-        }
+        // Never read UIPasteboard.general automatically — avoids iOS Universal Clipboard paste prompts.
+        state.availableText = nil
     }
 
     private func insertDictatedText(_ text: String, markBridgeID: UUID? = nil) {
