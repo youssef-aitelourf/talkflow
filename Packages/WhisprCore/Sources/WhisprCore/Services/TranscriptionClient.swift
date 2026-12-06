@@ -1,0 +1,339 @@
+import Foundation
+
+public struct TranscriptionClient: Sendable {
+    public static let defaultMaxAudioBytes = 10 * 1024 * 1024 // 10 MB (~5 min of 16 kHz mono WAV)
+    public static let defaultTimeoutSeconds: TimeInterval = 60
+
+    private let session: URLSession
+    private let maxAudioBytes: Int
+    private let timeoutSeconds: TimeInterval
+
+    public init(
+        session: URLSession = .shared,
+        maxAudioBytes: Int = TranscriptionClient.defaultMaxAudioBytes,
+        timeoutSeconds: TimeInterval = TranscriptionClient.defaultTimeoutSeconds
+    ) {
+        self.session = session
+        self.maxAudioBytes = maxAudioBytes
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    public func transcribe(
+        audioData: Data,
+        audioFormat: String = "wav",
+        provider: TranscriptionProvider,
+        model: String,
+        apiKey: String,
+        systemPrompt: String
+    ) async throws -> String {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw TranscriptionError.missingAPIKey(provider)
+        }
+
+        guard !audioData.isEmpty else {
+            throw TranscriptionError.emptyRecording
+        }
+
+        if audioData.count > maxAudioBytes {
+            let sizeMB = Double(audioData.count) / (1024.0 * 1024.0)
+            let maxMB = max(1, maxAudioBytes / (1024 * 1024))
+            throw TranscriptionError.audioTooLarge(sizeMB: sizeMB, maxMB: maxMB)
+        }
+
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? provider.defaultModel
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let payload = ChatCompletionRequest(
+            model: resolvedModel,
+            temperature: 0.1,
+            messages: [
+                .text(role: "system", text: systemPrompt),
+                .multimodal(
+                    role: "user",
+                    parts: [
+                        .text("Transcris puis nettoie cet enregistrement audio."),
+                        .inputAudio(
+                            data: audioData.base64EncodedString(),
+                            format: audioFormat
+                        ),
+                    ]
+                ),
+            ]
+        )
+
+        let text = try await send(payload: payload, provider: provider, apiKey: trimmedKey)
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            throw TranscriptionError.emptyResponse
+        }
+        return cleaned
+    }
+
+    public func testConnection(
+        provider: TranscriptionProvider,
+        model: String,
+        apiKey: String
+    ) async throws {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw TranscriptionError.missingAPIKey(provider)
+        }
+
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? provider.defaultModel
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let payload = ChatCompletionRequest(
+            model: resolvedModel,
+            temperature: 0,
+            maxTokens: 8,
+            messages: [
+                .text(role: "user", text: "Reply with OK."),
+            ]
+        )
+
+        let responseText = try await send(payload: payload, provider: provider, apiKey: trimmedKey)
+        guard !responseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TranscriptionError.emptyResponse
+        }
+    }
+
+    private func send(
+        payload: ChatCompletionRequest,
+        provider: TranscriptionProvider,
+        apiKey: String
+    ) async throws -> String {
+        var request = URLRequest(url: provider.endpointURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeoutSeconds
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        for (header, value) in provider.extraHeaders {
+            request.setValue(value, forHTTPHeaderField: header)
+        }
+
+        request.httpBody = try JSONEncoder().encode(payload)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            throw mapURLError(urlError)
+        } catch {
+            throw TranscriptionError.networkUnavailable
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw TranscriptionError.invalidResponse
+        }
+
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw mapHTTPError(statusCode: httpResponse.statusCode, data: data, provider: provider)
+        }
+
+        let decoded: ChatCompletionResponse
+        do {
+            decoded = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+
+        guard let firstChoice = decoded.choices.first,
+              let content = firstChoice.message.content?.extractedText
+        else {
+            throw TranscriptionError.emptyResponse
+        }
+
+        return content
+    }
+
+    private func mapURLError(_ error: URLError) -> TranscriptionError {
+        switch error.code {
+        case .timedOut:
+            return .timeout
+        case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed:
+            return .networkUnavailable
+        default:
+            return .serverError(statusCode: error.errorCode, message: error.localizedDescription)
+        }
+    }
+
+    private func mapHTTPError(
+        statusCode: Int,
+        data: Data,
+        provider: TranscriptionProvider
+    ) -> TranscriptionError {
+        let message = extractAPIErrorMessage(from: data)
+
+        switch statusCode {
+        case 401, 403:
+            return .invalidAPIKey(provider)
+        case 402, 429:
+            return .quotaExceeded(provider)
+        case 413:
+            let maxMB = max(1, maxAudioBytes / (1024 * 1024))
+            return .audioTooLarge(sizeMB: Double(maxMB), maxMB: maxMB)
+        default:
+            return .serverError(statusCode: statusCode, message: message)
+        }
+    }
+
+    private func extractAPIErrorMessage(from data: Data) -> String {
+        if let envelope = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data),
+           let message = envelope.error?.message,
+           !message.isEmpty {
+            return message
+        }
+
+        if let envelopes = try? JSONDecoder().decode([APIErrorEnvelope].self, from: data),
+           let message = envelopes.first?.error?.message,
+           !message.isEmpty {
+            return message
+        }
+
+        if let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return String(raw.prefix(200))
+        }
+
+        return ""
+    }
+}
+
+// MARK: - OpenAI-compatible wire models
+
+private struct ChatCompletionRequest: Encodable {
+    let model: String
+    let temperature: Double
+    let maxTokens: Int?
+    let messages: [ChatMessage]
+
+    init(
+        model: String,
+        temperature: Double,
+        maxTokens: Int? = nil,
+        messages: [ChatMessage]
+    ) {
+        self.model = model
+        self.temperature = temperature
+        self.maxTokens = maxTokens
+        self.messages = messages
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case temperature
+        case maxTokens = "max_tokens"
+        case messages
+    }
+}
+
+private struct ChatMessage: Encodable {
+    let role: String
+    let content: MessageContent
+
+    static func text(role: String, text: String) -> ChatMessage {
+        ChatMessage(role: role, content: .string(text))
+    }
+
+    static func multimodal(role: String, parts: [ContentPart]) -> ChatMessage {
+        ChatMessage(role: role, content: .parts(parts))
+    }
+}
+
+private enum MessageContent: Encodable {
+    case string(String)
+    case parts([ContentPart])
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let text):
+            try container.encode(text)
+        case .parts(let parts):
+            try container.encode(parts)
+        }
+    }
+}
+
+private enum ContentPart: Encodable {
+    case text(String)
+    case inputAudio(data: String, format: String)
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case text
+        case inputAudio = "input_audio"
+    }
+
+    struct InputAudioPayload: Encodable {
+        let data: String
+        let format: String
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .text(let value):
+            try container.encode("text", forKey: .type)
+            try container.encode(value, forKey: .text)
+        case .inputAudio(let data, let format):
+            try container.encode("input_audio", forKey: .type)
+            try container.encode(InputAudioPayload(data: data, format: format), forKey: .inputAudio)
+        }
+    }
+}
+
+private struct ChatCompletionResponse: Decodable {
+    struct Choice: Decodable {
+        struct Message: Decodable {
+            let content: ResponseContent?
+        }
+
+        let message: Message
+    }
+
+    let choices: [Choice]
+}
+
+private enum ResponseContent: Decodable {
+    case string(String)
+    case parts([ResponsePart])
+
+    struct ResponsePart: Decodable {
+        let type: String?
+        let text: String?
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let text = try? container.decode(String.self) {
+            self = .string(text)
+        } else if let parts = try? container.decode([ResponsePart].self) {
+            self = .parts(parts)
+        } else {
+            self = .string("")
+        }
+    }
+
+    var extractedText: String {
+        switch self {
+        case .string(let value):
+            return value
+        case .parts(let parts):
+            return parts.compactMap(\.text).joined()
+        }
+    }
+}
+
+private struct APIErrorEnvelope: Decodable {
+    struct APIErrorBody: Decodable {
+        let message: String?
+    }
+
+    let error: APIErrorBody?
+}

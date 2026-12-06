@@ -1,0 +1,52 @@
+name: Build SideStore IPA
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using ${XCODE_APP}"
+          sudo xcode-select -s "${XCODE_APP}"
+          xcodebuild -version
+
+      - name: Run WhisprCore unit tests
+        run: swift test --package-path Packages/WhisprCore
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build unsigned IPA for SideStore
+        run: |
+          chmod +x scripts/build-ipa.sh
+          ./scripts/build-ipa.sh
+
+      - name: Upload WhisprFlow.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhisprFlow-IPA
+          path: build/WhisprFlow.ipa
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        permissions:
+          contents: write
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/WhisprFlow.ipa
+          generate_release_notes: true

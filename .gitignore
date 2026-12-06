@@ -1,0 +1,28 @@
+# Xcode & generated project
+WhisprFlow.xcodeproj/
+*.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+xcuserdata/
+DerivedData/
+
+# Build outputs & SideStore artifacts
+build/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/WhisprCore/.build/
+Packages/WhisprCore/.swiftpm/
+
+# Secrets & local env
+.env
+.env.*
+*.mobileprovision
+*.p12
+
+# macOS
+.DS_Store

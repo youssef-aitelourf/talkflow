@@ -1,0 +1,348 @@
+import Foundation
+import Observation
+import UIKit
+import WhisprCore
+
+enum DictationState: Equatable {
+    case idle
+    case recording
+    case transcribing
+}
+
+enum ConnectionTestState: Equatable {
+    case idle
+    case testing
+    case success
+    case failure(String)
+}
+
+@MainActor
+@Observable
+final class DictationViewModel {
+    let audioRecorder: AudioRecorderService
+
+    var settings: TranscriptionSettings {
+        didSet {
+            settingsStore.save(settings)
+        }
+    }
+
+    private(set) var state: DictationState = .idle
+    private(set) var history: [TranscriptionRecord]
+    var currentText: String = ""
+    var errorMessage: String?
+    var showCopiedBanner: Bool = false
+    var showSettingsSheet: Bool = false
+    var showHistorySheet: Bool = false
+    var connectionTestState: ConnectionTestState = .idle
+
+    private(set) var lastRecordedAudio: RecordedAudio?
+    private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
+
+    private let secretStore: any SecretStoring
+    private let client: TranscriptionClient
+    private let historyStore: TranscriptionHistoryStore
+    private let settingsStore: TranscriptionSettingsStore
+    private var copiedBannerTask: Task<Void, Never>?
+
+    init(
+        audioRecorder: AudioRecorderService = AudioRecorderService(),
+        secretStore: any SecretStoring = KeychainSecretStore(),
+        client: TranscriptionClient = TranscriptionClient(),
+        historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
+        settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore()
+    ) {
+        self.audioRecorder = audioRecorder
+        self.secretStore = secretStore
+        self.client = client
+        self.historyStore = historyStore
+        self.settingsStore = settingsStore
+        self.settings = settingsStore.load()
+        self.history = historyStore.load()
+        refreshAPIKeyStatuses()
+    }
+
+    var hasActiveAPIKey: Bool {
+        apiKeyConfiguredByProvider[settings.provider] == true
+    }
+
+    var activeModelDisplay: String {
+        settings.activeModel
+    }
+
+    var canRetryLastAudio: Bool {
+        lastRecordedAudio != nil && state == .idle
+    }
+
+    // MARK: - Deep links (Phase 2 keyboard & Shortcuts ready)
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "whisprflow" else { return }
+        let host = url.host?.lowercased() ?? ""
+        if host == "dictate" || host == "record" {
+            if state == .idle {
+                Task {
+                    await startRecording()
+                }
+            }
+        } else if host == "settings" {
+            showSettingsSheet = true
+        }
+    }
+
+    // MARK: - Recording & Transcription
+
+    func toggleRecording() {
+        switch state {
+        case .idle:
+            Task {
+                await startRecording()
+            }
+        case .recording:
+            stopAndTranscribe()
+        case .transcribing:
+            break
+        }
+    }
+
+    func startRecording() async {
+        guard state == .idle else { return }
+        errorMessage = nil
+
+        guard hasActiveAPIKey else {
+            errorMessage = TranscriptionError.missingAPIKey(settings.provider).localizedDescription
+            showSettingsSheet = true
+            return
+        }
+
+        let granted = await audioRecorder.requestPermission()
+        guard granted else {
+            errorMessage = AudioRecorderError.microphonePermissionDenied.localizedDescription
+            triggerErrorHaptic()
+            return
+        }
+
+        do {
+            try audioRecorder.startRecording(
+                maxDurationSeconds: settings.maxRecordingSeconds
+            ) { [weak self] in
+                self?.stopAndTranscribe()
+            }
+            state = .recording
+            triggerImpactHaptic(style: .medium)
+        } catch {
+            errorMessage = error.localizedDescription
+            triggerErrorHaptic()
+        }
+    }
+
+    func cancelRecording() {
+        guard state == .recording else { return }
+        audioRecorder.cancelRecording()
+        state = .idle
+        triggerImpactHaptic(style: .light)
+    }
+
+    func stopAndTranscribe() {
+        guard state == .recording else { return }
+
+        do {
+            let audio = try audioRecorder.stopRecording()
+            lastRecordedAudio = audio
+            triggerImpactHaptic(style: .light)
+            Task {
+                await transcribe(audio: audio)
+            }
+        } catch {
+            state = .idle
+            errorMessage = error.localizedDescription
+            triggerErrorHaptic()
+        }
+    }
+
+    func retryLastAudio() {
+        guard state == .idle, let audio = lastRecordedAudio else { return }
+        errorMessage = nil
+        Task {
+            await transcribe(audio: audio)
+        }
+    }
+
+    private func transcribe(audio: RecordedAudio) async {
+        state = .transcribing
+        errorMessage = nil
+
+        let provider = settings.provider
+        let model = settings.activeModel
+        let prompt = settings.effectiveSystemPrompt
+
+        let apiKey: String
+        do {
+            apiKey = try secretStore.readSecret(for: provider.keychainAccount) ?? ""
+        } catch {
+            state = .idle
+            errorMessage = error.localizedDescription
+            triggerErrorHaptic()
+            return
+        }
+
+        do {
+            let text = try await client.transcribe(
+                audioData: audio.data,
+                audioFormat: "wav",
+                provider: provider,
+                model: model,
+                apiKey: apiKey,
+                systemPrompt: prompt
+            )
+
+            currentText = text
+            lastRecordedAudio = nil
+            state = .idle
+
+            let record = TranscriptionRecord(
+                text: text,
+                durationSeconds: audio.durationSeconds,
+                provider: provider,
+                model: model
+            )
+            history = historyStore.append(record)
+
+            if settings.autoCopyToClipboard {
+                copyText(text)
+            } else {
+                triggerSuccessHaptic()
+            }
+        } catch {
+            state = .idle
+            errorMessage = error.localizedDescription
+            triggerErrorHaptic()
+        }
+    }
+
+    // MARK: - Clipboard & History
+
+    func copyCurrentText() {
+        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        copyText(trimmed)
+    }
+
+    func copyText(_ text: String) {
+        UIPasteboard.general.string = text
+        triggerSuccessHaptic()
+        showCopiedBanner = true
+        copiedBannerTask?.cancel()
+        copiedBannerTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            self?.showCopiedBanner = false
+        }
+    }
+
+    func clearCurrentText() {
+        currentText = ""
+        errorMessage = nil
+    }
+
+    func selectHistoryRecord(_ record: TranscriptionRecord) {
+        currentText = record.text
+        showHistorySheet = false
+    }
+
+    func deleteHistoryRecord(id: UUID) {
+        history = historyStore.delete(id: id)
+    }
+
+    func clearHistory() {
+        historyStore.clear()
+        history = []
+    }
+
+    // MARK: - Keychain & Settings
+
+    func refreshAPIKeyStatuses() {
+        var statuses: [TranscriptionProvider: Bool] = [:]
+        for provider in TranscriptionProvider.allCases {
+            let value = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+            statuses[provider] = !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        apiKeyConfiguredByProvider = statuses
+    }
+
+    func hasAPIKey(for provider: TranscriptionProvider) -> Bool {
+        apiKeyConfiguredByProvider[provider] == true
+    }
+
+    func maskedAPIKey(for provider: TranscriptionProvider) -> String? {
+        guard let raw = try? secretStore.readSecret(for: provider.keychainAccount),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        if raw.count <= 8 {
+            return String(repeating: "•", count: raw.count)
+        }
+        return "\(raw.prefix(4))••••••\(raw.suffix(4))"
+    }
+
+    func saveAPIKey(_ value: String, for provider: TranscriptionProvider) throws {
+        try secretStore.saveSecret(value, for: provider.keychainAccount)
+        refreshAPIKeyStatuses()
+        connectionTestState = .idle
+        errorMessage = nil
+    }
+
+    func deleteAPIKey(for provider: TranscriptionProvider) throws {
+        try secretStore.deleteSecret(for: provider.keychainAccount)
+        refreshAPIKeyStatuses()
+        connectionTestState = .idle
+    }
+
+    func testActiveConnection(overrideKey: String? = nil) async {
+        connectionTestState = .testing
+        let provider = settings.provider
+        let model = settings.activeModel
+
+        let keyToTest: String
+        if let overrideKey, !overrideKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            keyToTest = overrideKey
+        } else {
+            keyToTest = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        }
+
+        do {
+            try await client.testConnection(
+                provider: provider,
+                model: model,
+                apiKey: keyToTest
+            )
+            connectionTestState = .success
+            triggerSuccessHaptic()
+        } catch {
+            connectionTestState = .failure(error.localizedDescription)
+            triggerErrorHaptic()
+        }
+    }
+
+    func resetSystemPrompt() {
+        settings.systemPrompt = TranscriptionSettings.defaultSystemPrompt
+    }
+
+    // MARK: - Haptics
+
+    private func triggerImpactHaptic(style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        let generator = UIImpactFeedbackGenerator(style: style)
+        generator.impactOccurred()
+    }
+
+    private func triggerSuccessHaptic() {
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.success)
+    }
+
+    private func triggerErrorHaptic() {
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.error)
+    }
+}
