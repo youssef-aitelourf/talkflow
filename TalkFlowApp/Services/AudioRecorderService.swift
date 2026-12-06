@@ -108,7 +108,7 @@ final class AudioRecorderService: NSObject {
         }
     }
 
-    func stopRecording() throws -> RecordedAudio {
+    func stopRecording(deactivateAudioSession: Bool = true) throws -> RecordedAudio {
         guard let recorder, let fileURL = currentFileURL else {
             throw AudioRecorderError.noActiveRecording
         }
@@ -126,7 +126,7 @@ final class AudioRecorderService: NSObject {
         self.normalizedPower = 0
 
         defer {
-            cleanupSessionAndFile(fileURL)
+            cleanupSessionAndFile(fileURL, deactivateSession: deactivateAudioSession)
         }
 
         guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
@@ -136,14 +136,14 @@ final class AudioRecorderService: NSObject {
         return RecordedAudio(data: data, durationSeconds: duration)
     }
 
-    func cancelRecording() {
+    func cancelRecording(deactivateAudioSession: Bool = true) {
         meteringTask?.cancel()
         meteringTask = nil
         recorder?.stop()
         recorder = nil
 
         if let fileURL = currentFileURL {
-            cleanupSessionAndFile(fileURL)
+            cleanupSessionAndFile(fileURL, deactivateSession: deactivateAudioSession)
         }
 
         currentFileURL = nil
@@ -181,9 +181,11 @@ final class AudioRecorderService: NSObject {
         }
     }
 
-    private func cleanupSessionAndFile(_ fileURL: URL) {
+    private func cleanupSessionAndFile(_ fileURL: URL, deactivateSession: Bool = true) {
         try? FileManager.default.removeItem(at: fileURL)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private static func normalize(decibels: Float) -> Float {

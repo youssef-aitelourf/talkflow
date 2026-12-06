@@ -30,6 +30,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
         NSMicrophoneUsageDescription: TalkFlow utilise le microphone pour enregistrer ta dictée vocale et la transcrire en texte nettoyé.
+        UIBackgroundModes:
+          - audio
         UILaunchScreen: {}
         UIRequiredDeviceCapabilities:
           - arm64
@@ -79,6 +81,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationQueriesSchemes:
           - talkflow
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         NSExtension:
           NSExtensionAttributes:
             IsASCIICapable: true

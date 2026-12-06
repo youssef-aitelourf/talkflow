@@ -6,6 +6,7 @@ final class KeyboardViewController: UIInputViewController {
     private var hostingController: UIHostingController<KeyboardView>?
     private let state = KeyboardState()
     private let bridge = SharedTranscriptionBridge()
+    private let flowClient = FlowSessionClient()
     private let textChecker = UITextChecker()
     private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
     private let specialImpactGenerator = UIImpactFeedbackGenerator(style: .medium)
@@ -13,6 +14,7 @@ final class KeyboardViewController: UIInputViewController {
     private var lastSpaceTapDate: Date = .distantPast
     private var lastShiftTapDate: Date = .distantPast
     private var backspaceRepeatTask: Task<Void, Never>?
+    private var recordingTimerTask: Task<Void, Never>?
     private var hapticsEnabled: Bool = true
 
     override func viewDidLoad() {
@@ -35,7 +37,10 @@ final class KeyboardViewController: UIInputViewController {
             onReturnTap: { [weak self] in self?.handleReturnTap() },
             onNextKeyboard: { [weak self] in self?.advanceToNextInputMode() },
             onSuggestionTap: { [weak self] suggestion in self?.applySuggestion(suggestion) },
-            onInsertDictatedText: { [weak self] text in self?.insertDictatedText(text) }
+            onInsertDictatedText: { [weak self] text in self?.insertDictatedText(text) },
+            onStartInPlaceDictation: { [weak self] in self?.startInPlaceDictation() },
+            onStopInPlaceDictation: { [weak self] in self?.stopInPlaceDictation() },
+            onCancelInPlaceDictation: { [weak self] in self?.cancelInPlaceDictation() }
         )
 
         let hosting = UIHostingController(rootView: rootView)
@@ -51,7 +56,7 @@ final class KeyboardViewController: UIInputViewController {
             hosting.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             hosting.view.topAnchor.constraint(equalTo: view.topAnchor),
             hosting.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            hosting.view.heightAnchor.constraint(equalToConstant: 292),
+            hosting.view.heightAnchor.constraint(equalToConstant: 264),
         ])
 
         hostingController = hosting
@@ -67,11 +72,13 @@ final class KeyboardViewController: UIInputViewController {
         syncAutoCapitalization()
         updateSuggestions()
         refreshAvailableText(autoInsertIfFreshFromAppGroup: true)
+        probeBackgroundFlowSession()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopBackspaceRepeat()
+        stopRecordingTimer()
     }
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
@@ -98,6 +105,110 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    // MARK: - In-Place Background Dictation (127.0.0.1:48921)
+
+    private func probeBackgroundFlowSession() {
+        guard hasFullAccess else {
+            state.isBackgroundSessionReachable = false
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let health = await self.flowClient.checkHealth(timeout: 0.35), health.active {
+                self.state.isBackgroundSessionReachable = true
+                self.state.dictationMode = switch health.status {
+                case .idle: .idle
+                case .recording: .recording
+                case .transcribing: .transcribing
+                }
+                if health.status == .recording {
+                    self.state.recordingSeconds = health.elapsedSeconds
+                    self.startRecordingTimer()
+                }
+            } else {
+                self.state.isBackgroundSessionReachable = false
+                if self.state.dictationMode != .idle {
+                    self.state.dictationMode = .idle
+                    self.stopRecordingTimer()
+                }
+            }
+        }
+    }
+
+    private func startInPlaceDictation() {
+        guard hasFullAccess, state.dictationMode == .idle else { return }
+        triggerKeyHaptic(special: true)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let resp = await self.flowClient.startRecording(style: self.state.selectedStyle) else {
+                self.state.isBackgroundSessionReachable = false
+                self.state.flashStatus("Ouvre TalkFlow une fois")
+                return
+            }
+
+            if resp.ok {
+                self.state.dictationMode = .recording
+                self.state.recordingSeconds = 0
+                self.startRecordingTimer()
+            } else if resp.needsForeground {
+                self.state.isBackgroundSessionReachable = false
+                self.state.flashStatus("Appuie à nouveau pour ouvrir TalkFlow")
+            } else {
+                self.state.flashStatus(resp.error ?? "Erreur micro")
+            }
+        }
+    }
+
+    private func stopInPlaceDictation() {
+        guard state.dictationMode == .recording else { return }
+        stopRecordingTimer()
+        state.dictationMode = .transcribing
+        triggerKeyHaptic(special: true)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let resp = await self.flowClient.stopAndTranscribe() else {
+                self.state.dictationMode = .idle
+                self.state.isBackgroundSessionReachable = false
+                self.state.flashStatus("Session expirée")
+                return
+            }
+
+            self.state.dictationMode = .idle
+            if resp.ok, let text = resp.text, !text.isEmpty {
+                self.insertDictatedText(text)
+            } else {
+                self.state.flashStatus(resp.error ?? "Erreur transcription")
+            }
+        }
+    }
+
+    private func cancelInPlaceDictation() {
+        stopRecordingTimer()
+        state.dictationMode = .idle
+        triggerKeyHaptic(special: false)
+        Task { [flowClient] in
+            _ = await flowClient.cancelRecording()
+        }
+    }
+
+    private func startRecordingTimer() {
+        stopRecordingTimer()
+        recordingTimerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.state.dictationMode == .recording else { break }
+                self.state.recordingSeconds += 1
+            }
+        }
+    }
+
+    private func stopRecordingTimer() {
+        recordingTimerTask?.cancel()
+        recordingTimerTask = nil
+    }
+
     // MARK: - Native iOS QuickType Suggestions (UITextChecker FR + EN)
 
     private func updateSuggestions() {
@@ -122,7 +233,6 @@ final class KeyboardViewController: UIInputViewController {
             results.append(matchCasing(of: trimmed, to: currentWord))
         }
 
-        // 1. Check spelling corrections first if misspelled
         for lang in languages {
             let misspelled = textChecker.rangeOfMisspelledWord(
                 in: currentWord,
@@ -141,7 +251,6 @@ final class KeyboardViewController: UIInputViewController {
             if results.count >= 3 { break }
         }
 
-        // 2. Fill remaining slots with word completions
         if results.count < 3 {
             for lang in languages {
                 if let completions = textChecker.completions(forPartialWordRange: nsRange, in: currentWord, language: lang) {
@@ -300,7 +409,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    // MARK: - Dictation Bridge (App Group only — never reads UIPasteboard automatically)
+    // MARK: - App Group Bridge (never reads UIPasteboard automatically)
 
     private func refreshAvailableText(autoInsertIfFreshFromAppGroup: Bool) {
         if let pending = bridge.readPendingPayload() {
@@ -337,7 +446,6 @@ final class KeyboardViewController: UIInputViewController {
 
         syncAutoCapitalization()
         updateSuggestions()
-        state.flashStatus("Inséré ✓")
         if hapticsEnabled {
             let generator = UINotificationFeedbackGenerator()
             generator.notificationOccurred(.success)

@@ -77,6 +77,7 @@ struct DictationView: View {
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     viewModel.refreshSetupStatus()
+                    viewModel.activateBackgroundBridge()
                 }
             }
         }

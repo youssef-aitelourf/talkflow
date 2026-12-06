@@ -37,6 +37,10 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>TalkFlow utilise le microphone pour enregistrer ta dictée vocale et la transcrire en texte nettoyé.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>

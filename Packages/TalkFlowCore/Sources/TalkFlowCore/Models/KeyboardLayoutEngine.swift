@@ -52,7 +52,7 @@ public enum KeyboardLayoutEngine {
                 return [
                     ["a", "z", "e", "r", "t", "y", "u", "i", "o", "p"],
                     ["q", "s", "d", "f", "g", "h", "j", "k", "l", "m"],
-                    ["w", "x", "c", "v", "b", "n", "'"],
+                    ["w", "x", "c", "v", "b", "n"],
                 ]
             case .qwerty:
                 return [
@@ -161,5 +161,9 @@ public enum KeyboardLayoutEngine {
 
     public static func dictationURL(style: DictationStyle) -> URL {
         URL(string: "talkflow://dictate?source=keyboard&style=\(style.rawValue)")!
+    }
+
+    public static func startSessionURL(style: DictationStyle) -> URL {
+        URL(string: "talkflow://start-session?source=keyboard&style=\(style.rawValue)")!
     }
 }

@@ -46,8 +46,14 @@ final class DictationViewModel {
     var showOnboardingSheet: Bool = false
     var connectionTestState: ConnectionTestState = .idle
     private(set) var setupStatus: SetupStatus = SetupStatus()
+    private(set) var isBackgroundSessionActive: Bool = false
 
     private static let onboardingDismissedKey = "talkflow.onboardingDismissed.v1"
+    private static let idleAutoShutdownSeconds: TimeInterval = 15 * 60
+
+    private let silentKeeper = SilentAudioSessionKeeper()
+    private var flowServer: FlowSessionServer?
+    private var idleShutdownTask: Task<Void, Never>?
 
     private(set) var lastRecordedAudio: RecordedAudio?
     private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
@@ -78,6 +84,140 @@ final class DictationViewModel {
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         evaluateInitialOnboarding()
+        activateBackgroundBridge()
+    }
+
+    func activateBackgroundBridge() {
+        if flowServer == nil {
+            let handler = FlowSessionBridgeHandler(viewModel: self)
+            let server = FlowSessionServer(handler: handler)
+            try? server.start()
+            flowServer = server
+        }
+        if state != .recording {
+            silentKeeper.startSilentPlaybackMode()
+        }
+        isBackgroundSessionActive = flowServer?.isRunning == true
+        resetIdleShutdownTimer()
+    }
+
+    func deactivateBackgroundBridge() {
+        idleShutdownTask?.cancel()
+        idleShutdownTask = nil
+        flowServer?.stop()
+        flowServer = nil
+        silentKeeper.stopCompletely()
+        isBackgroundSessionActive = false
+    }
+
+    private func resetIdleShutdownTimer() {
+        idleShutdownTask?.cancel()
+        idleShutdownTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.idleAutoShutdownSeconds))
+            guard !Task.isCancelled, let self, self.state == .idle else { return }
+            self.deactivateBackgroundBridge()
+        }
+    }
+
+    // MARK: - Remote Keyboard Dictation Handlers (127.0.0.1)
+
+    func handleRemoteStart(style: DictationStyle?) -> FlowActionResponse {
+        if let style {
+            settings.style = style
+        }
+        guard state == .idle else {
+            return FlowActionResponse(ok: false, error: "Dictée déjà en cours")
+        }
+        guard hasActiveAPIKey else {
+            return FlowActionResponse(ok: false, error: "Clé API manquante", needsForeground: true)
+        }
+        guard AVAudioApplication.shared.recordPermission == .granted else {
+            return FlowActionResponse(ok: false, error: "Permission micro requise", needsForeground: true)
+        }
+
+        silentKeeper.pauseForRecording()
+        do {
+            try audioRecorder.startRecording(maxDurationSeconds: settings.maxRecordingSeconds) { [weak self] in
+                Task { @MainActor [weak self] in
+                    _ = await self?.handleRemoteStopAndTranscribe()
+                }
+            }
+            state = .recording
+            resetIdleShutdownTimer()
+            return FlowActionResponse(ok: true)
+        } catch {
+            // iOS may require foreground activation to open microphone; restore silent Hi-Fi playback
+            silentKeeper.startSilentPlaybackMode()
+            return FlowActionResponse(ok: false, error: error.localizedDescription, needsForeground: true)
+        }
+    }
+
+    func handleRemoteStopAndTranscribe() async -> FlowActionResponse {
+        guard state == .recording else {
+            return FlowActionResponse(ok: false, error: "Aucun enregistrement actif")
+        }
+
+        let audio: RecordedAudio
+        do {
+            audio = try audioRecorder.stopRecording(deactivateAudioSession: false)
+        } catch {
+            state = .idle
+            silentKeeper.startSilentPlaybackMode()
+            return FlowActionResponse(ok: false, error: error.localizedDescription)
+        }
+
+        // Immediately release mic and return to silent .playback + .mixWithOthers (restores AirPods Hi-Fi!)
+        silentKeeper.startSilentPlaybackMode()
+        lastRecordedAudio = audio
+        state = .transcribing
+        errorMessage = nil
+
+        let provider = settings.provider
+        let model = settings.activeModel
+        let style = settings.style
+        let prompt = settings.effectiveSystemPrompt
+
+        let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        do {
+            let text = try await client.transcribe(
+                audioData: audio.data,
+                audioFormat: "wav",
+                provider: provider,
+                model: model,
+                apiKey: apiKey,
+                systemPrompt: prompt
+            )
+            currentText = text
+            lastRecordedAudio = nil
+            state = .idle
+
+            let record = TranscriptionRecord(
+                text: text,
+                durationSeconds: audio.durationSeconds,
+                provider: provider,
+                model: model
+            )
+            history = historyStore.append(record)
+            sharedBridge.publish(
+                SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
+            )
+            resetIdleShutdownTimer()
+            return FlowActionResponse(ok: true, text: text)
+        } catch {
+            state = .idle
+            errorMessage = error.localizedDescription
+            resetIdleShutdownTimer()
+            return FlowActionResponse(ok: false, error: error.localizedDescription)
+        }
+    }
+
+    func handleRemoteCancel() {
+        if state == .recording {
+            audioRecorder.cancelRecording(deactivateAudioSession: false)
+            state = .idle
+        }
+        silentKeeper.startSilentPlaybackMode()
+        resetIdleShutdownTimer()
     }
 
     func refreshSetupStatus() {
@@ -172,7 +312,15 @@ final class DictationViewModel {
 
         let fromKeyboard = queryItems.first(where: { $0.name == "source" })?.value == "keyboard"
 
+        if host == "start-session" {
+            activateBackgroundBridge()
+            isKeyboardSession = fromKeyboard
+            showKeyboardReadyBanner = true
+            return
+        }
+
         if host == "dictate" || host == "record" {
+            activateBackgroundBridge()
             isKeyboardSession = fromKeyboard
             showKeyboardReadyBanner = false
             if state == .idle {
@@ -231,6 +379,7 @@ final class DictationViewModel {
             return
         }
 
+        silentKeeper.pauseForRecording()
         do {
             try audioRecorder.startRecording(
                 maxDurationSeconds: settings.maxRecordingSeconds
@@ -240,6 +389,7 @@ final class DictationViewModel {
             state = .recording
             triggerImpactHaptic(style: .medium)
         } catch {
+            silentKeeper.startSilentPlaybackMode()
             errorMessage = error.localizedDescription
             triggerErrorHaptic()
         }
@@ -247,7 +397,10 @@ final class DictationViewModel {
 
     func cancelRecording() {
         guard state == .recording else { return }
-        audioRecorder.cancelRecording()
+        audioRecorder.cancelRecording(deactivateAudioSession: !isBackgroundSessionActive)
+        if isBackgroundSessionActive {
+            silentKeeper.startSilentPlaybackMode()
+        }
         state = .idle
         isKeyboardSession = false
         triggerImpactHaptic(style: .light)
@@ -257,13 +410,19 @@ final class DictationViewModel {
         guard state == .recording else { return }
 
         do {
-            let audio = try audioRecorder.stopRecording()
+            let audio = try audioRecorder.stopRecording(deactivateAudioSession: !isBackgroundSessionActive)
+            if isBackgroundSessionActive {
+                silentKeeper.startSilentPlaybackMode()
+            }
             lastRecordedAudio = audio
             triggerImpactHaptic(style: .light)
             Task {
                 await transcribe(audio: audio)
             }
         } catch {
+            if isBackgroundSessionActive {
+                silentKeeper.startSilentPlaybackMode()
+            }
             state = .idle
             errorMessage = error.localizedDescription
             triggerErrorHaptic()

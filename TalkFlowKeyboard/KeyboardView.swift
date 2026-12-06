@@ -2,6 +2,12 @@ import Observation
 import SwiftUI
 import TalkFlowCore
 
+enum KeyboardDictationMode: Equatable {
+    case idle
+    case recording
+    case transcribing
+}
+
 @MainActor
 @Observable
 final class KeyboardState {
@@ -11,6 +17,9 @@ final class KeyboardState {
     var selectedStyle: DictationStyle = .natural
     var hasFullAccess: Bool = false
     var needsInputModeSwitchKey: Bool = true
+    var isBackgroundSessionReachable: Bool = false
+    var dictationMode: KeyboardDictationMode = .idle
+    var recordingSeconds: Int = 0
     var suggestions: [String] = []
     var availableText: String?
     var statusMessage: String?
@@ -22,7 +31,7 @@ final class KeyboardState {
         statusMessage = message
         statusTask?.cancel()
         statusTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
+            try? await Task.sleep(for: .seconds(2.0))
             guard !Task.isCancelled else { return }
             self?.statusMessage = nil
         }
@@ -41,26 +50,24 @@ struct KeyboardView: View {
     let onNextKeyboard: () -> Void
     let onSuggestionTap: (String) -> Void
     let onInsertDictatedText: (String) -> Void
+    let onStartInPlaceDictation: () -> Void
+    let onStopInPlaceDictation: () -> Void
+    let onCancelInPlaceDictation: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.legibilityWeight) private var legibilityWeight
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    // Follows iPhone Dynamic Type ("Taille du texte") + Bold Text ("Texte en gras")
-    @ScaledMetric(relativeTo: .title2) private var rawLetterFontSize: CGFloat = 22
-    @ScaledMetric(relativeTo: .body) private var rawSpecialFontSize: CGFloat = 15
-    @ScaledMetric(relativeTo: .body) private var rawKeyHeight: CGFloat = 44
+    // Respects iPhone Dynamic Type ("Taille du texte") & Bold Text ("Texte en gras")
+    @ScaledMetric(relativeTo: .title2) private var rawLetterFontSize: CGFloat = 23
+    @ScaledMetric(relativeTo: .body) private var rawSpecialFontSize: CGFloat = 16
 
     private var letterFontSize: CGFloat {
-        min(max(rawLetterFontSize, 20), 30)
+        min(max(rawLetterFontSize, 21), 29)
     }
 
     private var specialFontSize: CGFloat {
-        min(max(rawSpecialFontSize, 14), 20)
-    }
-
-    private var keyHeight: CGFloat {
-        min(max(rawKeyHeight, 43), 50)
+        min(max(rawSpecialFontSize, 15), 20)
     }
 
     private var isBoldTextEnabled: Bool {
@@ -75,6 +82,9 @@ struct KeyboardView: View {
         isBoldTextEnabled ? .bold : .medium
     }
 
+    private let keyHeight: CGFloat = 44
+    private let keyCornerRadius: CGFloat = 8.5
+
     var body: some View {
         VStack(spacing: 6) {
             if !state.activeAccents.isEmpty {
@@ -86,66 +96,131 @@ struct KeyboardView: View {
             keyboardGrid
         }
         .padding(.horizontal, 4)
-        .padding(.top, 6)
-        .padding(.bottom, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.top, 4)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    // MARK: - Minimal Apple-Native QuickType Bar + Icon-Only Mic Button
+    // MARK: - Minimal Apple-Native QuickType Bar + Icon-Only Mic / In-Place Recorder
 
     private var nativeTopBar: some View {
-        HStack(spacing: 6) {
-            // Left/Center: QuickType suggestions (or subtle App Group insert pill if available)
-            if let status = state.statusMessage {
-                Text(status)
-                    .font(.system(size: specialFontSize, weight: .semibold))
-                    .foregroundStyle(.green)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            } else if !state.suggestions.isEmpty {
-                suggestionsStrip
-            } else if let text = state.availableText, !text.isEmpty {
-                Button {
-                    onInsertDictatedText(text)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "text.insert")
-                            .font(.caption.weight(.bold))
-                        Text(text)
-                            .font(.system(size: specialFontSize - 1, weight: letterFontWeight))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: 36)
-                    .background(specialKeyFill.opacity(0.65), in: Capsule())
+        HStack(spacing: 8) {
+            switch state.dictationMode {
+            case .recording:
+                inPlaceRecordingBar
+            case .transcribing:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .scaleEffect(0.85)
+                    Text("Nettoyage…")
+                        .font(.system(size: specialFontSize - 1, weight: letterFontWeight))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+            case .idle:
+                idleTopBarContent
+            }
+        }
+        .frame(height: 38)
+        .padding(.horizontal, 4)
+    }
+
+    @ViewBuilder
+    private var idleTopBarContent: some View {
+        if let status = state.statusMessage {
+            Text(status)
+                .font(.system(size: specialFontSize - 1, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+        } else if !state.suggestions.isEmpty {
+            suggestionsStrip
+        } else if let text = state.availableText, !text.isEmpty {
+            Button {
+                onInsertDictatedText(text)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.insert")
+                        .font(.caption.weight(.bold))
+                    Text(text)
+                        .font(.system(size: specialFontSize - 1, weight: letterFontWeight))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: 34)
+                .background(specialKeyFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Insérer : \(text)")
+        } else if !state.hasFullAccess {
+            Text("Active « Accès complet » dans Réglages")
+                .font(.caption.weight(specialFontWeight))
+                .foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Spacer(minLength: 0)
+        }
+
+        // Right: Compact icon-only microphone button (no text)
+        if state.hasFullAccess {
+            if state.isBackgroundSessionReachable {
+                // In-place background recording (stays inside WhatsApp / Messages!)
+                Button(action: onStartInPlaceDictation) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: specialFontSize + 1, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.accentColor, in: Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Insérer : \(text)")
-            } else if !state.hasFullAccess {
-                Text("Active « Accès complet » dans Réglages")
-                    .font(.caption.weight(specialFontWeight))
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 6)
+                .accessibilityLabel("Dicter sur place")
             } else {
-                Spacer(minLength: 0)
-            }
-
-            // Right: Single icon-only dictation button (no text), PAC-safe SwiftUI Link
-            if state.hasFullAccess {
+                // First wake-up via PAC-safe SwiftUI Link (activates Hi-Fi background session)
                 Link(destination: KeyboardLayoutEngine.dictationURL(style: state.selectedStyle)) {
                     Image(systemName: "mic.fill")
-                        .font(.system(size: specialFontSize + 2, weight: .semibold))
+                        .font(.system(size: specialFontSize + 1, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 40, height: 36)
+                        .frame(width: 36, height: 36)
                         .background(Color.accentColor, in: Circle())
                 }
                 .accessibilityLabel("Dicter")
             }
         }
-        .frame(height: 40)
-        .padding(.horizontal, 4)
+    }
+
+    private var inPlaceRecordingBar: some View {
+        HStack(spacing: 10) {
+            Button(action: onCancelInPlaceDictation) {
+                Image(systemName: "xmark")
+                    .font(.system(size: specialFontSize - 1, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, height: 34)
+                    .background(specialKeyFill, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Annuler la dictée")
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 8, height: 8)
+                Text(formatTime(state.recordingSeconds))
+                    .font(.system(size: specialFontSize, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity)
+
+            Button(action: onStopInPlaceDictation) {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: specialFontSize - 1, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color.red, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Arrêter et insérer la dictée")
+        }
     }
 
     private var suggestionsStrip: some View {
@@ -165,7 +240,7 @@ struct KeyboardView: View {
                         .minimumScaleFactor(0.8)
                         .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
+                        .frame(height: 36)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -175,7 +250,7 @@ struct KeyboardView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - French Accent Picker Bar (on long-press vowel/c)
+    // MARK: - French Accent Picker Bar
 
     private var accentPickerBar: some View {
         HStack(spacing: 8) {
@@ -187,9 +262,9 @@ struct KeyboardView: View {
                         .font(.system(size: letterFontSize, weight: letterFontWeight))
                         .minimumScaleFactor(0.75)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(keyBorder(cornerRadius: 6))
+                        .frame(height: 36)
+                        .background(letterKeyFill, in: RoundedRectangle(cornerRadius: keyCornerRadius))
+                        .overlay(keyBorder(cornerRadius: keyCornerRadius))
                         .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
@@ -202,30 +277,32 @@ struct KeyboardView: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: specialFontSize, weight: specialFontWeight))
-                    .frame(width: 38, height: 38)
-                    .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 6))
+                    .frame(width: 36, height: 36)
+                    .background(specialKeyFill, in: RoundedRectangle(cornerRadius: keyCornerRadius))
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Fermer les accents")
         }
-        .frame(height: 40)
+        .frame(height: 38)
         .padding(.horizontal, 4)
     }
 
-    // MARK: - Native-Styled AZERTY / QWERTY Keyboard Grid
+    // MARK: - Pixel-Accurate iOS 27 Keyboard Grid
 
     private var keyboardGrid: some View {
         let rows = KeyboardLayoutEngine.rows(for: state.page, layout: state.layoutMode)
 
-        return VStack(spacing: 8) {
-            HStack(spacing: 5) {
+        return VStack(spacing: 10) {
+            // Row 1 (10 keys)
+            HStack(spacing: 5.5) {
                 ForEach(rows[0], id: \.self) { key in
                     characterKey(key)
                 }
             }
 
-            HStack(spacing: 5) {
+            // Row 2 (10 keys AZERTY / 9 keys QWERTY)
+            HStack(spacing: 5.5) {
                 if state.page == .letters && state.layoutMode == .qwerty {
                     Spacer(minLength: 10)
                 }
@@ -237,47 +314,57 @@ struct KeyboardView: View {
                 }
             }
 
-            HStack(spacing: 5) {
+            // Row 3 (Native Apple layout: Shift + W X C V B N + Backspace)
+            HStack(spacing: 5.5) {
                 if state.page == .letters {
                     shiftKey
                 } else {
                     symbolSubpageKey
                 }
 
+                Spacer(minLength: 4)
+
                 ForEach(rows[2], id: \.self) { key in
                     characterKey(key)
                 }
 
+                Spacer(minLength: 4)
+
                 backspaceKey
             }
 
-            HStack(spacing: 5) {
+            // Row 4 (123 + Globe if needed + clean FR EN spacebar + neutral Return key)
+            HStack(spacing: 6) {
                 pageToggleKey
 
                 if state.needsInputModeSwitchKey {
                     Button(action: onNextKeyboard) {
                         Image(systemName: "globe")
                             .font(.system(size: specialFontSize + 2, weight: specialFontWeight))
-                            .frame(width: 42, height: keyHeight - 2)
-                            .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(keyBorder(cornerRadius: 7))
+                            .frame(width: 44, height: keyHeight)
+                            .background(specialKeyFill, in: RoundedRectangle(cornerRadius: keyCornerRadius))
+                            .overlay(keyBorder(cornerRadius: keyCornerRadius))
                             .foregroundStyle(.primary)
-                            .shadow(color: keyShadow, radius: 0, y: 1)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Changer de clavier")
                 }
 
                 Button(action: onSpaceTap) {
-                    Text("espace")
-                        .font(.system(size: specialFontSize, weight: letterFontWeight))
-                        .minimumScaleFactor(0.8)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: keyHeight - 2)
-                        .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(keyBorder(cornerRadius: 7))
-                        .foregroundStyle(.primary)
-                        .shadow(color: keyShadow, radius: 0, y: 1)
+                    ZStack(alignment: .bottomTrailing) {
+                        RoundedRectangle(cornerRadius: keyCornerRadius)
+                            .fill(letterKeyFill)
+                            .overlay(keyBorder(cornerRadius: keyCornerRadius))
+                            .shadow(color: keyShadow, radius: 0, y: 1)
+
+                        Text(state.layoutMode == .azerty ? "FR EN" : "EN FR")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary.opacity(0.8))
+                            .padding(.trailing, 8)
+                            .padding(.bottom, 5)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: keyHeight)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Espace")
@@ -285,10 +372,11 @@ struct KeyboardView: View {
 
                 Button(action: onReturnTap) {
                     Image(systemName: "return")
-                        .font(.system(size: specialFontSize + 2, weight: .semibold))
-                        .frame(width: 72, height: keyHeight - 2)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
-                        .foregroundStyle(.white)
+                        .font(.system(size: specialFontSize + 2, weight: specialFontWeight))
+                        .frame(width: 82, height: keyHeight)
+                        .background(specialKeyFill, in: RoundedRectangle(cornerRadius: keyCornerRadius))
+                        .overlay(keyBorder(cornerRadius: keyCornerRadius))
+                        .foregroundStyle(.primary)
                         .shadow(color: keyShadow, radius: 0, y: 1)
                 }
                 .buttonStyle(.plain)
@@ -307,12 +395,12 @@ struct KeyboardView: View {
 
         return Text(display)
             .font(.system(size: letterFontSize, weight: letterFontWeight))
-            .minimumScaleFactor(0.72)
+            .minimumScaleFactor(0.75)
             .lineLimit(1)
             .frame(maxWidth: .infinity)
             .frame(height: keyHeight)
-            .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(keyBorder(cornerRadius: 6))
+            .background(letterKeyFill, in: RoundedRectangle(cornerRadius: keyCornerRadius))
+            .overlay(keyBorder(cornerRadius: keyCornerRadius))
             .foregroundStyle(.primary)
             .shadow(color: keyShadow, radius: 0, y: 1)
             .contentShape(Rectangle())
@@ -346,12 +434,12 @@ struct KeyboardView: View {
         return Button(action: onShiftTap) {
             Image(systemName: iconName)
                 .font(.system(size: specialFontSize + 2, weight: specialFontWeight))
-                .frame(width: 44, height: keyHeight)
+                .frame(width: 48, height: keyHeight)
                 .background(
                     state.shift.isUppercased ? letterKeyFill : specialKeyFill,
-                    in: RoundedRectangle(cornerRadius: 6)
+                    in: RoundedRectangle(cornerRadius: keyCornerRadius)
                 )
-                .overlay(keyBorder(cornerRadius: 6))
+                .overlay(keyBorder(cornerRadius: keyCornerRadius))
                 .foregroundStyle(.primary)
                 .shadow(color: keyShadow, radius: 0, y: 1)
         }
@@ -368,9 +456,9 @@ struct KeyboardView: View {
             Text(title)
                 .font(.system(size: specialFontSize - 1, weight: specialFontWeight))
                 .minimumScaleFactor(0.8)
-                .frame(width: 44, height: keyHeight)
-                .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(keyBorder(cornerRadius: 6))
+                .frame(width: 48, height: keyHeight)
+                .background(specialKeyFill, in: RoundedRectangle(cornerRadius: keyCornerRadius))
+                .overlay(keyBorder(cornerRadius: keyCornerRadius))
                 .foregroundStyle(.primary)
                 .shadow(color: keyShadow, radius: 0, y: 1)
         }
@@ -381,9 +469,9 @@ struct KeyboardView: View {
     private var backspaceKey: some View {
         Image(systemName: "delete.left")
             .font(.system(size: specialFontSize + 2, weight: specialFontWeight))
-            .frame(width: 44, height: keyHeight)
-            .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(keyBorder(cornerRadius: 6))
+            .frame(width: 48, height: keyHeight)
+            .background(specialKeyFill, in: RoundedRectangle(cornerRadius: keyCornerRadius))
+            .overlay(keyBorder(cornerRadius: keyCornerRadius))
             .foregroundStyle(.primary)
             .shadow(color: keyShadow, radius: 0, y: 1)
             .contentShape(Rectangle())
@@ -411,9 +499,9 @@ struct KeyboardView: View {
             Text(isLetters ? "123" : "ABC")
                 .font(.system(size: specialFontSize, weight: specialFontWeight))
                 .minimumScaleFactor(0.8)
-                .frame(width: 46, height: keyHeight - 2)
-                .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(keyBorder(cornerRadius: 7))
+                .frame(width: 52, height: keyHeight)
+                .background(specialKeyFill, in: RoundedRectangle(cornerRadius: keyCornerRadius))
+                .overlay(keyBorder(cornerRadius: keyCornerRadius))
                 .foregroundStyle(.primary)
                 .shadow(color: keyShadow, radius: 0, y: 1)
         }
@@ -421,24 +509,28 @@ struct KeyboardView: View {
         .accessibilityLabel(isLetters ? "Chiffres et symboles" : "Lettres")
     }
 
-    // MARK: - Native Apple Keyboard Adaptive Colors & Contrast
+    private func formatTime(_ seconds: Int) -> String {
+        String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    // MARK: - Exact iOS 27 Native Keyboard Colors
 
     private var letterKeyFill: Color {
         if colorScheme == .dark {
-            return colorSchemeContrast == .increased ? Color(white: 0.42) : Color(white: 0.34)
+            return colorSchemeContrast == .increased ? Color(white: 0.32) : Color(white: 0.25)
         }
         return Color.white
     }
 
     private var specialKeyFill: Color {
         if colorScheme == .dark {
-            return colorSchemeContrast == .increased ? Color(white: 0.28) : Color(white: 0.21)
+            return colorSchemeContrast == .increased ? Color(white: 0.22) : Color(white: 0.16)
         }
         return Color(red: 0.68, green: 0.70, blue: 0.74)
     }
 
     private var keyShadow: Color {
-        colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.32)
+        colorScheme == .dark ? Color.black.opacity(0.35) : Color.black.opacity(0.28)
     }
 
     @ViewBuilder

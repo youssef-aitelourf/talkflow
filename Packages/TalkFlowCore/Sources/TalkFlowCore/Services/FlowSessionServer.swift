@@ -1,0 +1,251 @@
+import Foundation
+import Network
+
+public enum FlowSessionStatus: String, Codable, Equatable, Sendable {
+    case idle
+    case recording
+    case transcribing
+}
+
+public struct FlowHealthResponse: Codable, Equatable, Sendable {
+    public let active: Bool
+    public let status: FlowSessionStatus
+    public let elapsedSeconds: Int
+
+    public init(active: Bool, status: FlowSessionStatus, elapsedSeconds: Int = 0) {
+        self.active = active
+        self.status = status
+        self.elapsedSeconds = elapsedSeconds
+    }
+}
+
+public struct FlowActionResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let text: String?
+    public let error: String?
+    public let needsForeground: Bool
+
+    public init(
+        ok: Bool,
+        text: String? = nil,
+        error: String? = nil,
+        needsForeground: Bool = false
+    ) {
+        self.ok = ok
+        self.text = text
+        self.error = error
+        self.needsForeground = needsForeground
+    }
+}
+
+public protocol FlowSessionRequestHandling: Sendable {
+    func handleHealth() async -> FlowHealthResponse
+    func handleStart(style: DictationStyle?) async -> FlowActionResponse
+    func handleStop() async -> FlowActionResponse
+    func handleCancel() async -> FlowActionResponse
+}
+
+/// Lightweight loopback-only HTTP server (127.0.0.1) allowing TalkFlowKeyboard
+/// to trigger in-place recording and receive cleaned text without leaving the host app.
+public final class FlowSessionServer: @unchecked Sendable {
+    public static let defaultPort: UInt16 = 48921
+
+    private let port: UInt16
+    private let handler: any FlowSessionRequestHandling
+    private let queue = DispatchQueue(label: "com.youssef.talkflow.flowserver")
+    private let lock = NSLock()
+    private var listener: NWListener?
+    private var boundPort: UInt16?
+
+    public init(port: UInt16 = FlowSessionServer.defaultPort, handler: any FlowSessionRequestHandling) {
+        self.port = port
+        self.handler = handler
+    }
+
+    public var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return listener != nil
+    }
+
+    public var activePort: UInt16? {
+        lock.lock()
+        defer { lock.unlock() }
+        return boundPort
+    }
+
+    public func start() throws {
+        stop()
+
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(
+            host: .ipv4(.loopback),
+            port: port == 0 ? .any : NWEndpoint.Port(rawValue: port)!
+        )
+
+        let newListener = try NWListener(using: params)
+        newListener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if case .ready = state {
+                self.lock.lock()
+                self.boundPort = newListener.port?.rawValue
+                self.lock.unlock()
+            }
+        }
+        newListener.newConnectionHandler = { [weak self] connection in
+            self?.handleConnection(connection)
+        }
+
+        lock.lock()
+        self.listener = newListener
+        lock.unlock()
+
+        newListener.start(queue: queue)
+    }
+
+    public func stop() {
+        lock.lock()
+        let current = listener
+        listener = nil
+        boundPort = nil
+        lock.unlock()
+        current?.cancel()
+    }
+
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, error in
+            guard let self, error == nil, let data, let raw = String(data: data, encoding: .utf8) else {
+                connection.cancel()
+                return
+            }
+
+            let firstLine = raw.split(separator: "\r\n", maxSplits: 1).first.map(String.init) ?? ""
+            let parts = firstLine.split(separator: " ")
+            let method = parts.first.map(String.init) ?? "GET"
+            let target = parts.count > 1 ? String(parts[1]) : "/"
+
+            Task {
+                let (statusCode, bodyData) = await self.route(method: method, target: target)
+                let response = Self.buildHTTPResponse(statusCode: statusCode, jsonBody: bodyData)
+                connection.send(content: response, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+            }
+        }
+    }
+
+    private func route(method: String, target: String) async -> (Int, Data) {
+        let components = URLComponents(string: "http://127.0.0.1\(target)")
+        let path = components?.path ?? "/"
+        let encoder = JSONEncoder()
+
+        switch (method.uppercased(), path) {
+        case ("GET", "/health"):
+            let resp = await handler.handleHealth()
+            return (200, (try? encoder.encode(resp)) ?? Data("{}".utf8))
+
+        case ("POST", "/start"):
+            let styleParam = components?.queryItems?.first(where: { $0.name == "style" })?.value
+            let style = styleParam.flatMap(DictationStyle.init(rawValue:))
+            let resp = await handler.handleStart(style: style)
+            return (resp.ok ? 200 : 400, (try? encoder.encode(resp)) ?? Data("{}".utf8))
+
+        case ("POST", "/stop"):
+            let resp = await handler.handleStop()
+            return (resp.ok ? 200 : 500, (try? encoder.encode(resp)) ?? Data("{}".utf8))
+
+        case ("POST", "/cancel"):
+            let resp = await handler.handleCancel()
+            return (200, (try? encoder.encode(resp)) ?? Data("{}".utf8))
+
+        default:
+            let err = FlowActionResponse(ok: false, error: "Not found")
+            return (404, (try? encoder.encode(err)) ?? Data("{}".utf8))
+        }
+    }
+
+    private static func buildHTTPResponse(statusCode: Int, jsonBody: Data) -> Data {
+        let reason: String
+        switch statusCode {
+        case 200: reason = "OK"
+        case 400: reason = "Bad Request"
+        case 404: reason = "Not Found"
+        default: reason = "Internal Server Error"
+        }
+
+        let header = "HTTP/1.1 \(statusCode) \(reason)\r\n"
+            + "Content-Type: application/json\r\n"
+            + "Content-Length: \(jsonBody.count)\r\n"
+            + "Connection: close\r\n\r\n"
+
+        var output = Data(header.utf8)
+        output.append(jsonBody)
+        return output
+    }
+}
+
+public struct FlowSessionClient: Sendable {
+    private let port: UInt16
+    private let session: URLSession
+
+    public init(port: UInt16 = FlowSessionServer.defaultPort, session: URLSession = .shared) {
+        self.port = port
+        self.session = session
+    }
+
+    public func checkHealth(timeout: TimeInterval = 0.35) async -> FlowHealthResponse? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = timeout
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(FlowHealthResponse.self, from: data)
+        else {
+            return nil
+        }
+        return decoded
+    }
+
+    public func startRecording(style: DictationStyle, timeout: TimeInterval = 2.0) async -> FlowActionResponse? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/start?style=\(style.rawValue)") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        guard let (data, _) = try? await session.data(for: req),
+              let decoded = try? JSONDecoder().decode(FlowActionResponse.self, from: data)
+        else {
+            return nil
+        }
+        return decoded
+    }
+
+    public func stopAndTranscribe(timeout: TimeInterval = 65.0) async -> FlowActionResponse? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/stop") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        guard let (data, _) = try? await session.data(for: req),
+              let decoded = try? JSONDecoder().decode(FlowActionResponse.self, from: data)
+        else {
+            return nil
+        }
+        return decoded
+    }
+
+    public func cancelRecording(timeout: TimeInterval = 2.0) async -> FlowActionResponse? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/cancel") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        guard let (data, _) = try? await session.data(for: req),
+              let decoded = try? JSONDecoder().decode(FlowActionResponse.self, from: data)
+        else {
+            return nil
+        }
+        return decoded
+    }
+}
