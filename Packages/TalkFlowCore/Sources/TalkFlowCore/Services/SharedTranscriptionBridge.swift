@@ -80,6 +80,7 @@ public final class SharedTranscriptionBridge {
     private static let preferredLayoutKey = "talkflow.bridge.preferredLayout.v1"
     private static let keyboardHapticsKey = "talkflow.bridge.keyboardHaptics.v1"
     private static let keyboardConfigKey = "talkflow.bridge.keyboardConfig.v1"
+    private static let keyboardHistoryQueueKey = "talkflow.bridge.keyboardHistoryQueue.v1"
 
     public let appGroupID: String?
     private let defaults: UserDefaults?
@@ -185,6 +186,39 @@ public final class SharedTranscriptionBridge {
             return nil
         }
         return config
+    }
+
+    /// Queues a dictation completed inside the keyboard extension so the host app imports it into History & Stats.
+    public func appendKeyboardHistoryRecord(_ record: TranscriptionRecord) {
+        guard let defaults else { return }
+        var queue = readKeyboardHistoryQueue()
+        queue.append(record)
+        if queue.count > 50 {
+            queue.removeFirst(queue.count - 50)
+        }
+        if let data = try? JSONEncoder().encode(queue) {
+            defaults.set(data, forKey: Self.keyboardHistoryQueueKey)
+        }
+    }
+
+    /// Drains all keyboard-originated dictation records so the host app can merge them into `TranscriptionHistoryStore`.
+    public func drainKeyboardHistoryRecords() -> [TranscriptionRecord] {
+        guard let defaults else { return [] }
+        let records = readKeyboardHistoryQueue()
+        if !records.isEmpty {
+            defaults.removeObject(forKey: Self.keyboardHistoryQueueKey)
+        }
+        return records
+    }
+
+    private func readKeyboardHistoryQueue() -> [TranscriptionRecord] {
+        guard let defaults,
+              let data = defaults.data(forKey: Self.keyboardHistoryQueueKey),
+              let decoded = try? JSONDecoder().decode([TranscriptionRecord].self, from: data)
+        else {
+            return []
+        }
+        return decoded
     }
 
     public static func discoverAppGroupID(bundle: Bundle = .main) -> String? {

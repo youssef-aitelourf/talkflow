@@ -91,6 +91,16 @@ final class DictationViewModel {
         refreshSetupStatus()
         evaluateInitialOnboarding()
         syncKeyboardTranscriptionConfig()
+        syncKeyboardHistory()
+    }
+
+    /// Imports dictations completed directly in the keyboard extension into TalkFlow's History & Stats.
+    func syncKeyboardHistory() {
+        let imported = sharedBridge.drainKeyboardHistoryRecords()
+        guard !imported.isEmpty else { return }
+        for record in imported {
+            history = historyStore.append(record)
+        }
     }
 
     func currentKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
@@ -116,6 +126,7 @@ final class DictationViewModel {
 
     func activateBackgroundBridge() {
         syncKeyboardTranscriptionConfig()
+        syncKeyboardHistory()
         if flowServer == nil {
             let handler = FlowSessionBridgeHandler(viewModel: self)
             let server = FlowSessionServer(handler: handler)
@@ -175,10 +186,16 @@ final class DictationViewModel {
         do {
             try audioRecorder.startRecording(
                 maxDurationSeconds: settings.maxRecordingSeconds,
-                allowBackgroundWithoutWarmStart: true
-            ) { [weak self] in
+                allowBackgroundWithoutWarmStart: true,
+                mixWithOthers: settings.backgroundSessionDuration.keepsSessionWarm
+            ) { [weak self] reason in
                 Task { @MainActor [weak self] in
-                    _ = await self?.handleRemoteStopAndTranscribe()
+                    guard let self else { return }
+                    if reason == .initialSilence {
+                        self.handleRemoteCancel()
+                    } else {
+                        _ = await self.handleRemoteStopAndTranscribe()
+                    }
                 }
             }
             state = .recording
@@ -425,9 +442,16 @@ final class DictationViewModel {
         do {
             try audioRecorder.startRecording(
                 maxDurationSeconds: settings.maxRecordingSeconds,
-                allowBackgroundWithoutWarmStart: false
-            ) { [weak self] in
-                self?.stopAndTranscribe()
+                allowBackgroundWithoutWarmStart: false,
+                mixWithOthers: settings.backgroundSessionDuration.keepsSessionWarm
+            ) { [weak self] reason in
+                guard let self else { return }
+                if reason == .initialSilence {
+                    self.cancelRecording()
+                    self.errorMessage = "Aucune voix détectée."
+                } else {
+                    self.stopAndTranscribe()
+                }
             }
             isBackgroundSessionActive = settings.backgroundSessionDuration.keepsSessionWarm
                 && flowServer?.isRunning == true

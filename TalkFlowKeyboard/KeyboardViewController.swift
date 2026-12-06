@@ -242,6 +242,27 @@ private final class SpellCheckerEngine {
     }
 }
 
+/// Process-scoped dictation state shared across `KeyboardViewController` lifecycles so
+/// iPhone screen rotation (which briefly calls `viewWillDisappear` or recreates the controller)
+/// NEVER interrupts an active voice recording or drops in-flight transcription results.
+@MainActor
+private final class KeyboardDictationSession {
+    static let shared = KeyboardDictationSession()
+
+    var webAudioCapture: WebAudioCapture?
+    var capturedPCM = Data()
+    var usingWebAudioCapture = false
+    var dictationMode: KeyboardDictationMode = .idle
+    var recordingSeconds: Int = 0
+    var speechMonitor: SpeechActivityMonitor?
+    var activeConfig: SharedKeyboardTranscriptionConfig?
+    var activeStyle: DictationStyle = .natural
+    var disappearGraceTask: Task<Void, Never>?
+    var isVisible: Bool = false
+
+    private init() {}
+}
+
 /// 100% Pure UIKit Keyboard Extension (ZERO SwiftUI runtime in the extension process!):
 /// - Cuts dirty RAM by ~22–25 MB so lazy `WKWebView` + `getUserMedia` stays safely under iOS's
 ///   keyboard Jetsam limit (eliminating crashes / forced fallback to another keyboard!).
@@ -259,10 +280,8 @@ final class KeyboardViewController: UIInputViewController {
     private let spellChecker = SpellCheckerEngine()
     private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
 
-    // Lazily allocated ONLY during active dictation & torn down immediately after to stay way below Jetsam limit
-    private var webAudioCapture: WebAudioCapture?
-    private var capturedPCM = Data()
-    private var usingWebAudioCapture = false
+    // Process-scoped dictation session survives screen rotation without cutting the mic
+    private var dictationSession: KeyboardDictationSession { KeyboardDictationSession.shared }
     private var cachedConfig: SharedKeyboardTranscriptionConfig?
     private var hasRemoteFlowSession = false
     private static let maxKeyboardRecordingSeconds = 180 // 3 min (~5.7 MB PCM, safe under Jetsam & 10 MB API cap)
@@ -361,10 +380,26 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        dictationSession.disappearGraceTask?.cancel()
+        dictationSession.disappearGraceTask = nil
+        dictationSession.isVisible = true
+
         reloadSharedPreferences()
         cachedCheckerLanguages = resolveCheckerLanguages()
         loadSupplementaryLexiconIfNeeded()
         impactGenerator.prepare()
+
+        // Restore live dictation state seamlessly after screen rotation
+        dictationMode = dictationSession.dictationMode
+        recordingSeconds = dictationSession.recordingSeconds
+        if dictationSession.usingWebAudioCapture, let liveCapture = dictationSession.webAudioCapture {
+            liveCapture.reattach(to: view)
+            bindWebAudioCaptureCallbacks(liveCapture)
+            if dictationMode == .recording {
+                startRecordingTimer()
+            }
+        }
+
         syncAutoCapitalization()
         syncViewsState()
 
@@ -379,20 +414,68 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        dictationSession.isVisible = false
         stopBackspaceRepeat()
         stopRecordingTimer()
         suggestionTask?.cancel()
         statusTask?.cancel()
-        if usingWebAudioCapture {
-            tearDownWebAudioCapture()
-            setDictationMode(.idle)
+
+        // Grace period (1.2 s) so iPhone screen rotation (viewWillDisappear -> viewWillAppear)
+        // keeps recording seamlessly without cutting the mic!
+        if dictationSession.usingWebAudioCapture && dictationSession.dictationMode == .recording {
+            let bridge = self.bridge
+            let client = self.transcriptionClient
+            dictationSession.disappearGraceTask?.cancel()
+            dictationSession.disappearGraceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled else { return }
+                let session = KeyboardDictationSession.shared
+                guard !session.isVisible, session.usingWebAudioCapture else { return }
+                let pcm = session.capturedPCM
+                let hadSpeech = session.speechMonitor?.hasDetectedSpeech ?? false
+                let elapsed = max(1, session.recordingSeconds)
+                let config = session.activeConfig
+                let style = session.activeStyle
+
+                session.capturedPCM.removeAll(keepingCapacity: false)
+                session.usingWebAudioCapture = false
+                session.speechMonitor = nil
+                session.webAudioCapture?.tearDown()
+                session.webAudioCapture = nil
+
+                if hadSpeech, pcm.count >= 3200, let config, config.isUsable {
+                    session.dictationMode = .transcribing
+                    let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
+                    if let text = try? await client.transcribe(
+                        audioData: wavData,
+                        audioFormat: "wav",
+                        provider: config.provider,
+                        model: config.model,
+                        apiKey: config.apiKey,
+                        systemPrompt: config.systemPrompt
+                    ) {
+                        let record = TranscriptionRecord(
+                            text: text,
+                            durationSeconds: TimeInterval(elapsed),
+                            provider: config.provider,
+                            model: config.model
+                        )
+                        bridge.appendKeyboardHistoryRecord(record)
+                        bridge.publish(
+                            SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
+                        )
+                    }
+                }
+                session.dictationMode = .idle
+                session.recordingSeconds = 0
+            }
         }
     }
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         spellChecker.releaseMemory()
-        if !usingWebAudioCapture {
+        if !dictationSession.usingWebAudioCapture {
             tearDownWebAudioCapture()
         }
     }
@@ -451,6 +534,11 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setDictationMode(_ mode: KeyboardDictationMode) {
         dictationMode = mode
+        dictationSession.dictationMode = mode
+        if mode == .idle {
+            recordingSeconds = 0
+            dictationSession.recordingSeconds = 0
+        }
         topBarView.setMode(mode, recordingSeconds: recordingSeconds)
         voicePadView?.update(mode: mode, needsGlobe: needsInputModeSwitchKey, hasFullAccess: hasFullAccess)
     }
@@ -605,13 +693,14 @@ final class KeyboardViewController: UIInputViewController {
             }
             if let health = await healthCheck, health.active {
                 self.hasRemoteFlowSession = true
-                if !self.usingWebAudioCapture {
+                if !self.dictationSession.usingWebAudioCapture {
                     let mapped: KeyboardDictationMode = switch health.status {
                     case .idle: .idle
                     case .recording: .recording
                     case .transcribing: .transcribing
                     }
                     self.recordingSeconds = health.elapsedSeconds
+                    self.dictationSession.recordingSeconds = health.elapsedSeconds
                     self.setDictationMode(mapped)
                     if mapped == .recording {
                         self.startRecordingTimer()
@@ -623,31 +712,54 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    // MARK: - Zero-Switch In-Keyboard Dictation (Lazy WebAudioCapture + Instant Mic Shutoff)
+    // MARK: - Zero-Switch In-Keyboard Dictation (Lazy WebAudioCapture + 5s Auto-Stop + Rotation Continuity)
 
     private func ensureWebAudioCapture() -> WebAudioCapture {
-        if let existing = webAudioCapture {
+        if let existing = dictationSession.webAudioCapture {
+            existing.attachIfNeeded(to: view)
+            bindWebAudioCaptureCallbacks(existing)
             return existing
         }
         let capture = WebAudioCapture()
+        bindWebAudioCaptureCallbacks(capture)
+        capture.attachIfNeeded(to: view)
+        dictationSession.webAudioCapture = capture
+        return capture
+    }
+
+    private func bindWebAudioCaptureCallbacks(_ capture: WebAudioCapture) {
         capture.onStarted = { [weak self] in
-            guard let self, self.usingWebAudioCapture else { return }
+            guard let self, self.dictationSession.usingWebAudioCapture else { return }
+            let now = CACurrentMediaTime()
+            self.dictationSession.speechMonitor = SpeechActivityMonitor(startedAt: now)
             self.recordingSeconds = 0
+            self.dictationSession.recordingSeconds = 0
             self.setDictationMode(.recording)
             self.startRecordingTimer()
         }
         capture.onAudioChunk = { [weak self] pcmChunk in
-            guard let self, self.usingWebAudioCapture else { return }
-            self.capturedPCM.append(pcmChunk)
+            guard let self, self.dictationSession.usingWebAudioCapture else { return }
+            self.dictationSession.capturedPCM.append(pcmChunk)
+
+            let rms = SpeechActivityMonitor.computePCM16RMS(pcmChunk)
+            let now = CACurrentMediaTime()
+            if self.dictationSession.speechMonitor == nil {
+                self.dictationSession.speechMonitor = SpeechActivityMonitor(startedAt: now)
+            }
+            if let decision = self.dictationSession.speechMonitor?.ingest(level: rms, now: now) {
+                self.handleSilenceDecision(decision)
+            }
         }
         capture.onInterrupted = { [weak self] _ in
-            guard let self, self.usingWebAudioCapture else { return }
+            guard let self, self.dictationSession.usingWebAudioCapture else { return }
             self.stopRecordingTimer()
-            let pcm = self.capturedPCM
-            self.capturedPCM.removeAll(keepingCapacity: false)
+            let pcm = self.dictationSession.capturedPCM
+            let hadSpeech = self.dictationSession.speechMonitor?.hasDetectedSpeech ?? false
+            let elapsed = max(1, self.recordingSeconds)
+            self.dictationSession.capturedPCM.removeAll(keepingCapacity: false)
             self.tearDownWebAudioCapture()
-            if pcm.count >= 3200 {
-                self.transcribeCapturedPCM(pcm)
+            if hadSpeech && pcm.count >= 3200 {
+                self.transcribeCapturedPCM(pcm, durationSeconds: TimeInterval(elapsed))
             } else {
                 self.setDictationMode(.idle)
             }
@@ -655,7 +767,7 @@ final class KeyboardViewController: UIInputViewController {
         capture.onFailed = { [weak self] reason in
             guard let self else { return }
             self.stopRecordingTimer()
-            self.capturedPCM.removeAll(keepingCapacity: false)
+            self.dictationSession.capturedPCM.removeAll(keepingCapacity: false)
             self.tearDownWebAudioCapture()
             self.setDictationMode(.idle)
 
@@ -667,15 +779,27 @@ final class KeyboardViewController: UIInputViewController {
                 self.flashStatus("Erreur micro : \(reason.prefix(32))")
             }
         }
-        capture.attachIfNeeded(to: view)
-        webAudioCapture = capture
-        return capture
+    }
+
+    private func handleSilenceDecision(_ decision: SpeechActivityMonitor.Decision) {
+        guard dictationSession.usingWebAudioCapture, dictationMode == .recording else { return }
+        switch decision {
+        case .continueRecording:
+            break
+        case .autoStopWithSpeech:
+            stopInPlaceDictation()
+        case .autoCancelNoSpeech:
+            cancelInPlaceDictation(statusMessage: "Aucune voix détectée")
+        }
     }
 
     private func tearDownWebAudioCapture() {
-        usingWebAudioCapture = false
-        webAudioCapture?.tearDown()
-        webAudioCapture = nil
+        dictationSession.disappearGraceTask?.cancel()
+        dictationSession.disappearGraceTask = nil
+        dictationSession.usingWebAudioCapture = false
+        dictationSession.speechMonitor = nil
+        dictationSession.webAudioCapture?.tearDown()
+        dictationSession.webAudioCapture = nil
     }
 
     private func startInPlaceDictation() {
@@ -690,16 +814,20 @@ final class KeyboardViewController: UIInputViewController {
         loadCachedTranscriptionConfig()
 
         // Priority 1: Direct in-keyboard WebAudioCapture (NEVER switches apps & cuts mic immediately on Stop!)
-        if cachedConfig?.isUsable == true {
+        if let config = cachedConfig, config.isUsable {
             guard AVAudioApplication.shared.recordPermission == .granted else {
                 flashStatus("Ouvre TalkFlow pour autoriser le micro")
                 return
             }
             // Release spellchecker memory before starting WebKit capture to stay far below Jetsam cap
             spellChecker.releaseMemory()
-            capturedPCM.removeAll(keepingCapacity: true)
-            usingWebAudioCapture = true
+            dictationSession.capturedPCM.removeAll(keepingCapacity: true)
+            dictationSession.usingWebAudioCapture = true
+            dictationSession.activeConfig = config
+            dictationSession.activeStyle = selectedStyle
+            dictationSession.speechMonitor = SpeechActivityMonitor(startedAt: CACurrentMediaTime())
             recordingSeconds = 0
+            dictationSession.recordingSeconds = 0
             setDictationMode(.recording)
             startRecordingTimer()
             let capture = ensureWebAudioCapture()
@@ -717,15 +845,16 @@ final class KeyboardViewController: UIInputViewController {
 
     private func stopInPlaceDictation() {
         guard dictationMode == .recording else { return }
+        let elapsed = max(1, recordingSeconds)
         stopRecordingTimer()
         triggerKeyHaptic(strong: true)
 
-        if usingWebAudioCapture {
-            let pcm = capturedPCM
-            capturedPCM.removeAll(keepingCapacity: false)
-            // Immediately stop WebKit mic tracks & free WKWebView -> Dynamic Island disappears INSTANTLY!
+        if dictationSession.usingWebAudioCapture {
+            let pcm = dictationSession.capturedPCM
+            dictationSession.capturedPCM.removeAll(keepingCapacity: false)
+            // Immediately stop WebKit mic tracks & free WKWebView -> Dynamic Island disappears & AirPods music resumes!
             tearDownWebAudioCapture()
-            transcribeCapturedPCM(pcm)
+            transcribeCapturedPCM(pcm, durationSeconds: TimeInterval(elapsed))
             return
         }
 
@@ -748,29 +877,35 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func cancelInPlaceDictation() {
+    private func cancelInPlaceDictation(statusMessage: String? = nil) {
         stopRecordingTimer()
         setDictationMode(.idle)
         triggerKeyHaptic(strong: false)
 
-        if usingWebAudioCapture {
-            capturedPCM.removeAll(keepingCapacity: false)
+        if dictationSession.usingWebAudioCapture {
+            dictationSession.capturedPCM.removeAll(keepingCapacity: false)
             tearDownWebAudioCapture()
+            if let statusMessage {
+                flashStatus(statusMessage)
+            }
             return
         }
 
         Task { [flowClient] in
             _ = await flowClient.cancelRecording()
         }
+        if let statusMessage {
+            flashStatus(statusMessage)
+        }
     }
 
-    private func transcribeCapturedPCM(_ pcm: Data) {
+    private func transcribeCapturedPCM(_ pcm: Data, durationSeconds: TimeInterval) {
         guard pcm.count >= 1600 else {
             setDictationMode(.idle)
             flashStatus("Audio trop court")
             return
         }
-        guard let config = cachedConfig, config.isUsable else {
+        guard let config = dictationSession.activeConfig ?? cachedConfig, config.isUsable else {
             setDictationMode(.idle)
             flashStatus("Clé API manquante")
             return
@@ -778,11 +913,13 @@ final class KeyboardViewController: UIInputViewController {
 
         setDictationMode(.transcribing)
         let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
+        let style = dictationSession.activeStyle
+        let bridge = self.bridge
+        let client = self.transcriptionClient
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
             do {
-                let text = try await self.transcriptionClient.transcribe(
+                let text = try await client.transcribe(
                     audioData: wavData,
                     audioFormat: "wav",
                     provider: config.provider,
@@ -790,11 +927,32 @@ final class KeyboardViewController: UIInputViewController {
                     apiKey: config.apiKey,
                     systemPrompt: config.systemPrompt
                 )
-                self.setDictationMode(.idle)
-                self.insertDictatedText(text)
+
+                // Always persist into shared History & Bridge so nothing is ever lost (even across rotation/dismissal)
+                let record = TranscriptionRecord(
+                    text: text,
+                    durationSeconds: durationSeconds,
+                    provider: config.provider,
+                    model: config.model
+                )
+                bridge.appendKeyboardHistoryRecord(record)
+                let payload = SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
+                bridge.publish(payload)
+
+                KeyboardDictationSession.shared.dictationMode = .idle
+                KeyboardDictationSession.shared.recordingSeconds = 0
+
+                if let self, KeyboardDictationSession.shared.isVisible {
+                    self.setDictationMode(.idle)
+                    self.insertDictatedText(text, markBridgeID: payload.id)
+                }
             } catch {
-                self.setDictationMode(.idle)
-                self.flashStatus(error.localizedDescription)
+                KeyboardDictationSession.shared.dictationMode = .idle
+                KeyboardDictationSession.shared.recordingSeconds = 0
+                if let self {
+                    self.setDictationMode(.idle)
+                    self.flashStatus(error.localizedDescription)
+                }
             }
         }
     }
@@ -826,10 +984,18 @@ final class KeyboardViewController: UIInputViewController {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, self.dictationMode == .recording else { break }
                 self.recordingSeconds += 1
+                self.dictationSession.recordingSeconds = self.recordingSeconds
                 self.topBarView.updateRecordingSeconds(self.recordingSeconds)
-                if self.usingWebAudioCapture && self.recordingSeconds >= Self.maxKeyboardRecordingSeconds {
-                    self.stopInPlaceDictation()
-                    break
+                if self.dictationSession.usingWebAudioCapture {
+                    if let decision = self.dictationSession.speechMonitor?.evaluate(now: CACurrentMediaTime()),
+                       decision != .continueRecording {
+                        self.handleSilenceDecision(decision)
+                        break
+                    }
+                    if self.recordingSeconds >= Self.maxKeyboardRecordingSeconds {
+                        self.stopInPlaceDictation()
+                        break
+                    }
                 }
             }
         }
