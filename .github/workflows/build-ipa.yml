@@ -1,4 +1,4 @@
-name: Test & Build SideStore IPA
+name: Test, Build & Publish SideStore Source
 
 on:
   push:
@@ -60,21 +60,44 @@ jobs:
             CODE_SIGN_IDENTITY="-" \
             test
 
-      - name: Build unsigned IPA for SideStore
+      - name: Build unsigned IPA & generate SideStore source.json
+        env:
+          APP_VERSION: "0.3.${{ github.run_number }}"
+          BUILD_NUMBER: "${{ github.run_number }}"
         run: |
-          chmod +x scripts/build-ipa.sh
+          chmod +x scripts/build-ipa.sh scripts/generate-source.py
           ./scripts/build-ipa.sh
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          python3 scripts/generate-source.py \
+            --repo "${{ github.repository }}" \
+            --version "${APP_VERSION}" \
+            --build "${BUILD_NUMBER}" \
+            --ipa "build/TalkFlow.ipa" \
+            --notes "${COMMIT_MSG}" \
+            --output "build/source.json"
 
-      - name: Upload TalkFlow.ipa artifact
+      - name: Upload TalkFlow.ipa and source.json artifacts
         uses: actions/upload-artifact@v4
         with:
           name: TalkFlow-IPA
-          path: build/TalkFlow.ipa
+          path: |
+            build/TalkFlow.ipa
+            build/source.json
           retention-days: 30
 
-      - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish rolling latest release for SideStore auto-updates
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          files: build/TalkFlow.ipa
-          generate_release_notes: true
+          tag_name: latest
+          name: "TalkFlow v0.3.${{ github.run_number }}"
+          make_latest: true
+          files: |
+            build/TalkFlow.ipa
+            build/source.json
+            TalkFlowApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          body: |
+            Dernière version vérifiée sur Simulateur iOS (`v0.3.${{ github.run_number }}`).
+
+            URL Source SideStore :
+            `https://github.com/${{ github.repository }}/releases/download/latest/source.json`

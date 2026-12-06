@@ -28,6 +28,14 @@ rm -rf "${BUILD_DIR}"
 mkdir -p "${PAYLOAD_DIR}"
 
 echo "==> Compilation Release pour iOS (non signé pour SideStore)..."
+VERSION_FLAGS=()
+if [[ -n "${APP_VERSION:-}" ]]; then
+  VERSION_FLAGS+=(MARKETING_VERSION="${APP_VERSION}")
+fi
+if [[ -n "${BUILD_NUMBER:-}" ]]; then
+  VERSION_FLAGS+=(CURRENT_PROJECT_VERSION="${BUILD_NUMBER}")
+fi
+
 xcodebuild \
   -project TalkFlow.xcodeproj \
   -scheme TalkFlow \
@@ -38,6 +46,7 @@ xcodebuild \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \
   AD_HOC_CODE_SIGNING_ALLOWED=YES \
+  ${VERSION_FLAGS[@]+"${VERSION_FLAGS[@]}"} \
   build
 
 APP_PATH="${DERIVED_DATA_DIR}/Build/Products/Release-iphoneos/TalkFlow.app"
