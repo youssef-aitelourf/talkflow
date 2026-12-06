@@ -136,7 +136,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if let health = await self.flowClient.checkHealth(timeout: 0.35), health.active {
+            if let health = await self.flowClient.checkHealth(timeout: 0.65), health.active {
                 self.state.isBackgroundSessionReachable = true
                 self.state.dictationMode = switch health.status {
                 case .idle: .idle

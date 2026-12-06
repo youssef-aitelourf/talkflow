@@ -71,4 +71,15 @@ struct FlowSessionServerTests {
         let cancelResp = try #require(await client.cancelRecording())
         #expect(cancelResp.ok)
     }
+
+    @Test("WAVEncoder produces valid 44-byte RIFF/WAVE header for 16kHz mono PCM")
+    func wavEncoderHeader() {
+        let pcm = Data(repeating: 0x01, count: 3200)
+        let wav = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
+        #expect(wav.count == 44 + 3200)
+        #expect(String(data: wav.subdata(in: 0..<4), encoding: .ascii) == "RIFF")
+        #expect(String(data: wav.subdata(in: 8..<12), encoding: .ascii) == "WAVE")
+        #expect(String(data: wav.subdata(in: 12..<16), encoding: .ascii) == "fmt ")
+        #expect(String(data: wav.subdata(in: 36..<40), encoding: .ascii) == "data")
+    }
 }

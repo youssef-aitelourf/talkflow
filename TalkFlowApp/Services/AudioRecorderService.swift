@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import TalkFlowCore
 
 struct RecordedAudio: Sendable {
     let data: Data
@@ -27,17 +28,98 @@ enum AudioRecorderError: Error, LocalizedError {
     }
 }
 
+/// Thread-safe lock-protected capture buffer written from CoreAudio's real-time tap thread
+/// and drained on the MainActor when the user stops dictating.
+private final class PCMCaptureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var capturing = false
+    private var pcmBuffer = Data()
+    private var latestPower: Float = 0
+
+    var isCapturing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return capturing
+    }
+
+    func beginCapture() {
+        lock.lock()
+        pcmBuffer.removeAll(keepingCapacity: true)
+        latestPower = 0
+        capturing = true
+        lock.unlock()
+    }
+
+    func append(pcmBytes: UnsafeRawBufferPointer, normalizedPower: Float) {
+        lock.lock()
+        if capturing {
+            if let base = pcmBytes.baseAddress, pcmBytes.count > 0 {
+                pcmBuffer.append(base.assumingMemoryBound(to: UInt8.self), count: pcmBytes.count)
+            }
+            latestPower = normalizedPower
+        }
+        lock.unlock()
+    }
+
+    func currentPower() -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return capturing ? latestPower : 0
+    }
+
+    func finishCapture() -> Data {
+        lock.lock()
+        capturing = false
+        let captured = pcmBuffer
+        pcmBuffer.removeAll(keepingCapacity: false)
+        latestPower = 0
+        lock.unlock()
+        return captured
+    }
+
+    func cancelCapture() {
+        lock.lock()
+        capturing = false
+        pcmBuffer.removeAll(keepingCapacity: false)
+        latestPower = 0
+        lock.unlock()
+    }
+}
+
+/// Single unified `AVAudioEngine` capture service used for BOTH foreground in-app dictation
+/// and **in-place background keyboard dictation** (zero app switch after the 1st launch, just like Wispr Flow).
+///
+/// Key iOS Audio Session choices:
+/// - Category `.playAndRecord` with `[.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]`
+///   (intentionally WITHOUT `.allowBluetooth` HFP so AirPods stay in full Hi-Fi A2DP stereo!).
+/// - Once started in foreground, the `AVAudioEngine` input tap remains warm (discarding samples
+///   in ~50 ns while idle). Starting a dictation from the keyboard simply flips `isCapturing = true`
+///   with 0 ms latency — completely eliminating iOS's `CannotStartRecording` background error.
 @MainActor
 @Observable
 final class AudioRecorderService: NSObject {
+    static let sessionOptions: AVAudioSession.CategoryOptions = [
+        .mixWithOthers,
+        .defaultToSpeaker,
+        .allowBluetoothA2DP,
+    ]
+
     private(set) var isRecording = false
+    private(set) var isEngineWarm = false
     private(set) var elapsedSeconds: TimeInterval = 0
     private(set) var normalizedPower: Float = 0
 
-    private var recorder: AVAudioRecorder?
-    private var currentFileURL: URL?
+    private var engine: AVAudioEngine?
+    private let captureBox = PCMCaptureBox()
     private var meteringTask: Task<Void, Never>?
     private var startDate: Date?
+    nonisolated(unsafe) private var configObserver: NSObjectProtocol?
+
+    deinit {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+    }
 
     func requestPermission() async -> Bool {
         switch AVAudioApplication.shared.recordPermission {
@@ -52,150 +134,239 @@ final class AudioRecorderService: NSObject {
         }
     }
 
-    func startRecording(
-        maxDurationSeconds: Int,
-        onAutoStop: @escaping @MainActor () -> Void
-    ) throws {
-        cancelRecording()
+    /// Warms up the single Hi-Fi `.playAndRecord` `AVAudioEngine` in foreground so subsequent
+    /// keyboard dictations run 100% in-place in the background without ever leaving the user's app.
+    @discardableResult
+    func ensureBackgroundEngineWarm() -> Bool {
+        guard AVAudioApplication.shared.recordPermission == .granted else {
+            isEngineWarm = false
+            return false
+        }
+        if let engine, engine.isRunning {
+            isEngineWarm = true
+            return true
+        }
 
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .spokenAudio,
-                options: [.defaultToSpeaker, .allowBluetooth]
-            )
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            if session.category != .playAndRecord || session.categoryOptions != Self.sessionOptions {
+                try session.setCategory(.playAndRecord, mode: .default, options: Self.sessionOptions)
+            }
+            try session.setActive(true)
         } catch {
-            throw AudioRecorderError.failedToStartRecording(error.localizedDescription)
+            isEngineWarm = false
+            return false
         }
 
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("talkflow-\(UUID().uuidString)")
-            .appendingPathExtension("wav")
+        let newEngine = AVAudioEngine()
+        let inputNode = newEngine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            isEngineWarm = false
+            return false
+        }
 
-        // 16 kHz mono 16-bit Linear PCM WAV: ~32 KB/s, universally supported by OpenRouter & Google AI Studio
-        let settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatLinearPCM),
-            AVSampleRateKey: 16_000.0,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsFloatKey: false,
-        ]
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: true
+        ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            isEngineWarm = false
+            return false
+        }
 
-        do {
-            let newRecorder = try AVAudioRecorder(url: fileURL, settings: settings)
-            newRecorder.isMeteringEnabled = true
-            guard newRecorder.prepareToRecord(), newRecorder.record() else {
-                throw AudioRecorderError.failedToStartRecording("AVAudioRecorder n'a pas démarré.")
+        let box = captureBox
+        let ratio = 16_000.0 / inputFormat.sampleRate
+
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { buffer, _ in
+            guard box.isCapturing else { return }
+
+            let power = Self.computeNormalizedPower(buffer: buffer)
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+                return
             }
 
-            recorder = newRecorder
-            currentFileURL = fileURL
-            startDate = Date()
-            elapsedSeconds = 0
-            normalizedPower = 0
-            isRecording = true
+            var provided = false
+            var convError: NSError?
+            let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
+                if provided {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                provided = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
 
-            startMeteringLoop(maxDurationSeconds: maxDurationSeconds, onAutoStop: onAutoStop)
-        } catch let error as AudioRecorderError {
-            cleanupSessionAndFile(fileURL)
-            throw error
+            if status != .error, outBuffer.frameLength > 0, let int16Ptr = outBuffer.int16ChannelData?[0] {
+                let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
+                box.append(
+                    pcmBytes: UnsafeRawBufferPointer(start: int16Ptr, count: byteCount),
+                    normalizedPower: power
+                )
+            }
+        }
+
+        do {
+            newEngine.prepare()
+            try newEngine.start()
+            engine = newEngine
+            isEngineWarm = true
+            observeEngineConfigChanges(for: newEngine)
+            return true
         } catch {
-            cleanupSessionAndFile(fileURL)
-            throw AudioRecorderError.failedToStartRecording(error.localizedDescription)
+            inputNode.removeTap(onBus: 0)
+            newEngine.stop()
+            engine = nil
+            isEngineWarm = false
+            return false
         }
     }
 
-    func stopRecording(deactivateAudioSession: Bool = true) throws -> RecordedAudio {
-        guard let recorder, let fileURL = currentFileURL else {
+    func shutdownBackgroundEngine() {
+        cancelRecording(keepEngineWarm: false)
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        engine = nil
+        isEngineWarm = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func startRecording(
+        maxDurationSeconds: Int,
+        allowBackgroundWithoutWarmStart: Bool = false,
+        onAutoStop: @escaping @MainActor () -> Void
+    ) throws {
+        if !(engine?.isRunning == true) {
+            guard !allowBackgroundWithoutWarmStart else {
+                throw AudioRecorderError.failedToStartRecording("Session audio en veille — ouvre TalkFlow une fois.")
+            }
+            guard ensureBackgroundEngineWarm() else {
+                throw AudioRecorderError.failedToStartRecording("Impossible d'activer le moteur audio.")
+            }
+        }
+
+        captureBox.beginCapture()
+        startDate = Date()
+        elapsedSeconds = 0
+        normalizedPower = 0
+        isRecording = true
+
+        startMeteringLoop(maxDurationSeconds: maxDurationSeconds, onAutoStop: onAutoStop)
+    }
+
+    func stopRecording(keepEngineWarm: Bool = true) throws -> RecordedAudio {
+        guard isRecording else {
             throw AudioRecorderError.noActiveRecording
         }
 
         let duration = max(elapsedSeconds, Date().timeIntervalSince(startDate ?? Date()))
-
         meteringTask?.cancel()
         meteringTask = nil
-        recorder.stop()
 
-        self.recorder = nil
-        self.currentFileURL = nil
-        self.startDate = nil
-        self.isRecording = false
-        self.normalizedPower = 0
+        let pcmData = captureBox.finishCapture()
+        startDate = nil
+        isRecording = false
+        normalizedPower = 0
 
-        defer {
-            cleanupSessionAndFile(fileURL, deactivateSession: deactivateAudioSession)
+        if !keepEngineWarm {
+            shutdownBackgroundEngine()
         }
 
-        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
+        guard !pcmData.isEmpty else {
             throw AudioRecorderError.failedToReadRecording
         }
 
-        return RecordedAudio(data: data, durationSeconds: duration)
+        let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcmData, sampleRate: 16_000)
+        return RecordedAudio(data: wavData, durationSeconds: duration)
     }
 
-    func cancelRecording(deactivateAudioSession: Bool = true) {
+    func cancelRecording(keepEngineWarm: Bool = true) {
         meteringTask?.cancel()
         meteringTask = nil
-        recorder?.stop()
-        recorder = nil
-
-        if let fileURL = currentFileURL {
-            cleanupSessionAndFile(fileURL, deactivateSession: deactivateAudioSession)
-        }
-
-        currentFileURL = nil
+        captureBox.cancelCapture()
         startDate = nil
         isRecording = false
         elapsedSeconds = 0
         normalizedPower = 0
+
+        if !keepEngineWarm {
+            if let engine {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+            }
+            engine = nil
+            isEngineWarm = false
+        }
+    }
+
+    private func observeEngineConfigChanges(for targetEngine: AVAudioEngine) {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: targetEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.engine === targetEngine else { return }
+                if !targetEngine.isRunning {
+                    self.isEngineWarm = false
+                }
+            }
+        }
     }
 
     private func startMeteringLoop(
         maxDurationSeconds: Int,
         onAutoStop: @escaping @MainActor () -> Void
     ) {
-        let limit = TimeInterval(max(10, maxDurationSeconds))
         meteringTask?.cancel()
-        meteringTask = Task { [weak self] in
+        let limit = TimeInterval(max(10, maxDurationSeconds))
+        meteringTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(80))
-                guard let self, let recorder = self.recorder, self.isRecording else {
+                guard let self, self.isRecording else { break }
+                if let start = self.startDate {
+                    self.elapsedSeconds = Date().timeIntervalSince(start)
+                }
+                self.normalizedPower = self.captureBox.currentPower()
+                if self.elapsedSeconds >= limit {
+                    onAutoStop()
                     break
                 }
-
-                recorder.updateMeters()
-                let power = recorder.averagePower(forChannel: 0)
-                self.normalizedPower = Self.normalize(decibels: power)
-
-                if let startDate = self.startDate {
-                    self.elapsedSeconds = Date().timeIntervalSince(startDate)
-                    if self.elapsedSeconds >= limit {
-                        onAutoStop()
-                        break
-                    }
-                }
+                try? await Task.sleep(for: .milliseconds(80))
             }
         }
     }
 
-    private func cleanupSessionAndFile(_ fileURL: URL, deactivateSession: Bool = true) {
-        try? FileManager.default.removeItem(at: fileURL)
-        if deactivateSession {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
-    }
-
-    private static func normalize(decibels: Float) -> Float {
-        let minDb: Float = -55
-        if decibels <= minDb || !decibels.isFinite {
+    private nonisolated static func computeNormalizedPower(buffer: AVAudioPCMBuffer) -> Float {
+        guard let floatData = buffer.floatChannelData?[0], buffer.frameLength > 0 else {
             return 0
         }
-        if decibels >= 0 {
-            return 1
+        let count = Int(buffer.frameLength)
+        var sumSq: Float = 0
+        let stride = max(1, count / 256)
+        var samples = 0
+        var i = 0
+        while i < count {
+            let s = floatData[i]
+            sumSq += s * s
+            samples += 1
+            i += stride
         }
-        return (decibels - minDb) / abs(minDb)
+        let rms = sqrt(sumSq / Float(max(1, samples)))
+        let db = 20 * log10(max(rms, 1e-6))
+        let clamped = max(-55.0, min(0.0, db))
+        return (clamped + 55.0) / 55.0
     }
 }

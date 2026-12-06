@@ -51,7 +51,6 @@ final class DictationViewModel {
     private static let onboardingDismissedKey = "talkflow.onboardingDismissed.v1"
     private static let idleAutoShutdownSeconds: TimeInterval = 15 * 60
 
-    private let silentKeeper = SilentAudioSessionKeeper()
     private var flowServer: FlowSessionServer?
     private var idleShutdownTask: Task<Void, Never>?
 
@@ -94,10 +93,8 @@ final class DictationViewModel {
             try? server.start()
             flowServer = server
         }
-        if state != .recording {
-            silentKeeper.startSilentPlaybackMode()
-        }
-        isBackgroundSessionActive = flowServer?.isRunning == true
+        let engineReady = audioRecorder.ensureBackgroundEngineWarm()
+        isBackgroundSessionActive = flowServer?.isRunning == true && engineReady
         resetIdleShutdownTimer()
     }
 
@@ -106,7 +103,7 @@ final class DictationViewModel {
         idleShutdownTask = nil
         flowServer?.stop()
         flowServer = nil
-        silentKeeper.stopCompletely()
+        audioRecorder.shutdownBackgroundEngine()
         isBackgroundSessionActive = false
     }
 
@@ -135,9 +132,11 @@ final class DictationViewModel {
             return FlowActionResponse(ok: false, error: "Permission micro requise", needsForeground: true)
         }
 
-        silentKeeper.pauseForRecording()
         do {
-            try audioRecorder.startRecording(maxDurationSeconds: settings.maxRecordingSeconds) { [weak self] in
+            try audioRecorder.startRecording(
+                maxDurationSeconds: settings.maxRecordingSeconds,
+                allowBackgroundWithoutWarmStart: true
+            ) { [weak self] in
                 Task { @MainActor [weak self] in
                     _ = await self?.handleRemoteStopAndTranscribe()
                 }
@@ -146,8 +145,7 @@ final class DictationViewModel {
             resetIdleShutdownTimer()
             return FlowActionResponse(ok: true)
         } catch {
-            // iOS may require foreground activation to open microphone; restore silent Hi-Fi playback
-            silentKeeper.startSilentPlaybackMode()
+            isBackgroundSessionActive = false
             return FlowActionResponse(ok: false, error: error.localizedDescription, needsForeground: true)
         }
     }
@@ -159,15 +157,11 @@ final class DictationViewModel {
 
         let audio: RecordedAudio
         do {
-            audio = try audioRecorder.stopRecording(deactivateAudioSession: false)
+            audio = try audioRecorder.stopRecording(keepEngineWarm: true)
         } catch {
             state = .idle
-            silentKeeper.startSilentPlaybackMode()
             return FlowActionResponse(ok: false, error: error.localizedDescription)
         }
-
-        // Immediately release mic and return to silent .playback + .mixWithOthers (restores AirPods Hi-Fi!)
-        silentKeeper.startSilentPlaybackMode()
         lastRecordedAudio = audio
         state = .transcribing
         errorMessage = nil
@@ -213,10 +207,9 @@ final class DictationViewModel {
 
     func handleRemoteCancel() {
         if state == .recording {
-            audioRecorder.cancelRecording(deactivateAudioSession: false)
+            audioRecorder.cancelRecording(keepEngineWarm: true)
             state = .idle
         }
-        silentKeeper.startSilentPlaybackMode()
         resetIdleShutdownTimer()
     }
 
@@ -379,17 +372,18 @@ final class DictationViewModel {
             return
         }
 
-        silentKeeper.pauseForRecording()
         do {
             try audioRecorder.startRecording(
-                maxDurationSeconds: settings.maxRecordingSeconds
+                maxDurationSeconds: settings.maxRecordingSeconds,
+                allowBackgroundWithoutWarmStart: false
             ) { [weak self] in
                 self?.stopAndTranscribe()
             }
+            isBackgroundSessionActive = flowServer?.isRunning == true && audioRecorder.isEngineWarm
             state = .recording
+            resetIdleShutdownTimer()
             triggerImpactHaptic(style: .medium)
         } catch {
-            silentKeeper.startSilentPlaybackMode()
             errorMessage = error.localizedDescription
             triggerErrorHaptic()
         }
@@ -397,10 +391,7 @@ final class DictationViewModel {
 
     func cancelRecording() {
         guard state == .recording else { return }
-        audioRecorder.cancelRecording(deactivateAudioSession: !isBackgroundSessionActive)
-        if isBackgroundSessionActive {
-            silentKeeper.startSilentPlaybackMode()
-        }
+        audioRecorder.cancelRecording(keepEngineWarm: isBackgroundSessionActive)
         state = .idle
         isKeyboardSession = false
         triggerImpactHaptic(style: .light)
@@ -410,19 +401,13 @@ final class DictationViewModel {
         guard state == .recording else { return }
 
         do {
-            let audio = try audioRecorder.stopRecording(deactivateAudioSession: !isBackgroundSessionActive)
-            if isBackgroundSessionActive {
-                silentKeeper.startSilentPlaybackMode()
-            }
+            let audio = try audioRecorder.stopRecording(keepEngineWarm: true)
             lastRecordedAudio = audio
             triggerImpactHaptic(style: .light)
             Task {
                 await transcribe(audio: audio)
             }
         } catch {
-            if isBackgroundSessionActive {
-                silentKeeper.startSilentPlaybackMode()
-            }
             state = .idle
             errorMessage = error.localizedDescription
             triggerErrorHaptic()
