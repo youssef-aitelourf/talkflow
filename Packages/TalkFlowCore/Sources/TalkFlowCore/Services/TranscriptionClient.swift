@@ -67,7 +67,7 @@ public struct TranscriptionClient: Sendable {
         )
 
         let text = try await send(payload: payload, provider: provider, apiKey: trimmedKey)
-        let cleaned = Self.stripInlineThoughtTags(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = Self.sanitizeOutput(text)
         guard !cleaned.isEmpty else {
             throw TranscriptionError.emptyResponse
         }
@@ -112,6 +112,20 @@ public struct TranscriptionClient: Sendable {
             return "none"
         }
         return nil
+    }
+
+    static func sanitizeOutput(_ text: String) -> String {
+        var result = stripInlineThoughtTags(text)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        // Collapse accidental double/multiple spaces on the same line
+        result = result.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+        // Strip trailing spaces before line breaks and leading spaces after line breaks
+        result = result.replacingOccurrences(of: #"[ \t]+\n"#, with: "\n", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"\n[ \t]+"#, with: "\n", options: .regularExpression)
+        // Preserve intentional paragraph breaks (\n\n) while preventing excessive blank gaps
+        result = result.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func stripInlineThoughtTags(_ text: String) -> String {

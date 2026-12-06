@@ -63,9 +63,16 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
             - Preserve EVERY word and expression in its original spoken language. NEVER translate between French and English.
             """,
             """
+            ORTHOGRAPHY & TYPOGRAPHY (STRICT):
+            - Produce impeccable spelling, accents, agreements, and hyphens (e.g. "cette voie-là", "peut-être", "c'est-à-dire", "qu'est-ce que").
+            - Capitalize standard technical acronyms properly (PDF, API, VPN, SSH, URL, SQL, CSV, DNS, IP, HTML, JSON, HTTP, iOS, macOS).
+            - Never emit double spaces, stray spaces before commas/periods, or trailing whitespace.
+            """,
+            """
             OUTPUT CONSTRAINTS (STRICT):
             - Return ONLY the polished text ready to paste into another app.
             - No preamble, no quotes around the output, no markdown code fences, no commentary.
+            - If the audio contains only silence, background noise, or no intelligible speech, output an empty string.
             """,
         ]
 
@@ -118,11 +125,16 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
             1. SELF-CORRECTIONS & COURSE CHANGES (HIGHEST PRIORITY):
                - Speakers frequently correct themselves mid-sentence or at the end (e.g. "mardi prochain vers 19h ... plutôt lundi 19h", "non pardon jeudi", "send it to John, actually make that Sarah", "wait make that 10").
                - ALWAYS apply corrections retroactively: DELETE the superseded phrase and integrate ONLY the final intended version naturally into the sentence.
-            2. CONCISENESS & ANTI-REDUNDANCY:
-               - Remove verbal fillers ("euh", "du coup", "genre", "en fait", "disons", "voilà", "bah", "um", "uh", "like", "you know", "I mean"), false starts, stutters, and clumsy word repetitions (e.g. "développement et planification des étapes de développement suivantes" -> "développement et planifier les prochaines étapes").
-               - Keep the speaker's authentic tone and complete meaning; never invent facts.
+            2. TIGHTEN SPOKEN PHRASING WITHOUT LOSING VOICE:
+               - Remove verbal fillers ("euh", "du coup", "genre", "en fait", "disons", "voilà", "bah", "um", "uh", "like", "you know", "I mean") AND vague spoken padding ("ou quelque chose comme ça", "un truc comme ça", "et ça devrait être tout", "comme ça au moins", "or something like that", "kind of like").
+               - Smooth out spoken dislocations and clumsy word repetitions into crisp, natural written sentences while keeping the speaker's authentic, direct tone and complete meaning. Never invent facts.
+               - Examples:
+                 • Spoken: "pendant un court moment, c'est-à-dire 15 minutes ou quelque chose comme ça, les deux licences marchent"
+                   Clean: "pendant une quinzaine de minutes, les deux licences fonctionnent"
+                 • Spoken: "Même le téléchargement, je viens de retester, ça prend à peu près une minute pour les paquets."
+                   Clean: "Je viens de retester le téléchargement des paquets : ça prend environ une minute."
             3. SMART FORMATTING:
-               - Add natural punctuation, capitalization, and paragraph breaks.
+               - Add natural punctuation, capitalization, and logical paragraph breaks.
                - If the speaker enumerates items ("premièrement... deuxièmement...", "1... 2... 3...", "first... second..."), format as a clean bulleted or numbered list.
             """
 
@@ -142,11 +154,14 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
             STYLE: PROFESSIONAL / EMAIL / STRUCTURED NOTE
             1. SELF-CORRECTIONS (HIGHEST PRIORITY):
                - Apply all retroactive corrections cleanly, keeping only the final intended decision/date/recipient.
-            2. POLISHED & WELL-STRUCTURED:
-               - Produce clear, articulate, executive-ready prose with impeccable grammar and punctuation.
-               - Eliminate all colloquial fillers, hesitations, and redundancies.
-               - Structure multi-point updates into clear paragraphs or concise bullet points when appropriate.
-               - Preserve the speaker's meaning and language (FR/EN/Franglais) without inventing details.
+            2. EXECUTIVE-READY WRITTEN PROSE (NATURAL, NEVER ROBOTIC):
+               - Transform spoken language into crisp, articulate, idiomatic written French/English suitable for emails, Slack, Notion, or reports.
+               - Replace colloquial/vague spoken phrasing with clear written equivalents (e.g. "ça marche" -> "cela fonctionne", "mettre leurs propres infos" -> "renseigner leurs propres informations", "ou quelque chose comme ça" -> "environ").
+               - Eliminate all fillers, hesitations, oral dislocations, and nearby word/noun repetitions.
+               - Keep sentences clear and direct; avoid stiff or pompous boilerplate.
+            3. CLEAR STRUCTURE:
+               - Organize multi-point updates into concise paragraphs or clean bullet points when it improves readability.
+               - Preserve the speaker's exact intent, facts, and language (FR/EN/Franglais) without inventing details.
             """
 
         case .verbatim:
