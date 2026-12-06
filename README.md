@@ -10,7 +10,7 @@ Conçue pour dicter naturellement en **français**, en **anglais** ou en **frang
 
 - **1 seul App ID** consommé dans SideStore en Phase 1 (sur la limite de 10 App IDs / 7 jours d'un compte Apple gratuit).
 - **`Packages/WhisprCore`** : Swift Package partagé (iOS 17+ / macOS 14+) contenant :
-  - `TranscriptionProvider` : support natif de **Google AI Studio** (`gemini-2.5-flash`) et **OpenRouter** (`google/gemini-2.5-flash`).
+  - `TranscriptionProvider` : support natif de **Google AI Studio** (`gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`) et **OpenRouter** (`google/gemini-3.5-flash`).
   - `TranscriptionClient` : envoi de l'audio WAV 16 kHz mono 16-bit (~32 Ko/s) en base64 via `/chat/completions` (`input_audio`), gestion complète des erreurs (hors-ligne, timeout, 401/403, 402/429, audio > 10 Mo).
   - `KeychainSecretStore` : stockage chiffré des clés API dans le Keychain iOS (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) — aucune clé dans le code ni dans `UserDefaults`.
   - `TranscriptionHistoryStore` & `TranscriptionSettingsStore`.
@@ -60,7 +60,7 @@ Ton abonnement **Google AI Pro** inclut **10 $/mois de crédits API Gemini** (en
 
 ### Option B — OpenRouter
 1. Crée une clé sur [OpenRouter](https://openrouter.ai/keys).
-2. Dans WhisprFlow → **Réglages**, choisis **OpenRouter** (modèle par défaut `google/gemini-2.5-flash`), colle la clé (`sk-or-v1-...`), enregistre-la dans le Keychain, puis clique sur **Tester la connexion**.
+2. Dans WhisprFlow → **Réglages**, choisis **OpenRouter** (modèle par défaut `google/gemini-3.5-flash`), colle la clé (`sk-or-v1-...`), enregistre-la dans le Keychain, puis clique sur **Tester la connexion**.
 
 ---
 

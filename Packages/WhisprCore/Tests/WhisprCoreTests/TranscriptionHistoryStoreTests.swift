@@ -49,18 +49,18 @@ struct TranscriptionHistoryStoreTests {
         #expect(settings.systemPrompt.contains("français"))
         #expect(settings.systemPrompt.contains("anglais"))
         #expect(settings.systemPrompt.contains("code-switching"))
-        #expect(settings.model(for: .googleAIStudio) == "gemini-2.5-flash")
-        #expect(settings.model(for: .openRouter) == "google/gemini-2.5-flash")
+        #expect(settings.model(for: .googleAIStudio) == "gemini-3.5-flash")
+        #expect(settings.model(for: .openRouter) == "google/gemini-3.5-flash")
 
         settings.provider = .openRouter
-        settings.setModel("google/gemini-2.5-flash-lite", for: .openRouter)
+        settings.setModel("google/gemini-3.5-flash-lite", for: .openRouter)
         settings.autoCopyToClipboard = false
         store.save(settings)
 
         let reloaded = store.load()
         #expect(reloaded.provider == .openRouter)
-        #expect(reloaded.activeModel == "google/gemini-2.5-flash-lite")
-        #expect(reloaded.model(for: .googleAIStudio) == "gemini-2.5-flash")
+        #expect(reloaded.activeModel == "google/gemini-3.5-flash-lite")
+        #expect(reloaded.model(for: .googleAIStudio) == "gemini-3.5-flash")
         #expect(reloaded.autoCopyToClipboard == false)
     }
 

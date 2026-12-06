@@ -180,7 +180,7 @@ struct SettingsView: View {
         } header: {
             Text("Modèle audio")
         } footer: {
-            Text("Choisis un modèle multimodal qui accepte l'audio (ex. Gemini 2.5 Flash).")
+            Text("Choisis un modèle multimodal qui accepte l'audio (ex. Gemini 3.5 Flash ou Flash Lite).")
         }
     }
 

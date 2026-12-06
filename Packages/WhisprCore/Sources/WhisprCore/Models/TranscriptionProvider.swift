@@ -36,9 +36,9 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
     public var defaultModel: String {
         switch self {
         case .googleAIStudio:
-            return "gemini-2.5-flash"
+            return "gemini-3.5-flash"
         case .openRouter:
-            return "google/gemini-2.5-flash"
+            return "google/gemini-3.5-flash"
         }
     }
 
@@ -46,14 +46,16 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
         switch self {
         case .googleAIStudio:
             return [
-                "gemini-2.5-flash",
-                "gemini-2.5-flash-lite",
+                "gemini-3.5-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-flash-latest",
             ]
         case .openRouter:
             return [
-                "google/gemini-2.5-flash",
-                "google/gemini-2.5-flash-lite",
-                "openai/gpt-4o-mini-audio-preview",
+                "google/gemini-3.5-flash",
+                "google/gemini-3.5-flash-lite",
+                "google/gemini-3.8-flash",
             ]
         }
     }

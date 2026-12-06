@@ -95,7 +95,7 @@ struct TranscriptionClientTests {
 
             let bodyData = try #require(requestBodyData(from: request))
             let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
-            #expect(json["model"] as? String == "google/gemini-2.5-flash")
+            #expect(json["model"] as? String == "google/gemini-3.5-flash")
 
             let messages = try #require(json["messages"] as? [[String: Any]])
             #expect(messages.count == 2)
@@ -134,7 +134,7 @@ struct TranscriptionClientTests {
         let result = try await client.transcribe(
             audioData: sampleAudio,
             provider: .openRouter,
-            model: "google/gemini-2.5-flash",
+            model: "google/gemini-3.5-flash",
             apiKey: "sk-or-test",
             systemPrompt: TranscriptionSettings.defaultSystemPrompt
         )
