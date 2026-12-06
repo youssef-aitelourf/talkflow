@@ -19,7 +19,7 @@ targets:
     sources:
       - path: TalkFlowApp
       - path: TalkFlowKeyboard/KeyboardView.swift
-      - path: TalkFlowKeyboard/FastKeyView.swift
+      - path: TalkFlowKeyboard/NativeKeyboardGridView.swift
     dependencies:
       - package: TalkFlowCore
       - target: TalkFlowKeyboard
