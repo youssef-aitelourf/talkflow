@@ -12,6 +12,7 @@ private final class NonActivatingHUDPanel: NSPanel {
 final class FloatingHUDController {
     private let panel: NonActivatingHUDPanel
     private let hostingView: NSHostingView<FloatingHUDView>
+    private var isShowing = false
 
     init(viewModel: MacDictationViewModel) {
         let hudView = FloatingHUDView(viewModel: viewModel)
@@ -35,25 +36,33 @@ final class FloatingHUDController {
     }
 
     func show() {
+        isShowing = true
         repositionOnActiveScreen()
+        // Re-measure after SwiftUI finishes laying out updated @Observable content (e.g. Mains libres badge / Nettoyage)
+        Task { @MainActor [weak self] in
+            guard let self, self.isShowing else { return }
+            self.repositionOnActiveScreen()
+        }
         if !panel.isVisible {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                panel.animator().alphaValue = 1
-            }
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            panel.animator().alphaValue = 1
         }
     }
 
     func hide() {
+        isShowing = false
         guard panel.isVisible else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.14
             panel.animator().alphaValue = 0
-        }, completionHandler: { [weak panel] in
-            Task { @MainActor in
-                panel?.orderOut(nil)
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShowing else { return }
+                self.panel.orderOut(nil)
             }
         })
     }

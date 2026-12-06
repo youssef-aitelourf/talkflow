@@ -177,6 +177,7 @@ final class MacAudioRecorder {
         case maxDurationReached
         case silenceAfterSpeech
         case initialSilence
+        case hardwareConfigChanged
     }
 
     private(set) var isRecording = false
@@ -190,6 +191,13 @@ final class MacAudioRecorder {
     private var startDate: Date?
     private var speechMonitor: SpeechActivityMonitor?
     private var autoStopOnSilence = false
+    @ObservationIgnored nonisolated(unsafe) private var configObserver: NSObjectProtocol?
+
+    deinit {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+    }
 
     static var authorizationStatus: AVAuthorizationStatus {
         AVCaptureDevice.authorizationStatus(for: .audio)
@@ -263,6 +271,7 @@ final class MacAudioRecorder {
         )
         isRecording = true
 
+        observeConfigChanges(for: newEngine, onAutoStop: onAutoStop)
         startMeteringLoop(maxDurationSeconds: maxDurationSeconds, onAutoStop: onAutoStop)
     }
 
@@ -303,11 +312,34 @@ final class MacAudioRecorder {
     }
 
     private func stopEngineIfNeeded() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
         engine = nil
+    }
+
+    private func observeConfigChanges(
+        for targetEngine: AVAudioEngine,
+        onAutoStop: @escaping @MainActor (AutoStopReason) -> Void
+    ) {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: targetEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording, self.engine?.isRunning != true else { return }
+                onAutoStop(.hardwareConfigChanged)
+            }
+        }
     }
 
     private func startMeteringLoop(

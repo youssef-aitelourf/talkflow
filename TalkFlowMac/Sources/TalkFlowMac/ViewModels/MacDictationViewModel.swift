@@ -263,7 +263,10 @@ final class MacDictationViewModel {
     }
 
     func startRecording(handsFree: Bool) async {
-        guard state == .idle else { return }
+        guard state == .idle else {
+            hotkeyMonitor.notifyExternalStop()
+            return
+        }
         clearToast()
 
         guard hasActiveAPIKey else {
@@ -350,7 +353,7 @@ final class MacDictationViewModel {
 
                 let injection = self.textInjector.inject(text)
                 switch injection {
-                case .pastedDirectly:
+                case .insertedDirectly, .pastedDirectly:
                     self.syncHUDVisibility()
                 case .copiedToClipboardOnly:
                     self.showToast("Copié — fais ⌘V (active Accessibilité pour coller auto)", isError: false)

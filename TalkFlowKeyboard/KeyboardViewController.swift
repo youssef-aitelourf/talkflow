@@ -762,6 +762,11 @@ final class KeyboardViewController: UIInputViewController {
             self.dictationSession.capturedPCM.append(pcmChunk)
 
             let rms = SpeechActivityMonitor.computePCM16RMS(pcmChunk)
+            let db = 20.0 * log10(max(rms, 1e-5))
+            let normalizedPower = max(0.0, min(1.0, (db + 50.0) / 46.0))
+            self.topBarView.pushAudioLevel(normalizedPower)
+            self.voicePadView?.pushAudioLevel(normalizedPower)
+
             let now = CACurrentMediaTime()
             if self.dictationSession.speechMonitor == nil {
                 self.dictationSession.speechMonitor = SpeechActivityMonitor(startedAt: now)
