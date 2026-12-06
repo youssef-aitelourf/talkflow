@@ -18,6 +18,8 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: TalkFlowApp
+      - path: TalkFlowKeyboard/KeyboardView.swift
+      - path: TalkFlowKeyboard/FastKeyView.swift
     dependencies:
       - package: TalkFlowCore
       - target: TalkFlowKeyboard

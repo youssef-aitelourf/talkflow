@@ -32,6 +32,27 @@ public enum ShiftState: Equatable, Sendable {
     }
 }
 
+public struct KeyboardSuggestion: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let displayTitle: String
+    public let replacementText: String
+    public let isKeepOriginal: Bool
+    public let isAutoCorrection: Bool
+
+    public init(
+        displayTitle: String,
+        replacementText: String,
+        isKeepOriginal: Bool = false,
+        isAutoCorrection: Bool = false
+    ) {
+        self.id = "\(isKeepOriginal ? "keep:" : "")\(isAutoCorrection ? "auto:" : "")\(replacementText)"
+        self.displayTitle = displayTitle
+        self.replacementText = replacementText
+        self.isKeepOriginal = isKeepOriginal
+        self.isAutoCorrection = isAutoCorrection
+    }
+}
+
 public enum KeyboardLayoutEngine {
     public static let accentVariants: [String: [String]] = [
         "e": ["é", "è", "ê", "ë"],
@@ -157,6 +178,107 @@ public enum KeyboardLayoutEngine {
         }
         let word = String(before[start..<before.endIndex])
         return word.isEmpty ? nil : word
+    }
+
+    public static func splitFrenchElision(_ word: String) -> (prefix: String, stem: String)? {
+        let lower = word.lowercased()
+        let prefixes = ["qu'", "qu’", "l'", "l’", "d'", "d’", "j'", "j’", "c'", "c’", "n'", "n’", "s'", "s’", "t'", "t’", "m'", "m’"]
+        for p in prefixes {
+            if lower.hasPrefix(p), word.count > p.count + 1 {
+                let splitIdx = word.index(word.startIndex, offsetBy: p.count)
+                return (String(word[..<splitIdx]), String(word[splitIdx...]))
+            }
+        }
+        return nil
+    }
+
+    /// Builds an Apple-style 3-slot QuickType bar:
+    /// - When an auto-correction is active (and not ignored by the user):
+    ///   Slot 0 (left):  "typedWord" (tap to keep exact literal spelling)
+    ///   Slot 1 (center): autoCorrection (highlighted — applied automatically on Space/Return/punctuation)
+    ///   Slot 2 (right):  next best alternative (if available)
+    /// - Otherwise: up to 3 completion/prediction candidates with no auto-correction highlight.
+    public static func buildSuggestionBar(
+        typedWord: String,
+        autoCorrection: String?,
+        alternatives: [String],
+        ignoredWords: Set<String> = []
+    ) -> [KeyboardSuggestion] {
+        let normalizedTyped = typedWord.lowercased()
+        let effectiveCorrection: String? = {
+            guard let autoCorrection,
+                  !ignoredWords.contains(normalizedTyped),
+                  autoCorrection.caseInsensitiveCompare(typedWord) != .orderedSame
+            else {
+                return nil
+            }
+            return autoCorrection
+        }()
+
+        var slots: [KeyboardSuggestion] = []
+        var seen = Set<String>()
+
+        if let correction = effectiveCorrection {
+            // Slot 0 (left): exact original word in quotes so tapping it keeps it literally
+            slots.append(
+                KeyboardSuggestion(
+                    displayTitle: "\u{201C}\(typedWord)\u{201D}",
+                    replacementText: typedWord,
+                    isKeepOriginal: true,
+                    isAutoCorrection: false
+                )
+            )
+            seen.insert(normalizedTyped)
+
+            // Slot 1 (center): highlighted auto-correction
+            slots.append(
+                KeyboardSuggestion(
+                    displayTitle: correction,
+                    replacementText: correction,
+                    isKeepOriginal: false,
+                    isAutoCorrection: true
+                )
+            )
+            seen.insert(correction.lowercased())
+
+            // Slot 2 (right): second-best alternative
+            for alt in alternatives {
+                let trimmed = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let key = trimmed.lowercased()
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+                slots.append(
+                    KeyboardSuggestion(
+                        displayTitle: trimmed,
+                        replacementText: trimmed,
+                        isKeepOriginal: false,
+                        isAutoCorrection: false
+                    )
+                )
+                break
+            }
+            return slots
+        }
+
+        // Valid or ignored word: up to 3 neutral completions/predictions
+        for alt in alternatives {
+            let trimmed = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            slots.append(
+                KeyboardSuggestion(
+                    displayTitle: trimmed,
+                    replacementText: trimmed,
+                    isKeepOriginal: false,
+                    isAutoCorrection: false
+                )
+            )
+            if slots.count >= 3 { break }
+        }
+        return slots
     }
 
     public static func dictationURL(style: DictationStyle) -> URL {

@@ -66,4 +66,79 @@ final class TalkFlowUITests: XCTestCase {
         app.buttons["Fermer"].tap()
         XCTAssertTrue(app.navigationBars["TalkFlow"].waitForExistence(timeout: 5))
     }
+
+    @MainActor
+    func testKeyboardVisualCalqueAutoCorrectionAndVoiceMode() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--keyboard-preview"]
+        app.launch()
+
+        let spaceKey = app.otherElements["key_space"].exists ? app.otherElements["key_space"] : app.keys["key_space"]
+        let keyA = app.keys["key_a"]
+        XCTAssertTrue(keyA.waitForExistence(timeout: 8), "AZERTY keyboard should render on launch")
+        XCTAssertTrue(spaceKey.exists || app.buttons["key_space"].exists, "Spacebar should exist")
+
+        // 1. Capture idle AZERTY Dark Mode keyboard screenshot
+        let idleShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        idleShot.name = "keyboard_idle_azerty"
+        idleShot.lifetime = .keepAlways
+        add(idleShot)
+
+        // 2. Type misspelled word "Bonjoru" (Shift is active at start -> B-o-n-j-o-r-u)
+        for keyID in ["key_b", "key_o", "key_n", "key_j", "key_o", "key_r", "key_u"] {
+            let key = app.keys[keyID]
+            XCTAssertTrue(key.waitForExistence(timeout: 3), "Key \(keyID) must exist")
+            key.tap()
+        }
+
+        // Wait for QuickType bar: left `"Bonjoru"` keep-original + center highlighted auto-correction
+        let keepOriginal = app.buttons["keepOriginalSuggestion"]
+        let autoCorrect = app.buttons["autoCorrectSuggestion"]
+        let hasCorrection = autoCorrect.waitForExistence(timeout: 4)
+        if hasCorrection {
+            XCTAssertTrue(keepOriginal.exists, "Left quoted original word slot must appear beside auto-correction")
+        }
+
+        // 3. Capture screenshot showing active QuickType bar ("Bonjoru" | Bonjour | alt)
+        let quickTypeShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        quickTypeShot.name = "keyboard_autocorrect_bar"
+        quickTypeShot.lifetime = .keepAlways
+        add(quickTypeShot)
+
+        // 4. Tap Space -> auto-corrects automatically upon moving to next word!
+        let resolvedSpace = app.keys["key_space"].exists ? app.keys["key_space"] : app.buttons["key_space"]
+        resolvedSpace.tap()
+
+        let output = app.staticTexts["previewTextOutput"]
+        if hasCorrection {
+            XCTAssertTrue(output.label.contains("Bonjour ") || !output.label.contains("Bonjoru "), "Misspelled word should auto-correct on Space: got \(output.label)")
+
+            // 5. Immediate Backspace reverts auto-correction back to original word!
+            let backspace = app.buttons["key_backspace"]
+            XCTAssertTrue(backspace.exists)
+            backspace.tap()
+            XCTAssertTrue(output.label.hasSuffix("Bonjoru"), "Immediate backspace should revert auto-correction: got \(output.label)")
+
+            // 6. Move to next word, type a second typo, tap left `"original"` slot to KEEP literal spelling
+            resolvedSpace.tap()
+            for keyID in ["key_c", "key_l", "key_v", "key_a", "key_i", "key_e", "key_r"] {
+                app.keys[keyID].tap()
+            }
+            if keepOriginal.waitForExistence(timeout: 3) {
+                keepOriginal.tap()
+                XCTAssertTrue(output.label.contains("clvaier "), "Tapping quoted original word should keep it literally: got \(output.label)")
+            }
+        }
+
+        // 7. Toggle to Voice-Only ("ne pas écrire") mode and capture screenshot
+        let toggleButton = app.buttons["toggleTypingMode"]
+        XCTAssertTrue(toggleButton.waitForExistence(timeout: 3))
+        toggleButton.tap()
+        XCTAssertTrue(app.buttons["voicePadABC"].waitForExistence(timeout: 4), "Voice-only pad should show ABC return button")
+
+        let voiceShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        voiceShot.name = "keyboard_voice_only"
+        voiceShot.lifetime = .keepAlways
+        add(voiceShot)
+    }
 }

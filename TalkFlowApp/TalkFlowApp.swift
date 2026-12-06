@@ -6,13 +6,17 @@ struct TalkFlowApp: App {
 
     var body: some Scene {
         WindowGroup {
-            DictationView(viewModel: viewModel)
-                .onOpenURL { url in
-                    viewModel.handleIncomingURL(url)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: .talkFlowStartDictationFromIntent)) { _ in
-                    viewModel.handleShortcutTrigger()
-                }
+            if CommandLine.arguments.contains("--keyboard-preview") {
+                KeyboardPreviewView()
+            } else {
+                DictationView(viewModel: viewModel)
+                    .onOpenURL { url in
+                        viewModel.handleIncomingURL(url)
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .talkFlowStartDictationFromIntent)) { _ in
+                        viewModel.handleShortcutTrigger()
+                    }
+            }
         }
     }
 }

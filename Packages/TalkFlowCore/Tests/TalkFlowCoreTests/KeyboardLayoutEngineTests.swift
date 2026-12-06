@@ -62,6 +62,46 @@ struct KeyboardLayoutEngineTests {
         #expect(url.absoluteString == "talkflow://dictate?source=keyboard&style=professional")
     }
 
+    @Test("Apple-style QuickType bar puts quoted literal on left, highlighted auto-correct in center")
+    func suggestionBarAutoCorrectAndKeepOriginal() {
+        let bar = KeyboardLayoutEngine.buildSuggestionBar(
+            typedWord: "prochiakn",
+            autoCorrection: "prochain",
+            alternatives: ["prochain", "prochaine", "prochains"],
+            ignoredWords: []
+        )
+        #expect(bar.count == 3)
+        #expect(bar[0].isKeepOriginal == true)
+        #expect(bar[0].replacementText == "prochiakn")
+        #expect(bar[0].displayTitle == "\u{201C}prochiakn\u{201D}")
+        #expect(bar[1].isAutoCorrection == true)
+        #expect(bar[1].replacementText == "prochain")
+        #expect(bar[2].replacementText == "prochaine")
+        #expect(bar[2].isAutoCorrection == false)
+
+        // When user ignored/kept the original word, auto-correction is suppressed
+        let ignoredBar = KeyboardLayoutEngine.buildSuggestionBar(
+            typedWord: "prochiakn",
+            autoCorrection: "prochain",
+            alternatives: ["prochain", "prochaine"],
+            ignoredWords: ["prochiakn"]
+        )
+        #expect(ignoredBar.allSatisfy { !$0.isAutoCorrection && !$0.isKeepOriginal })
+    }
+
+    @Test("French elision splitter preserves prefix and extracts stem")
+    func frenchElisionSplitter() {
+        let res1 = KeyboardLayoutEngine.splitFrenchElision("j'ecris")
+        #expect(res1?.prefix == "j'")
+        #expect(res1?.stem == "ecris")
+
+        let res2 = KeyboardLayoutEngine.splitFrenchElision("Qu’est")
+        #expect(res2?.prefix == "Qu’")
+        #expect(res2?.stem == "est")
+
+        #expect(KeyboardLayoutEngine.splitFrenchElision("bonjour") == nil)
+    }
+
     @Test("Voice snippets and stats work cleanly")
     func snippetsAndStats() {
         let snippet = VoiceSnippet(trigger: "mon mail", expansion: "youssef@example.com")

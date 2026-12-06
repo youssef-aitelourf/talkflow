@@ -50,15 +50,36 @@ jobs:
           echo "Booting iOS Simulator: ${SIM_ID}"
           xcrun simctl boot "${SIM_ID}" || true
           xcrun simctl bootstatus "${SIM_ID}" -b
+          rm -rf build/TestResults.xcresult build/screenshots
+          mkdir -p build/screenshots
           xcodebuild \
             -project TalkFlow.xcodeproj \
             -scheme TalkFlow \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${SIM_ID}" \
+            -resultBundlePath build/TestResults.xcresult \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="-" \
             test
+
+      - name: Export Simulator screenshots from xcresult
+        if: always()
+        run: |
+          if [ -d build/TestResults.xcresult ]; then
+            mkdir -p build/screenshots
+            xcrun xcresulttool export attachments --path build/TestResults.xcresult --output-path build/screenshots || true
+            ls -la build/screenshots || true
+          fi
+
+      - name: Upload Simulator screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Simulator-Screenshots
+          path: build/screenshots
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Build unsigned IPA & generate SideStore source.json
         env:
