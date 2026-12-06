@@ -503,3 +503,49 @@ struct KeyboardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
+
+struct NativeKeyboardGridRepresentable: UIViewRepresentable {
+    let layoutMode: KeyboardLayoutMode
+    let page: KeyboardPage
+    let shift: ShiftState
+    let needsInputModeSwitchKey: Bool
+    let onCharacterTap: (String) -> Void
+    let onAccentLongPress: ([String]) -> Void
+    let onShiftTap: () -> Void
+    let onSpaceTap: () -> Void
+    let onBackspaceTap: () -> Void
+    let onBackspaceHoldStart: () -> Void
+    let onBackspaceHoldEnd: () -> Void
+    let onReturnTap: () -> Void
+    let onNextKeyboard: () -> Void
+    let onPageChange: (KeyboardPage) -> Void
+
+    func makeUIView(context: Context) -> NativeKeyboardGridView {
+        let view = NativeKeyboardGridView()
+        apply(to: view)
+        return view
+    }
+
+    func updateUIView(_ uiView: NativeKeyboardGridView, context: Context) {
+        apply(to: uiView)
+    }
+
+    private func apply(to view: NativeKeyboardGridView) {
+        view.onCharacterTap = onCharacterTap
+        view.onAccentLongPress = onAccentLongPress
+        view.onShiftTap = onShiftTap
+        view.onSpaceTap = onSpaceTap
+        view.onBackspaceTap = onBackspaceTap
+        view.onBackspaceHoldStart = onBackspaceHoldStart
+        view.onBackspaceHoldEnd = onBackspaceHoldEnd
+        view.onReturnTap = onReturnTap
+        view.onNextKeyboard = onNextKeyboard
+        view.onPageChange = onPageChange
+        view.updateConfiguration(
+            layoutMode: layoutMode,
+            page: page,
+            shift: shift,
+            needsInputModeSwitchKey: needsInputModeSwitchKey
+        )
+    }
+}

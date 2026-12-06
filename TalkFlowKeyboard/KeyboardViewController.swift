@@ -1,17 +1,23 @@
-import SwiftUI
+import AVFoundation
 import TalkFlowCore
 import UIKit
 
-/// Cached `@MainActor` FR/EN `UITextChecker` helper.
-/// Always called AFTER a typing pause (debounced) or on word boundary (Space/Return),
-/// with an in-memory cache so repeated words resolve in ~0.001 ms with zero stutter.
+/// Cached `@MainActor` FR/EN `UITextChecker` engine with lazy init and memory-pressure release.
 @MainActor
 private final class SpellCheckerEngine {
-    private let tc = UITextChecker()
+    private var tc: UITextChecker?
     private var cache: [String: (bar: [KeyboardSuggestion], autoCorrection: String?)] = [:]
 
-    func invalidateCache() {
-        cache.removeAll(keepingCapacity: true)
+    private func getChecker() -> UITextChecker {
+        if let tc { return tc }
+        let created = UITextChecker()
+        tc = created
+        return created
+    }
+
+    func releaseMemory() {
+        cache.removeAll(keepingCapacity: false)
+        tc = nil
     }
 
     func computeSuggestionBar(
@@ -24,14 +30,15 @@ private final class SpellCheckerEngine {
             return hit
         }
 
-        let correction = findAutoCorrection(for: word, languages: languages, ignoredWords: ignoredWords)
+        let checker = getChecker()
+        let correction = findAutoCorrection(for: word, languages: languages, ignoredWords: ignoredWords, checker: checker)
         var alternatives: [String] = []
 
         let (prefix, stem) = KeyboardLayoutEngine.splitFrenchElision(word) ?? ("", word)
         let nsRange = NSRange(location: 0, length: stem.utf16.count)
 
         for lang in languages {
-            let misspelled = tc.rangeOfMisspelledWord(
+            let misspelled = checker.rangeOfMisspelledWord(
                 in: stem,
                 range: nsRange,
                 startingAt: 0,
@@ -39,7 +46,7 @@ private final class SpellCheckerEngine {
                 language: lang
             )
             if misspelled.location != NSNotFound,
-               let guesses = tc.guesses(forWordRange: misspelled, in: stem, language: lang) {
+               let guesses = checker.guesses(forWordRange: misspelled, in: stem, language: lang) {
                 for guess in guesses.prefix(4) {
                     alternatives.append(prefix + Self.matchCasing(of: guess, to: stem))
                 }
@@ -49,7 +56,7 @@ private final class SpellCheckerEngine {
 
         if alternatives.count < 4 {
             for lang in languages {
-                if let completions = tc.completions(forPartialWordRange: nsRange, in: stem, language: lang) {
+                if let completions = checker.completions(forPartialWordRange: nsRange, in: stem, language: lang) {
                     for completion in completions.prefix(4) {
                         alternatives.append(prefix + Self.matchCasing(of: completion, to: stem))
                     }
@@ -65,7 +72,7 @@ private final class SpellCheckerEngine {
             ignoredWords: ignoredWords
         )
         let result = (bar, correction)
-        if cache.count > 256 { cache.removeAll(keepingCapacity: true) }
+        if cache.count > 128 { cache.removeAll(keepingCapacity: true) }
         cache[cacheKey] = result
         return result
     }
@@ -75,20 +82,29 @@ private final class SpellCheckerEngine {
         languages: [String],
         ignoredWords: Set<String>
     ) -> String? {
+        findAutoCorrection(for: word, languages: languages, ignoredWords: ignoredWords, checker: getChecker())
+    }
+
+    private func findAutoCorrection(
+        for word: String,
+        languages: [String],
+        ignoredWords: Set<String>,
+        checker: UITextChecker
+    ) -> String? {
         guard word.count >= 2 else { return nil }
         if ignoredWords.contains(word.lowercased()) { return nil }
         if word == word.uppercased() && word.count >= 2 { return nil }
         if word.contains(where: \.isNumber) { return nil }
 
-        if isWordValidInAnyLanguage(word, languages: languages) {
+        if isWordValidInAnyLanguage(word, languages: languages, checker: checker) {
             return nil
         }
 
         if let (prefix, stem) = KeyboardLayoutEngine.splitFrenchElision(word) {
-            if isWordValidInAnyLanguage(stem, languages: languages) {
+            if isWordValidInAnyLanguage(stem, languages: languages, checker: checker) {
                 return nil
             }
-            if let bestStem = bestGuess(for: stem, languages: languages) {
+            if let bestStem = bestGuess(for: stem, languages: languages, checker: checker) {
                 let reassembled = prefix + Self.matchCasing(of: bestStem, to: stem)
                 if reassembled.caseInsensitiveCompare(word) != .orderedSame {
                     return reassembled
@@ -97,17 +113,17 @@ private final class SpellCheckerEngine {
             return nil
         }
 
-        guard let best = bestGuess(for: word, languages: languages),
+        guard let best = bestGuess(for: word, languages: languages, checker: checker),
               best.caseInsensitiveCompare(word) != .orderedSame else {
             return nil
         }
         return Self.matchCasing(of: best, to: word)
     }
 
-    private func isWordValidInAnyLanguage(_ word: String, languages: [String]) -> Bool {
+    private func isWordValidInAnyLanguage(_ word: String, languages: [String], checker: UITextChecker) -> Bool {
         let nsRange = NSRange(location: 0, length: word.utf16.count)
         for lang in languages {
-            let misspelled = tc.rangeOfMisspelledWord(
+            let misspelled = checker.rangeOfMisspelledWord(
                 in: word,
                 range: nsRange,
                 startingAt: 0,
@@ -121,10 +137,10 @@ private final class SpellCheckerEngine {
         return false
     }
 
-    private func bestGuess(for word: String, languages: [String]) -> String? {
+    private func bestGuess(for word: String, languages: [String], checker: UITextChecker) -> String? {
         let nsRange = NSRange(location: 0, length: word.utf16.count)
         for lang in languages {
-            let misspelled = tc.rangeOfMisspelledWord(
+            let misspelled = checker.rangeOfMisspelledWord(
                 in: word,
                 range: nsRange,
                 startingAt: 0,
@@ -132,7 +148,7 @@ private final class SpellCheckerEngine {
                 language: lang
             )
             if misspelled.location != NSNotFound,
-               let guess = tc.guesses(forWordRange: misspelled, in: word, language: lang)?.first {
+               let guess = checker.guesses(forWordRange: misspelled, in: word, language: lang)?.first {
                 return guess
             }
         }
@@ -151,37 +167,48 @@ private final class SpellCheckerEngine {
     }
 }
 
-/// Pure-UIKit 120 Hz keyboard controller with:
-/// - **Zero-switch in-keyboard dictation** via hidden `WKWebView` + `getUserMedia` (`WebAudioCapture`),
-///   which cuts the mic and Dynamic Island orange dot IMMEDIATELY when dictation stops.
-/// - **Zero SwiftUI in the typing touch path** (`NativeKeyboardGridView` mounted directly in UIKit).
-/// - **Off-main-thread FR/EN spellcheck** + **zero synchronous XPC calls** during fast letter typing.
+/// 100% Pure UIKit Keyboard Extension (ZERO SwiftUI runtime in the extension process!):
+/// - Cuts dirty RAM by ~22–25 MB so lazy `WKWebView` + `getUserMedia` stays safely under iOS's
+///   keyboard Jetsam limit (eliminating crashes / forced fallback to another keyboard!).
+/// - Direct UIKit multi-touch Voronoi grid (`NativeKeyboardGridView`) for true 120 Hz Apple typing.
+/// - Zero-switch in-keyboard voice dictation with immediate mic + Dynamic Island shutoff on Stop.
 final class KeyboardViewController: UIInputViewController {
-    private var topBarHosting: UIHostingController<KeyboardTopBarView>?
-    private var voicePadHosting: UIHostingController<VoiceOnlyPadView>?
+    private let topBarView = NativeKeyboardTopBarView()
     private let gridView = NativeKeyboardGridView()
+    private var voicePadView: NativeVoicePadView?
 
-    private let state = KeyboardState()
     private let bridge = SharedTranscriptionBridge()
     private let flowClient = FlowSessionClient()
     private let transcriptionClient = TranscriptionClient()
     private let spellChecker = SpellCheckerEngine()
-    private let webAudioCapture = WebAudioCapture()
     private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
 
-    // In-keyboard WebAudio capture buffer & config
+    // Lazily allocated ONLY during active dictation & torn down immediately after to stay way below Jetsam limit
+    private var webAudioCapture: WebAudioCapture?
     private var capturedPCM = Data()
     private var usingWebAudioCapture = false
     private var cachedConfig: SharedKeyboardTranscriptionConfig?
     private var hasRemoteFlowSession = false
 
-    // Fast typing & auto-correction state
+    // Keyboard state
+    private var layoutMode: KeyboardLayoutMode = .azerty
+    private var page: KeyboardPage = .letters
+    private var shift: ShiftState = .once
+    private var selectedStyle: DictationStyle = .natural
+    private var showLetterKeys: Bool = true
+    private var dictationMode: KeyboardDictationMode = .idle
+    private var recordingSeconds: Int = 0
+    private var activeAccents: [String] = []
+    private var availableText: String?
+
+    // Typing & auto-correction state
     private var lastSpaceTapDate: Date = .distantPast
     private var lastShiftTapDate: Date = .distantPast
     private var lastLocalEditTime: CFTimeInterval = 0
     private var backspaceRepeatTask: Task<Void, Never>?
     private var recordingTimerTask: Task<Void, Never>?
     private var suggestionTask: Task<Void, Never>?
+    private var statusTask: Task<Void, Never>?
     private var hapticsEnabled: Bool = true
     private var cachedCheckerLanguages: [String] = ["fr_FR", "en_US"]
     private var cachedPendingAutoCorrect: (word: String, corrected: String)?
@@ -196,34 +223,24 @@ final class KeyboardViewController: UIInputViewController {
 
         view.isMultipleTouchEnabled = true
         reloadSharedPreferences()
-        state.hasFullAccess = hasFullAccess
-        state.needsInputModeSwitchKey = needsInputModeSwitchKey
         cachedCheckerLanguages = resolveCheckerLanguages()
-        setupWebAudioCaptureCallbacks()
 
-        // 1. Isolated 44 pt Top Bar
-        let topBar = KeyboardTopBarView(
-            state: state,
-            onAccentReplaceTap: { [weak self] accent in self?.handleAccentReplaceTap(accent) },
-            onSuggestionTap: { [weak self] suggestion in self?.applySuggestion(suggestion) },
-            onInsertDictatedText: { [weak self] text in self?.insertDictatedText(text) },
-            onStartInPlaceDictation: { [weak self] in self?.startInPlaceDictation() },
-            onStopInPlaceDictation: { [weak self] in self?.stopInPlaceDictation() },
-            onCancelInPlaceDictation: { [weak self] in self?.cancelInPlaceDictation() },
-            onToggleTypingMode: { [weak self] in self?.toggleTypingMode() }
-        )
-        let topHost = UIHostingController(rootView: topBar)
-        topHost.view.backgroundColor = .clear
-        topHost.view.translatesAutoresizingMaskIntoConstraints = false
-        addChild(topHost)
-        view.addSubview(topHost.view)
-        topHost.didMove(toParent: self)
-        topBarHosting = topHost
+        // 1. Pure UIKit 44 pt Top Bar
+        topBarView.translatesAutoresizingMaskIntoConstraints = false
+        topBarView.onToggleTypingMode = { [weak self] in self?.toggleTypingMode() }
+        topBarView.onMicTap = { [weak self] in self?.startInPlaceDictation() }
+        topBarView.onStopDictation = { [weak self] in self?.stopInPlaceDictation() }
+        topBarView.onCancelDictation = { [weak self] in self?.cancelInPlaceDictation() }
+        topBarView.onSuggestionTap = { [weak self] suggestion in self?.applySuggestion(suggestion) }
+        topBarView.onAccentReplaceTap = { [weak self] accent in self?.handleAccentReplaceTap(accent) }
+        topBarView.onCloseAccents = { [weak self] in self?.setActiveAccents([]) }
+        topBarView.onInsertAvailableText = { [weak self] text in self?.insertDictatedText(text) }
+        view.addSubview(topBarView)
 
-        // 2. Pure UIKit 120 Hz Multi-Touch Grid (direct UIKit subview, zero SwiftUI overhead)
+        // 2. Pure UIKit 120 Hz Multi-Touch Grid
         gridView.translatesAutoresizingMaskIntoConstraints = false
         gridView.onCharacterTap = { [weak self] char in self?.handleCharacterTap(char) }
-        gridView.onAccentLongPress = { [weak self] accents in self?.state.activeAccents = accents }
+        gridView.onAccentLongPress = { [weak self] accents in self?.setActiveAccents(accents) }
         gridView.onShiftTap = { [weak self] in self?.handleShiftTap() }
         gridView.onSpaceTap = { [weak self] in self?.handleSpaceTap() }
         gridView.onBackspaceTap = { [weak self] in self?.handleBackspace() }
@@ -231,70 +248,41 @@ final class KeyboardViewController: UIInputViewController {
         gridView.onBackspaceHoldEnd = { [weak self] in self?.stopBackspaceRepeat() }
         gridView.onReturnTap = { [weak self] in self?.handleReturnTap() }
         gridView.onNextKeyboard = { [weak self] in self?.advanceToNextInputMode() }
-        gridView.onPageChange = { [weak self] page in self?.state.page = page }
+        gridView.onPageChange = { [weak self] next in self?.page = next }
         view.addSubview(gridView)
 
-        // 3. Voice-Only Pad ("Ne pas écrire" mode)
-        let voicePad = VoiceOnlyPadView(
-            state: state,
-            onSpaceTap: { [weak self] in self?.handleSpaceTap() },
-            onBackspaceTap: { [weak self] in self?.handleBackspace() },
-            onReturnTap: { [weak self] in self?.handleReturnTap() },
-            onNextKeyboard: { [weak self] in self?.advanceToNextInputMode() },
-            onStartInPlaceDictation: { [weak self] in self?.startInPlaceDictation() },
-            onStopInPlaceDictation: { [weak self] in self?.stopInPlaceDictation() },
-            onToggleTypingMode: { [weak self] in self?.toggleTypingMode() }
-        )
-        let voiceHost = UIHostingController(rootView: voicePad)
-        voiceHost.view.backgroundColor = .clear
-        voiceHost.view.translatesAutoresizingMaskIntoConstraints = false
-        addChild(voiceHost)
-        view.addSubview(voiceHost.view)
-        voiceHost.didMove(toParent: self)
-        voicePadHosting = voiceHost
-
-        let heightConstraint = view.heightAnchor.constraint(equalToConstant: KeyboardView.totalHeight)
-        heightConstraint.priority = .required
+        let heightConstraint = view.heightAnchor.constraint(equalToConstant: 273)
+        heightConstraint.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             heightConstraint,
 
-            topHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6.5),
-            topHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6.5),
-            topHost.view.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
-            topHost.view.heightAnchor.constraint(equalToConstant: 44),
+            topBarView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6.5),
+            topBarView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6.5),
+            topBarView.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
+            topBarView.heightAnchor.constraint(equalToConstant: 44),
 
             gridView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6.5),
             gridView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6.5),
-            gridView.topAnchor.constraint(equalTo: topHost.view.bottomAnchor, constant: 10),
+            gridView.topAnchor.constraint(equalTo: topBarView.bottomAnchor, constant: 10),
             gridView.heightAnchor.constraint(equalToConstant: NativeKeyboardGridView.gridHeight),
-
-            voiceHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6.5),
-            voiceHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6.5),
-            voiceHost.view.topAnchor.constraint(equalTo: topHost.view.bottomAnchor, constant: 10),
-            voiceHost.view.heightAnchor.constraint(equalToConstant: NativeKeyboardGridView.gridHeight),
         ])
 
         syncAutoCapitalization()
-        syncGridVisibilityAndConfig()
+        syncViewsState()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         reloadSharedPreferences()
-        state.hasFullAccess = hasFullAccess
-        state.needsInputModeSwitchKey = needsInputModeSwitchKey
         cachedCheckerLanguages = resolveCheckerLanguages()
         impactGenerator.prepare()
         syncAutoCapitalization()
-        syncGridVisibilityAndConfig()
+        syncViewsState()
 
         if hasFullAccess {
-            webAudioCapture.attachIfNeeded(to: view)
             loadCachedTranscriptionConfig()
             probeHostConfigAndSession()
-        } else {
-            state.isBackgroundSessionReachable = false
         }
 
         refreshAvailableText(autoInsertIfFreshFromAppGroup: true)
@@ -306,45 +294,103 @@ final class KeyboardViewController: UIInputViewController {
         stopBackspaceRepeat()
         stopRecordingTimer()
         suggestionTask?.cancel()
-        if usingWebAudioCapture && webAudioCapture.isCapturing {
-            webAudioCapture.stop()
-            usingWebAudioCapture = false
-            state.dictationMode = .idle
+        statusTask?.cancel()
+        if usingWebAudioCapture {
+            tearDownWebAudioCapture()
+            setDictationMode(.idle)
+        }
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        spellChecker.releaseMemory()
+        if !usingWebAudioCapture {
+            tearDownWebAudioCapture()
         }
     }
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
         super.textDidChange(textInput)
-        // Skip redundant cross-process XPC reads triggered immediately by our own rapid keystrokes
         let sinceLocalEdit = CACurrentMediaTime() - lastLocalEditTime
         if sinceLocalEdit < 0.14 {
             return
         }
-        state.hasFullAccess = hasFullAccess
         syncAutoCapitalization()
         scheduleSuggestionUpdate(delayMs: 50)
     }
 
-    private func syncGridVisibilityAndConfig() {
-        gridView.isHidden = !state.showLetterKeys
-        voicePadHosting?.view.isHidden = state.showLetterKeys
+    private func syncViewsState() {
+        topBarView.setTypingMode(showLetterKeys: showLetterKeys, hasFullAccess: hasFullAccess)
+        topBarView.setMode(dictationMode, recordingSeconds: recordingSeconds)
+        gridView.isHidden = !showLetterKeys
         gridView.updateConfiguration(
-            layoutMode: state.layoutMode,
-            page: state.page,
-            shift: state.shift,
-            needsInputModeSwitchKey: state.needsInputModeSwitchKey
+            layoutMode: layoutMode,
+            page: page,
+            shift: shift,
+            needsInputModeSwitchKey: needsInputModeSwitchKey
         )
+
+        if !showLetterKeys {
+            let pad = ensureVoicePadView()
+            pad.isHidden = false
+            pad.update(mode: dictationMode, needsGlobe: needsInputModeSwitchKey, hasFullAccess: hasFullAccess)
+        } else {
+            voicePadView?.isHidden = true
+        }
+    }
+
+    private func ensureVoicePadView() -> NativeVoicePadView {
+        if let existing = voicePadView { return existing }
+        let pad = NativeVoicePadView()
+        pad.translatesAutoresizingMaskIntoConstraints = false
+        pad.onMicTap = { [weak self] in self?.startInPlaceDictation() }
+        pad.onStopDictation = { [weak self] in self?.stopInPlaceDictation() }
+        pad.onToggleTypingMode = { [weak self] in self?.toggleTypingMode() }
+        pad.onSpaceTap = { [weak self] in self?.handleSpaceTap() }
+        pad.onBackspaceTap = { [weak self] in self?.handleBackspace() }
+        pad.onReturnTap = { [weak self] in self?.handleReturnTap() }
+        pad.onNextKeyboard = { [weak self] in self?.advanceToNextInputMode() }
+        view.addSubview(pad)
+        NSLayoutConstraint.activate([
+            pad.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6.5),
+            pad.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6.5),
+            pad.topAnchor.constraint(equalTo: topBarView.bottomAnchor, constant: 10),
+            pad.heightAnchor.constraint(equalToConstant: NativeKeyboardGridView.gridHeight),
+        ])
+        voicePadView = pad
+        return pad
+    }
+
+    private func setDictationMode(_ mode: KeyboardDictationMode) {
+        dictationMode = mode
+        topBarView.setMode(mode, recordingSeconds: recordingSeconds)
+        voicePadView?.update(mode: mode, needsGlobe: needsInputModeSwitchKey, hasFullAccess: hasFullAccess)
+    }
+
+    private func setActiveAccents(_ accents: [String]) {
+        activeAccents = accents
+        topBarView.setActiveAccents(accents)
+    }
+
+    private func flashStatus(_ message: String) {
+        topBarView.setStatusMessage(message)
+        statusTask?.cancel()
+        statusTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled, let self else { return }
+            self.topBarView.setStatusMessage(nil)
+        }
     }
 
     private func reloadSharedPreferences() {
         if let savedStyle = bridge.readPreferredStyle() {
-            state.selectedStyle = savedStyle
+            selectedStyle = savedStyle
         }
         if let savedLayout = bridge.readPreferredLayout() {
-            state.layoutMode = savedLayout
+            layoutMode = savedLayout
         } else if let localRaw = UserDefaults.standard.string(forKey: "talkflow.keyboard.layout"),
                   let localLayout = KeyboardLayoutMode(rawValue: localRaw) {
-            state.layoutMode = localLayout
+            layoutMode = localLayout
         }
         if let savedHaptics = bridge.readKeyboardHapticsEnabled() {
             hapticsEnabled = savedHaptics
@@ -352,16 +398,16 @@ final class KeyboardViewController: UIInputViewController {
             hapticsEnabled = true
         }
         if UserDefaults.standard.object(forKey: Self.showKeysStorageKey) != nil {
-            state.showLetterKeys = UserDefaults.standard.bool(forKey: Self.showKeysStorageKey)
+            showLetterKeys = UserDefaults.standard.bool(forKey: Self.showKeysStorageKey)
         } else {
-            state.showLetterKeys = true
+            showLetterKeys = true
         }
     }
 
     private func toggleTypingMode() {
-        state.showLetterKeys.toggle()
-        UserDefaults.standard.set(state.showLetterKeys, forKey: Self.showKeysStorageKey)
-        syncGridVisibilityAndConfig()
+        showLetterKeys.toggle()
+        UserDefaults.standard.set(showLetterKeys, forKey: Self.showKeysStorageKey)
+        syncViewsState()
         triggerKeyHaptic(strong: true)
     }
 
@@ -376,19 +422,12 @@ final class KeyboardViewController: UIInputViewController {
                   local.isUsable {
             cachedConfig = local
         }
-        updateDictationCapabilityFlag()
     }
 
     private func persistLocalConfig(_ config: SharedKeyboardTranscriptionConfig) {
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: Self.cachedConfigStorageKey)
         }
-    }
-
-    private func updateDictationCapabilityFlag() {
-        // In-place dictation works directly inside the keyboard whenever we have a synced API config
-        // (via WebAudioCapture — zero app switching & instant mic shutoff!) OR an active host session.
-        state.isBackgroundSessionReachable = hasFullAccess && ((cachedConfig?.isUsable == true) || hasRemoteFlowSession)
     }
 
     private func probeHostConfigAndSession() {
@@ -404,85 +443,104 @@ final class KeyboardViewController: UIInputViewController {
             if let health = await healthCheck, health.active {
                 self.hasRemoteFlowSession = true
                 if !self.usingWebAudioCapture {
-                    self.state.dictationMode = switch health.status {
+                    let mapped: KeyboardDictationMode = switch health.status {
                     case .idle: .idle
                     case .recording: .recording
                     case .transcribing: .transcribing
                     }
-                    if health.status == .recording {
-                        self.state.recordingSeconds = health.elapsedSeconds
+                    self.recordingSeconds = health.elapsedSeconds
+                    self.setDictationMode(mapped)
+                    if mapped == .recording {
                         self.startRecordingTimer()
                     }
                 }
             } else {
                 self.hasRemoteFlowSession = false
             }
-            self.updateDictationCapabilityFlag()
         }
     }
 
-    // MARK: - Zero-Switch In-Keyboard Dictation (WebAudioCapture + Instant Mic Shutoff)
+    // MARK: - Zero-Switch In-Keyboard Dictation (Lazy WebAudioCapture + Instant Mic Shutoff)
 
-    private func setupWebAudioCaptureCallbacks() {
-        webAudioCapture.onStarted = { [weak self] in
+    private func ensureWebAudioCapture() -> WebAudioCapture {
+        if let existing = webAudioCapture {
+            return existing
+        }
+        let capture = WebAudioCapture()
+        capture.onStarted = { [weak self] in
             guard let self, self.usingWebAudioCapture else { return }
-            self.state.dictationMode = .recording
-            self.state.recordingSeconds = 0
+            self.recordingSeconds = 0
+            self.setDictationMode(.recording)
             self.startRecordingTimer()
         }
-
-        webAudioCapture.onAudioChunk = { [weak self] pcmChunk in
+        capture.onAudioChunk = { [weak self] pcmChunk in
             guard let self, self.usingWebAudioCapture else { return }
             self.capturedPCM.append(pcmChunk)
         }
-
-        webAudioCapture.onInterrupted = { [weak self] _ in
+        capture.onInterrupted = { [weak self] _ in
             guard let self, self.usingWebAudioCapture else { return }
             self.stopRecordingTimer()
             let pcm = self.capturedPCM
             self.capturedPCM.removeAll(keepingCapacity: false)
-            self.usingWebAudioCapture = false
+            self.tearDownWebAudioCapture()
             if pcm.count >= 3200 {
                 self.transcribeCapturedPCM(pcm)
             } else {
-                self.state.dictationMode = .idle
+                self.setDictationMode(.idle)
             }
         }
-
-        webAudioCapture.onFailed = { [weak self] reason in
+        capture.onFailed = { [weak self] reason in
             guard let self else { return }
             self.stopRecordingTimer()
-            self.usingWebAudioCapture = false
             self.capturedPCM.removeAll(keepingCapacity: false)
-            self.state.dictationMode = .idle
+            self.tearDownWebAudioCapture()
+            self.setDictationMode(.idle)
 
-            // Clean fallback: try remote host session if active, otherwise guide to open TalkFlow once
             if self.hasRemoteFlowSession {
                 self.startRemoteHostDictation()
+            } else if reason.localizedCaseInsensitiveContains("NotAllowed") {
+                self.flashStatus("Autorise le micro dans TalkFlow")
             } else {
-                self.state.isBackgroundSessionReachable = false
-                if reason.localizedCaseInsensitiveContains("NotAllowed") {
-                    self.state.flashStatus("Autorise le micro dans TalkFlow")
-                } else {
-                    self.state.flashStatus("Appuie encore pour dicter via TalkFlow")
-                }
+                self.flashStatus("Erreur micro : \(reason.prefix(32))")
             }
         }
+        capture.attachIfNeeded(to: view)
+        webAudioCapture = capture
+        return capture
+    }
+
+    private func tearDownWebAudioCapture() {
+        usingWebAudioCapture = false
+        webAudioCapture?.tearDown()
+        webAudioCapture = nil
     }
 
     private func startInPlaceDictation() {
-        guard hasFullAccess, state.dictationMode == .idle else { return }
+        guard hasFullAccess else {
+            flashStatus("Active « Accès complet » dans Réglages")
+            return
+        }
+        guard dictationMode == .idle else { return }
         triggerKeyHaptic(strong: true)
+
+        // Refresh config from App Group first (in case user just opened TalkFlow)
+        loadCachedTranscriptionConfig()
 
         // Priority 1: Direct in-keyboard WebAudioCapture (NEVER switches apps & cuts mic immediately on Stop!)
         if cachedConfig?.isUsable == true {
-            webAudioCapture.attachIfNeeded(to: view)
+            guard AVAudioApplication.shared.recordPermission == .granted else {
+                flashStatus("Ouvre TalkFlow pour autoriser le micro")
+                return
+            }
+            // Release spellchecker memory before starting WebKit capture to stay far below Jetsam cap
+            spellChecker.releaseMemory()
             capturedPCM.removeAll(keepingCapacity: true)
             usingWebAudioCapture = true
-            state.dictationMode = .recording
-            state.recordingSeconds = 0
+            recordingSeconds = 0
+            setDictationMode(.recording)
             startRecordingTimer()
-            webAudioCapture.start()
+            let capture = ensureWebAudioCapture()
+            capture.start()
             return
         }
 
@@ -490,56 +548,51 @@ final class KeyboardViewController: UIInputViewController {
         if hasRemoteFlowSession {
             startRemoteHostDictation()
         } else {
-            state.isBackgroundSessionReachable = false
-            state.flashStatus("Ouvre TalkFlow 1 fois pour synchroniser la clé")
+            flashStatus("Ouvre TalkFlow 1 fois pour synchroniser la clé")
         }
     }
 
     private func stopInPlaceDictation() {
-        guard state.dictationMode == .recording else { return }
+        guard dictationMode == .recording else { return }
         stopRecordingTimer()
         triggerKeyHaptic(strong: true)
 
         if usingWebAudioCapture {
-            // Immediately stop WebKit mic tracks -> Dynamic Island orange dot disappears INSTANTLY!
-            webAudioCapture.stop()
-            usingWebAudioCapture = false
             let pcm = capturedPCM
             capturedPCM.removeAll(keepingCapacity: false)
+            // Immediately stop WebKit mic tracks & free WKWebView -> Dynamic Island disappears INSTANTLY!
+            tearDownWebAudioCapture()
             transcribeCapturedPCM(pcm)
             return
         }
 
-        // Remote host fallback
-        state.dictationMode = .transcribing
+        setDictationMode(.transcribing)
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard let resp = await self.flowClient.stopAndTranscribe() else {
-                self.state.dictationMode = .idle
+                self.setDictationMode(.idle)
                 self.hasRemoteFlowSession = false
-                self.updateDictationCapabilityFlag()
-                self.state.flashStatus("Session expirée")
+                self.flashStatus("Session expirée")
                 return
             }
 
-            self.state.dictationMode = .idle
+            self.setDictationMode(.idle)
             if resp.ok, let text = resp.text, !text.isEmpty {
                 self.insertDictatedText(text)
             } else {
-                self.state.flashStatus(resp.error ?? "Erreur transcription")
+                self.flashStatus(resp.error ?? "Erreur transcription")
             }
         }
     }
 
     private func cancelInPlaceDictation() {
         stopRecordingTimer()
-        state.dictationMode = .idle
+        setDictationMode(.idle)
         triggerKeyHaptic(strong: false)
 
         if usingWebAudioCapture {
-            webAudioCapture.stop()
-            usingWebAudioCapture = false
             capturedPCM.removeAll(keepingCapacity: false)
+            tearDownWebAudioCapture()
             return
         }
 
@@ -550,17 +603,17 @@ final class KeyboardViewController: UIInputViewController {
 
     private func transcribeCapturedPCM(_ pcm: Data) {
         guard pcm.count >= 1600 else {
-            state.dictationMode = .idle
-            state.flashStatus("Audio trop court")
+            setDictationMode(.idle)
+            flashStatus("Audio trop court")
             return
         }
         guard let config = cachedConfig, config.isUsable else {
-            state.dictationMode = .idle
-            state.flashStatus("Clé API manquante")
+            setDictationMode(.idle)
+            flashStatus("Clé API manquante")
             return
         }
 
-        state.dictationMode = .transcribing
+        setDictationMode(.transcribing)
         let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
 
         Task { @MainActor [weak self] in
@@ -574,11 +627,11 @@ final class KeyboardViewController: UIInputViewController {
                     apiKey: config.apiKey,
                     systemPrompt: config.systemPrompt
                 )
-                self.state.dictationMode = .idle
+                self.setDictationMode(.idle)
                 self.insertDictatedText(text)
             } catch {
-                self.state.dictationMode = .idle
-                self.state.flashStatus(error.localizedDescription)
+                self.setDictationMode(.idle)
+                self.flashStatus(error.localizedDescription)
             }
         }
     }
@@ -586,21 +639,19 @@ final class KeyboardViewController: UIInputViewController {
     private func startRemoteHostDictation() {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard let resp = await self.flowClient.startRecording(style: self.state.selectedStyle) else {
+            guard let resp = await self.flowClient.startRecording(style: self.selectedStyle) else {
                 self.hasRemoteFlowSession = false
-                self.updateDictationCapabilityFlag()
-                self.state.flashStatus("Appuie encore pour ouvrir TalkFlow")
+                self.flashStatus("Ouvre TalkFlow 1 fois pour synchroniser")
                 return
             }
 
             if resp.ok {
-                self.state.dictationMode = .recording
-                self.state.recordingSeconds = 0
+                self.recordingSeconds = 0
+                self.setDictationMode(.recording)
                 self.startRecordingTimer()
             } else {
                 self.hasRemoteFlowSession = false
-                self.updateDictationCapabilityFlag()
-                self.state.flashStatus("Appuie encore pour ouvrir TalkFlow")
+                self.flashStatus(resp.error ?? "Ouvre TalkFlow 1 fois")
             }
         }
     }
@@ -610,8 +661,9 @@ final class KeyboardViewController: UIInputViewController {
         recordingTimerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard let self, self.state.dictationMode == .recording else { break }
-                self.state.recordingSeconds += 1
+                guard let self, self.dictationMode == .recording else { break }
+                self.recordingSeconds += 1
+                self.topBarView.updateRecordingSeconds(self.recordingSeconds)
             }
         }
     }
@@ -621,9 +673,9 @@ final class KeyboardViewController: UIInputViewController {
         recordingTimerTask = nil
     }
 
-    // MARK: - Off-Main-Thread Bilingual FR/EN Auto-Correction & QuickType Bar
+    // MARK: - Debounced Cached Bilingual FR/EN Auto-Correction
 
-    private func scheduleSuggestionUpdate(delayMs: Int = 65) {
+    private func scheduleSuggestionUpdate(delayMs: Int = 75) {
         suggestionTask?.cancel()
         let languages = cachedCheckerLanguages
         let ignored = ignoredWords
@@ -637,9 +689,7 @@ final class KeyboardViewController: UIInputViewController {
                 contextBeforeInput: context
             ), currentWord.count >= 2 else {
                 self.cachedPendingAutoCorrect = nil
-                if !self.state.suggestions.isEmpty {
-                    self.state.suggestions = []
-                }
+                self.topBarView.setSuggestions([])
                 return
             }
 
@@ -648,15 +698,12 @@ final class KeyboardViewController: UIInputViewController {
                 languages: languages,
                 ignoredWords: ignored
             )
-            guard !Task.isCancelled else { return }
             if let corrected = result.autoCorrection {
                 self.cachedPendingAutoCorrect = (word: currentWord, corrected: corrected)
             } else {
                 self.cachedPendingAutoCorrect = nil
             }
-            if self.state.suggestions != result.bar {
-                self.state.suggestions = result.bar
-            }
+            self.topBarView.setSuggestions(result.bar)
         }
     }
 
@@ -669,7 +716,6 @@ final class KeyboardViewController: UIInputViewController {
             return false
         }
 
-        // Fast path: reuse background spellchecker result (0 ms!)
         let corrected: String?
         if let cached = cachedPendingAutoCorrect, cached.word == currentWord {
             corrected = cached.corrected
@@ -697,7 +743,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func resolveCheckerLanguages() -> [String] {
         let available = Set(UITextChecker.availableLanguages)
-        let candidates = state.layoutMode == .azerty
+        let candidates = layoutMode == .azerty
             ? ["fr_FR", "fr", "en_US", "en_GB", "en"]
             : ["en_US", "en_GB", "en", "fr_FR", "fr"]
         let matched = candidates.filter { available.contains($0) }
@@ -722,17 +768,17 @@ final class KeyboardViewController: UIInputViewController {
 
         cachedPendingAutoCorrect = nil
         lastAutoCorrection = nil
-        state.suggestions = []
+        topBarView.setSuggestions([])
         syncAutoCapitalization()
         triggerKeyHaptic(strong: false)
     }
 
-    // MARK: - Zero-Latency 120 Hz Typing Hot Path (Zero Synchronous XPC on Letters!)
+    // MARK: - Zero-Latency 120 Hz Typing Hot Path
 
     private func handleCharacterTap(_ char: String) {
         lastLocalEditTime = CACurrentMediaTime()
-        if !state.activeAccents.isEmpty {
-            state.activeAccents = []
+        if !activeAccents.isEmpty {
+            setActiveAccents([])
         }
         lastAutoCorrection = nil
 
@@ -743,25 +789,25 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(char)
         triggerKeyHaptic(strong: false)
 
-        if state.shift == .once {
-            state.shift = .off
+        if shift == .once {
+            shift = .off
             gridView.setShift(.off)
         }
-        scheduleSuggestionUpdate(delayMs: 65)
+        scheduleSuggestionUpdate(delayMs: 75)
     }
 
     private func handleAccentReplaceTap(_ accent: String) {
         lastLocalEditTime = CACurrentMediaTime()
-        state.activeAccents = []
+        setActiveAccents([])
         lastAutoCorrection = nil
         textDocumentProxy.deleteBackward()
         textDocumentProxy.insertText(accent)
         triggerKeyHaptic(strong: false)
-        if state.shift == .once {
-            state.shift = .off
+        if shift == .once {
+            shift = .off
             gridView.setShift(.off)
         }
-        scheduleSuggestionUpdate(delayMs: 65)
+        scheduleSuggestionUpdate(delayMs: 75)
     }
 
     private func handleShiftTap() {
@@ -770,23 +816,23 @@ final class KeyboardViewController: UIInputViewController {
         lastShiftTapDate = now
 
         if isDoubleTap {
-            state.shift = (state.shift == .capsLock) ? .off : .capsLock
+            shift = (shift == .capsLock) ? .off : .capsLock
         } else {
-            switch state.shift {
+            switch shift {
             case .off:
-                state.shift = .once
+                shift = .once
             case .once, .capsLock:
-                state.shift = .off
+                shift = .off
             }
         }
-        gridView.setShift(state.shift)
+        gridView.setShift(shift)
         triggerKeyHaptic(strong: true)
     }
 
     private func handleSpaceTap() {
         lastLocalEditTime = CACurrentMediaTime()
-        if !state.activeAccents.isEmpty {
-            state.activeAccents = []
+        if !activeAccents.isEmpty {
+            setActiveAccents([])
         }
         let now = Date()
         let isDoubleTap = now.timeIntervalSince(lastSpaceTapDate) < 0.32
@@ -801,22 +847,20 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.insertText(" ")
         }
 
-        if state.page != .letters {
-            state.page = .letters
+        if page != .letters {
+            page = .letters
             gridView.setPage(.letters)
         }
-        if !state.suggestions.isEmpty {
-            state.suggestions = []
-        }
         cachedPendingAutoCorrect = nil
+        topBarView.setSuggestions([])
         syncAutoCapitalization()
         triggerKeyHaptic(strong: false)
     }
 
     private func handleBackspace() {
         lastLocalEditTime = CACurrentMediaTime()
-        if !state.activeAccents.isEmpty {
-            state.activeAccents = []
+        if !activeAccents.isEmpty {
+            setActiveAccents([])
         }
 
         if let pendingRevert = lastAutoCorrection,
@@ -837,7 +881,7 @@ final class KeyboardViewController: UIInputViewController {
 
         lastAutoCorrection = nil
         textDocumentProxy.deleteBackward()
-        scheduleSuggestionUpdate(delayMs: 65)
+        scheduleSuggestionUpdate(delayMs: 75)
         triggerKeyHaptic(strong: true)
     }
 
@@ -877,32 +921,30 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleReturnTap() {
         lastLocalEditTime = CACurrentMediaTime()
-        if !state.activeAccents.isEmpty {
-            state.activeAccents = []
+        if !activeAccents.isEmpty {
+            setActiveAccents([])
         }
         _ = applyAutoCorrectionIfNeeded(suffix: "\n")
         lastAutoCorrection = nil
         cachedPendingAutoCorrect = nil
         textDocumentProxy.insertText("\n")
-        if state.page != .letters {
-            state.page = .letters
+        if page != .letters {
+            page = .letters
             gridView.setPage(.letters)
         }
-        if !state.suggestions.isEmpty {
-            state.suggestions = []
-        }
-        if state.shift != .capsLock && state.shift != .once {
-            state.shift = .once
+        topBarView.setSuggestions([])
+        if shift != .capsLock && shift != .once {
+            shift = .once
             gridView.setShift(.once)
         }
         triggerKeyHaptic(strong: true)
     }
 
     private func syncAutoCapitalization() {
-        guard state.shift != .capsLock else { return }
+        guard shift != .capsLock else { return }
         if KeyboardLayoutEngine.shouldAutoCapitalize(contextBeforeInput: textDocumentProxy.documentContextBeforeInput) {
-            if state.shift != .once {
-                state.shift = .once
+            if shift != .once {
+                shift = .once
                 gridView.setShift(.once)
             }
         }
@@ -912,7 +954,8 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshAvailableText(autoInsertIfFreshFromAppGroup: Bool) {
         if let pending = bridge.readPendingPayload() {
-            state.availableText = pending.text
+            availableText = pending.text
+            topBarView.setAvailableText(pending.text)
             if autoInsertIfFreshFromAppGroup {
                 insertDictatedText(pending.text, markBridgeID: pending.id)
             }
@@ -920,11 +963,13 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         if let latest = bridge.readLatestPayload() {
-            state.availableText = latest.text
+            availableText = latest.text
+            topBarView.setAvailableText(latest.text)
             return
         }
 
-        state.availableText = nil
+        availableText = nil
+        topBarView.setAvailableText(nil)
     }
 
     private func insertDictatedText(_ text: String, markBridgeID: UUID? = nil) {

@@ -1,0 +1,660 @@
+import TalkFlowCore
+import UIKit
+
+enum KeyboardDictationMode: Equatable {
+    case idle
+    case recording
+    case transcribing
+}
+
+/// 100% pure UIKit 44 pt Top Header Bar (zero SwiftUI runtime memory overhead in the keyboard extension!).
+/// Pixel-identical to our verified iPhone 17 Pro calque:
+/// - Left: waveform/keyboard toggle (typing vs voice-only mode)
+/// - Center: Apple QuickType 3-slot bar ("original" | highlighted auto-correct | alt), status, or dictation insert pill
+/// - Right: crisp pure-white circular mic button (42×42, black mic icon in dark mode)
+/// - Recording state: Cancel (✕) — red dot + timer — Red Stop circle (■)
+/// - Accent state: full-width French accent buttons + close (✕)
+final class NativeKeyboardTopBarView: UIView {
+    var onToggleTypingMode: (() -> Void)?
+    var onMicTap: (() -> Void)?
+    var onStopDictation: (() -> Void)?
+    var onCancelDictation: (() -> Void)?
+    var onSuggestionTap: ((KeyboardSuggestion) -> Void)?
+    var onAccentReplaceTap: ((String) -> Void)?
+    var onCloseAccents: (() -> Void)?
+    var onInsertAvailableText: ((String) -> Void)?
+
+    // Idle bar container
+    private let idleStack = UIStackView()
+    private let modeToggleButton = UIButton(type: .system)
+    private let centerContainer = UIView()
+    private let suggestionsStack = UIStackView()
+    private let statusLabel = UILabel()
+    private let insertPillButton = UIButton(type: .system)
+    private let micButton = UIButton(type: .system)
+
+    // Recording bar container
+    private let recordingStack = UIStackView()
+    private let cancelRecButton = UIButton(type: .system)
+    private let recStatusStack = UIStackView()
+    private let recDotView = UIView()
+    private let recTimeLabel = UILabel()
+    private let stopRecButton = UIButton(type: .system)
+
+    // Transcribing bar container
+    private let transcribingStack = UIStackView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let transcribingLabel = UILabel()
+
+    // Accent bar container
+    private let accentStack = UIStackView()
+
+    private var currentSuggestions: [KeyboardSuggestion] = []
+    private var currentAccents: [String] = []
+    private var currentAvailableText: String?
+    private var currentShowLetterKeys = true
+    private var currentHasFullAccess = true
+    private var currentStatusMessage: String?
+    private var currentMode: KeyboardDictationMode = .idle
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        setupViews()
+        registerForTraitChanges([
+            UITraitUserInterfaceStyle.self,
+            UITraitLegibilityWeight.self,
+        ]) { (self: NativeKeyboardTopBarView, _) in
+            self.applyTheme()
+        }
+        applyTheme()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupViews() {
+        // 1. Idle bar
+        idleStack.axis = .horizontal
+        idleStack.alignment = .center
+        idleStack.spacing = 8
+        idleStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(idleStack)
+
+        modeToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        modeToggleButton.addTarget(self, action: #selector(handleToggleTap), for: .touchUpInside)
+        modeToggleButton.accessibilityIdentifier = "toggleTypingMode"
+
+        centerContainer.translatesAutoresizingMaskIntoConstraints = false
+        centerContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        centerContainer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        suggestionsStack.axis = .horizontal
+        suggestionsStack.alignment = .center
+        suggestionsStack.distribution = .fill
+        suggestionsStack.spacing = 2
+        suggestionsStack.translatesAutoresizingMaskIntoConstraints = false
+        centerContainer.addSubview(suggestionsStack)
+
+        statusLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        statusLabel.textAlignment = .center
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.isHidden = true
+        centerContainer.addSubview(statusLabel)
+
+        insertPillButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .regular)
+        insertPillButton.titleLabel?.lineBreakMode = .byTruncatingTail
+        insertPillButton.contentHorizontalAlignment = .leading
+        insertPillButton.layer.cornerRadius = 18
+        insertPillButton.layer.cornerCurve = .continuous
+        insertPillButton.translatesAutoresizingMaskIntoConstraints = false
+        insertPillButton.isHidden = true
+        insertPillButton.addTarget(self, action: #selector(handleInsertPillTap), for: .touchUpInside)
+        centerContainer.addSubview(insertPillButton)
+
+        micButton.translatesAutoresizingMaskIntoConstraints = false
+        micButton.layer.cornerRadius = 21
+        micButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
+        micButton.accessibilityIdentifier = "micButton"
+        micButton.accessibilityLabel = "Dicter"
+
+        idleStack.addArrangedSubview(modeToggleButton)
+        idleStack.addArrangedSubview(centerContainer)
+        idleStack.addArrangedSubview(micButton)
+
+        // 2. Recording bar
+        recordingStack.axis = .horizontal
+        recordingStack.alignment = .center
+        recordingStack.spacing = 10
+        recordingStack.translatesAutoresizingMaskIntoConstraints = false
+        recordingStack.isHidden = true
+        addSubview(recordingStack)
+
+        cancelRecButton.translatesAutoresizingMaskIntoConstraints = false
+        cancelRecButton.layer.cornerRadius = 18
+        cancelRecButton.setImage(
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)),
+            for: .normal
+        )
+        cancelRecButton.addTarget(self, action: #selector(handleCancelRecTap), for: .touchUpInside)
+        cancelRecButton.accessibilityLabel = "Annuler la dictée"
+
+        recDotView.backgroundColor = .systemRed
+        recDotView.layer.cornerRadius = 4
+        recDotView.translatesAutoresizingMaskIntoConstraints = false
+
+        recTimeLabel.font = .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
+        recTimeLabel.text = "0:00"
+
+        recStatusStack.axis = .horizontal
+        recStatusStack.alignment = .center
+        recStatusStack.spacing = 6
+        recStatusStack.addArrangedSubview(recDotView)
+        recStatusStack.addArrangedSubview(recTimeLabel)
+
+        let recCenterHolder = UIView()
+        recCenterHolder.addSubview(recStatusStack)
+        recStatusStack.translatesAutoresizingMaskIntoConstraints = false
+
+        stopRecButton.translatesAutoresizingMaskIntoConstraints = false
+        stopRecButton.backgroundColor = .systemRed
+        stopRecButton.tintColor = .white
+        stopRecButton.layer.cornerRadius = 21
+        stopRecButton.setImage(
+            UIImage(systemName: "stop.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .bold)),
+            for: .normal
+        )
+        stopRecButton.addTarget(self, action: #selector(handleStopRecTap), for: .touchUpInside)
+        stopRecButton.accessibilityLabel = "Arrêter et insérer la dictée"
+
+        recordingStack.addArrangedSubview(cancelRecButton)
+        recordingStack.addArrangedSubview(recCenterHolder)
+        recordingStack.addArrangedSubview(stopRecButton)
+
+        // 3. Transcribing bar
+        transcribingStack.axis = .horizontal
+        transcribingStack.alignment = .center
+        transcribingStack.spacing = 8
+        transcribingStack.translatesAutoresizingMaskIntoConstraints = false
+        transcribingStack.isHidden = true
+        transcribingLabel.text = "Nettoyage…"
+        transcribingLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        transcribingStack.addArrangedSubview(spinner)
+        transcribingStack.addArrangedSubview(transcribingLabel)
+        addSubview(transcribingStack)
+
+        // 4. Accent bar
+        accentStack.axis = .horizontal
+        accentStack.alignment = .center
+        accentStack.spacing = 6
+        accentStack.translatesAutoresizingMaskIntoConstraints = false
+        accentStack.isHidden = true
+        addSubview(accentStack)
+
+        NSLayoutConstraint.activate([
+            idleStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            idleStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            idleStack.topAnchor.constraint(equalTo: topAnchor),
+            idleStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            modeToggleButton.widthAnchor.constraint(equalToConstant: 36),
+            modeToggleButton.heightAnchor.constraint(equalToConstant: 36),
+
+            centerContainer.heightAnchor.constraint(equalToConstant: 40),
+            suggestionsStack.leadingAnchor.constraint(equalTo: centerContainer.leadingAnchor),
+            suggestionsStack.trailingAnchor.constraint(equalTo: centerContainer.trailingAnchor),
+            suggestionsStack.topAnchor.constraint(equalTo: centerContainer.topAnchor),
+            suggestionsStack.bottomAnchor.constraint(equalTo: centerContainer.bottomAnchor),
+
+            statusLabel.leadingAnchor.constraint(equalTo: centerContainer.leadingAnchor, constant: 4),
+            statusLabel.trailingAnchor.constraint(equalTo: centerContainer.trailingAnchor, constant: -4),
+            statusLabel.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
+
+            insertPillButton.leadingAnchor.constraint(equalTo: centerContainer.leadingAnchor),
+            insertPillButton.trailingAnchor.constraint(equalTo: centerContainer.trailingAnchor),
+            insertPillButton.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
+            insertPillButton.heightAnchor.constraint(equalToConstant: 36),
+
+            micButton.widthAnchor.constraint(equalToConstant: 42),
+            micButton.heightAnchor.constraint(equalToConstant: 42),
+
+            recordingStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            recordingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            recordingStack.topAnchor.constraint(equalTo: topAnchor),
+            recordingStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            cancelRecButton.widthAnchor.constraint(equalToConstant: 36),
+            cancelRecButton.heightAnchor.constraint(equalToConstant: 36),
+            recDotView.widthAnchor.constraint(equalToConstant: 8),
+            recDotView.heightAnchor.constraint(equalToConstant: 8),
+            recStatusStack.centerXAnchor.constraint(equalTo: recCenterHolder.centerXAnchor),
+            recStatusStack.centerYAnchor.constraint(equalTo: recCenterHolder.centerYAnchor),
+            stopRecButton.widthAnchor.constraint(equalToConstant: 42),
+            stopRecButton.heightAnchor.constraint(equalToConstant: 42),
+
+            transcribingStack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            transcribingStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            accentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            accentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            accentStack.topAnchor.constraint(equalTo: topAnchor),
+            accentStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    // MARK: - State Updates
+
+    func setMode(_ mode: KeyboardDictationMode, recordingSeconds: Int = 0) {
+        currentMode = mode
+        recTimeLabel.text = String(format: "%d:%02d", recordingSeconds / 60, recordingSeconds % 60)
+        if mode == .transcribing {
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+        }
+        refreshVisibility()
+    }
+
+    func updateRecordingSeconds(_ seconds: Int) {
+        recTimeLabel.text = String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    func setTypingMode(showLetterKeys: Bool, hasFullAccess: Bool) {
+        currentShowLetterKeys = showLetterKeys
+        currentHasFullAccess = hasFullAccess
+        let iconName = showLetterKeys ? "waveform" : "keyboard"
+        let cfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        modeToggleButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
+        modeToggleButton.accessibilityLabel = showLetterKeys ? "Mode dictée seule" : "Afficher le clavier"
+        micButton.isHidden = !(hasFullAccess && showLetterKeys)
+        refreshCenterContent()
+    }
+
+    func setStatusMessage(_ message: String?) {
+        currentStatusMessage = message
+        refreshCenterContent()
+    }
+
+    func setAvailableText(_ text: String?) {
+        currentAvailableText = text
+        refreshCenterContent()
+    }
+
+    func setSuggestions(_ suggestions: [KeyboardSuggestion]) {
+        guard currentSuggestions != suggestions else { return }
+        currentSuggestions = suggestions
+        rebuildSuggestions()
+        refreshCenterContent()
+    }
+
+    func setActiveAccents(_ accents: [String]) {
+        guard currentAccents != accents else { return }
+        currentAccents = accents
+        rebuildAccents()
+        refreshVisibility()
+    }
+
+    private func refreshVisibility() {
+        let showingAccents = !currentAccents.isEmpty
+        accentStack.isHidden = !showingAccents
+        idleStack.isHidden = showingAccents || currentMode != .idle
+        recordingStack.isHidden = showingAccents || currentMode != .recording
+        transcribingStack.isHidden = showingAccents || currentMode != .transcribing
+    }
+
+    private func refreshCenterContent() {
+        if let status = currentStatusMessage, !status.isEmpty {
+            statusLabel.text = status
+            statusLabel.textColor = .secondaryLabel
+            statusLabel.isHidden = false
+            suggestionsStack.isHidden = true
+            insertPillButton.isHidden = true
+        } else if !currentSuggestions.isEmpty {
+            statusLabel.isHidden = true
+            suggestionsStack.isHidden = false
+            insertPillButton.isHidden = true
+        } else if let text = currentAvailableText, !text.isEmpty {
+            statusLabel.isHidden = true
+            suggestionsStack.isHidden = true
+            insertPillButton.setTitle("  \(text)  ", for: .normal)
+            insertPillButton.isHidden = false
+        } else if !currentHasFullAccess {
+            statusLabel.text = "Active « Accès complet » dans Réglages"
+            statusLabel.textColor = .systemOrange
+            statusLabel.isHidden = false
+            suggestionsStack.isHidden = true
+            insertPillButton.isHidden = true
+        } else {
+            statusLabel.isHidden = true
+            suggestionsStack.isHidden = true
+            insertPillButton.isHidden = true
+        }
+    }
+
+    private func rebuildSuggestions() {
+        for v in suggestionsStack.arrangedSubviews {
+            suggestionsStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let isBold = traitCollection.legibilityWeight == .bold
+        let activePillBg = isDark ? UIColor(white: 1.0, alpha: 0.28) : UIColor(white: 1.0, alpha: 0.96)
+        let fg: UIColor = isDark ? .white : .black
+
+        var slotButtons: [UIButton] = []
+        for (index, suggestion) in currentSuggestions.enumerated() {
+            if index > 0 {
+                let divider = UIView()
+                divider.backgroundColor = fg.withAlphaComponent(0.14)
+                divider.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    divider.widthAnchor.constraint(equalToConstant: 1),
+                    divider.heightAnchor.constraint(equalToConstant: 20),
+                ])
+                suggestionsStack.addArrangedSubview(divider)
+            }
+
+            let btn = UIButton(type: .system)
+            btn.tag = index
+            btn.setTitle(suggestion.displayTitle, for: .normal)
+            btn.setTitleColor(fg, for: .normal)
+            let weight: UIFont.Weight = suggestion.isAutoCorrection ? .semibold : (isBold ? .semibold : .regular)
+            btn.titleLabel?.font = .systemFont(ofSize: 16, weight: weight)
+            btn.titleLabel?.lineBreakMode = .byTruncatingTail
+            btn.titleLabel?.adjustsFontSizeToFitWidth = true
+            btn.titleLabel?.minimumScaleFactor = 0.75
+            btn.backgroundColor = suggestion.isAutoCorrection ? activePillBg : .clear
+            btn.layer.cornerRadius = 8
+            btn.layer.cornerCurve = .continuous
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            btn.addTarget(self, action: #selector(handleSuggestionButtonTap(_:)), for: .touchUpInside)
+            btn.accessibilityIdentifier = suggestion.isKeepOriginal
+                ? "keepOriginalSuggestion"
+                : (suggestion.isAutoCorrection ? "autoCorrectSuggestion" : "suggestion_\(index)")
+            suggestionsStack.addArrangedSubview(btn)
+            slotButtons.append(btn)
+        }
+
+        if let first = slotButtons.first {
+            for other in slotButtons.dropFirst() {
+                other.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+            }
+        }
+    }
+
+    private func rebuildAccents() {
+        for v in accentStack.arrangedSubviews {
+            accentStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        guard !currentAccents.isEmpty else { return }
+
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let bg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
+        let fg: UIColor = isDark ? .white : .black
+        let weight: UIFont.Weight = traitCollection.legibilityWeight == .bold ? .semibold : .regular
+
+        var accentButtons: [UIButton] = []
+        for (idx, accent) in currentAccents.enumerated() {
+            let btn = UIButton(type: .system)
+            btn.tag = idx
+            btn.setTitle(accent, for: .normal)
+            btn.setTitleColor(fg, for: .normal)
+            btn.titleLabel?.font = .systemFont(ofSize: 22, weight: weight)
+            btn.backgroundColor = bg
+            btn.layer.cornerRadius = 8.5
+            btn.layer.cornerCurve = .continuous
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.heightAnchor.constraint(equalToConstant: 38).isActive = true
+            btn.addTarget(self, action: #selector(handleAccentButtonTap(_:)), for: .touchUpInside)
+            accentStack.addArrangedSubview(btn)
+            accentButtons.append(btn)
+        }
+
+        if let first = accentButtons.first {
+            for other in accentButtons.dropFirst() {
+                other.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+            }
+        }
+
+        let closeBtn = UIButton(type: .system)
+        closeBtn.setImage(
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)),
+            for: .normal
+        )
+        closeBtn.tintColor = fg
+        closeBtn.backgroundColor = bg
+        closeBtn.layer.cornerRadius = 8.5
+        closeBtn.layer.cornerCurve = .continuous
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            closeBtn.widthAnchor.constraint(equalToConstant: 38),
+            closeBtn.heightAnchor.constraint(equalToConstant: 38),
+        ])
+        closeBtn.addTarget(self, action: #selector(handleCloseAccentsTap), for: .touchUpInside)
+        accentStack.addArrangedSubview(closeBtn)
+    }
+
+    private func applyTheme() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let keyCapBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
+        let fg: UIColor = isDark ? .white : .black
+
+        modeToggleButton.tintColor = .secondaryLabel
+        micButton.backgroundColor = isDark ? .white : .black
+        micButton.tintColor = isDark ? .black : .white
+        micButton.setImage(
+            UIImage(systemName: "mic.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)),
+            for: .normal
+        )
+
+        cancelRecButton.backgroundColor = keyCapBg
+        cancelRecButton.tintColor = .secondaryLabel
+        recTimeLabel.textColor = fg
+        transcribingLabel.textColor = .secondaryLabel
+        insertPillButton.backgroundColor = keyCapBg
+        insertPillButton.setTitleColor(fg, for: .normal)
+
+        if !currentSuggestions.isEmpty { rebuildSuggestions() }
+        if !currentAccents.isEmpty { rebuildAccents() }
+    }
+
+    // MARK: - Actions
+
+    @objc private func handleToggleTap() { onToggleTypingMode?() }
+    @objc private func handleMicTap() { onMicTap?() }
+    @objc private func handleStopRecTap() { onStopDictation?() }
+    @objc private func handleCancelRecTap() { onCancelDictation?() }
+    @objc private func handleCloseAccentsTap() { onCloseAccents?() }
+
+    @objc private func handleInsertPillTap() {
+        if let text = currentAvailableText, !text.isEmpty {
+            onInsertAvailableText?(text)
+        }
+    }
+
+    @objc private func handleSuggestionButtonTap(_ sender: UIButton) {
+        guard sender.tag >= 0 && sender.tag < currentSuggestions.count else { return }
+        onSuggestionTap?(currentSuggestions[sender.tag])
+    }
+
+    @objc private func handleAccentButtonTap(_ sender: UIButton) {
+        guard sender.tag >= 0 && sender.tag < currentAccents.count else { return }
+        onAccentReplaceTap?(currentAccents[sender.tag])
+    }
+}
+
+/// 100% pure UIKit Voice-Only Pad ("Ne pas écrire" mode) — lazily created ONLY when user toggles voice-only mode.
+final class NativeVoicePadView: UIView {
+    var onMicTap: (() -> Void)?
+    var onStopDictation: (() -> Void)?
+    var onToggleTypingMode: (() -> Void)?
+    var onSpaceTap: (() -> Void)?
+    var onBackspaceTap: (() -> Void)?
+    var onReturnTap: (() -> Void)?
+    var onNextKeyboard: (() -> Void)?
+
+    private let bigActionButton = UIButton(type: .system)
+    private let spinner = UIActivityIndicatorView(style: .large)
+    private let bottomRow = UIStackView()
+    private let abcButton = UIButton(type: .system)
+    private let globeButton = UIButton(type: .system)
+    private let spaceButton = UIButton(type: .system)
+    private let backspaceButton = UIButton(type: .system)
+    private let returnButton = UIButton(type: .system)
+
+    private var currentMode: KeyboardDictationMode = .idle
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        setupViews()
+        registerForTraitChanges([
+            UITraitUserInterfaceStyle.self,
+            UITraitLegibilityWeight.self,
+        ]) { (self: NativeVoicePadView, _) in
+            self.applyTheme()
+        }
+        applyTheme()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupViews() {
+        bigActionButton.translatesAutoresizingMaskIntoConstraints = false
+        bigActionButton.layer.cornerRadius = 43
+        bigActionButton.addTarget(self, action: #selector(handleBigTap), for: .touchUpInside)
+        addSubview(bigActionButton)
+
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.isHidden = true
+        addSubview(spinner)
+
+        bottomRow.axis = .horizontal
+        bottomRow.spacing = 6
+        bottomRow.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bottomRow)
+
+        abcButton.setTitle("ABC", for: .normal)
+        abcButton.accessibilityIdentifier = "voicePadABC"
+        abcButton.addTarget(self, action: #selector(handleABCTap), for: .touchUpInside)
+
+        globeButton.addTarget(self, action: #selector(handleGlobeTap), for: .touchUpInside)
+        spaceButton.setTitle("TalkFlow", for: .normal)
+        spaceButton.addTarget(self, action: #selector(handleSpaceTap), for: .touchUpInside)
+        backspaceButton.addTarget(self, action: #selector(handleBackspaceTap), for: .touchUpInside)
+        returnButton.addTarget(self, action: #selector(handleReturnTap), for: .touchUpInside)
+
+        for btn in [abcButton, globeButton, spaceButton, backspaceButton, returnButton] {
+            btn.layer.cornerRadius = 8.5
+            btn.layer.cornerCurve = .continuous
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.heightAnchor.constraint(equalToConstant: 43).isActive = true
+        }
+
+        bottomRow.addArrangedSubview(abcButton)
+        bottomRow.addArrangedSubview(globeButton)
+        bottomRow.addArrangedSubview(spaceButton)
+        bottomRow.addArrangedSubview(backspaceButton)
+        bottomRow.addArrangedSubview(returnButton)
+
+        NSLayoutConstraint.activate([
+            bigActionButton.centerXAnchor.constraint(equalTo: centerXAnchor),
+            bigActionButton.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -24),
+            bigActionButton.widthAnchor.constraint(equalToConstant: 86),
+            bigActionButton.heightAnchor.constraint(equalToConstant: 86),
+
+            spinner.centerXAnchor.constraint(equalTo: bigActionButton.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: bigActionButton.centerYAnchor),
+
+            bottomRow.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bottomRow.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bottomRow.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            abcButton.widthAnchor.constraint(equalToConstant: 70),
+            globeButton.widthAnchor.constraint(equalToConstant: 42),
+            backspaceButton.widthAnchor.constraint(equalToConstant: 46),
+            returnButton.widthAnchor.constraint(equalToConstant: 70),
+        ])
+    }
+
+    func update(mode: KeyboardDictationMode, needsGlobe: Bool, hasFullAccess: Bool) {
+        currentMode = mode
+        globeButton.isHidden = !needsGlobe
+        bigActionButton.isHidden = (mode == .transcribing) || !hasFullAccess
+        spinner.isHidden = mode != .transcribing
+        if mode == .transcribing {
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+        }
+        applyTheme()
+    }
+
+    private func applyTheme() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let weight: UIFont.Weight = traitCollection.legibilityWeight == .bold ? .semibold : .medium
+        let symWeight: UIImage.SymbolWeight = traitCollection.legibilityWeight == .bold ? .semibold : .medium
+        let keyCapBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
+        let specialBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 0.92)
+        let fg: UIColor = isDark ? .white : .black
+
+        if currentMode == .recording {
+            bigActionButton.backgroundColor = .systemRed
+            bigActionButton.tintColor = .white
+            bigActionButton.setImage(
+                UIImage(systemName: "stop.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 30, weight: .bold)),
+                for: .normal
+            )
+        } else {
+            bigActionButton.backgroundColor = isDark ? .white : .black
+            bigActionButton.tintColor = isDark ? .black : .white
+            bigActionButton.setImage(
+                UIImage(systemName: "mic.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 34, weight: .semibold)),
+                for: .normal
+            )
+        }
+
+        abcButton.backgroundColor = specialBg
+        abcButton.setTitleColor(fg, for: .normal)
+        abcButton.titleLabel?.font = .systemFont(ofSize: 16, weight: weight)
+
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 18, weight: symWeight)
+        globeButton.backgroundColor = specialBg
+        globeButton.tintColor = fg
+        globeButton.setImage(UIImage(systemName: "globe", withConfiguration: symCfg), for: .normal)
+
+        spaceButton.backgroundColor = keyCapBg
+        spaceButton.setTitleColor(fg.withAlphaComponent(0.85), for: .normal)
+        spaceButton.titleLabel?.font = .systemFont(ofSize: 15.5, weight: weight)
+
+        backspaceButton.backgroundColor = specialBg
+        backspaceButton.tintColor = fg
+        backspaceButton.setImage(UIImage(systemName: "delete.left", withConfiguration: symCfg), for: .normal)
+
+        returnButton.backgroundColor = specialBg
+        returnButton.tintColor = fg
+        returnButton.setImage(UIImage(systemName: "return", withConfiguration: symCfg), for: .normal)
+    }
+
+    @objc private func handleBigTap() {
+        if currentMode == .recording {
+            onStopDictation?()
+        } else {
+            onMicTap?()
+        }
+    }
+
+    @objc private func handleABCTap() { onToggleTypingMode?() }
+    @objc private func handleGlobeTap() { onNextKeyboard?() }
+    @objc private func handleSpaceTap() { onSpaceTap?() }
+    @objc private func handleBackspaceTap() { onBackspaceTap?() }
+    @objc private func handleReturnTap() { onReturnTap?() }
+}
