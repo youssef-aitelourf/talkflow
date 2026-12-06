@@ -47,6 +47,11 @@ final class NativeKeyboardGridView: UIView {
     private var longPressTimers: [ObjectIdentifier: Timer] = [:]
     private var backspaceLongPressActive = false
 
+    /// Visual padding inside the edge-to-edge touch canvas so outer margins still capture touches (zero dead zones).
+    var contentInsets: UIEdgeInsets = .zero {
+        didSet { setNeedsLayout() }
+    }
+
     private let hGap: CGFloat = 6.0
     private let vGap: CGFloat = 11.5
     private let keyHeight: CGFloat = 43.0
@@ -56,7 +61,8 @@ final class NativeKeyboardGridView: UIView {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         isExclusiveTouch = false
-        backgroundColor = .clear
+        // Near-zero alpha (visually invisible, guarantees remote UIInputView compositor hit-testing in gaps)
+        backgroundColor = UIColor.black.withAlphaComponent(0.004)
 
         registerForTraitChanges([
             UITraitUserInterfaceStyle.self,
@@ -285,45 +291,46 @@ final class NativeKeyboardGridView: UIView {
         super.layoutSubviews()
         guard rowKeys.count == 4, bounds.width > 0 else { return }
 
-        let totalWidth = bounds.width
+        let leftX = contentInsets.left
+        let topY = contentInsets.top
+        let totalWidth = max(240, bounds.width - contentInsets.left - contentInsets.right)
         let letterW = max(24, (totalWidth - 9 * hGap) / 10.0)
 
         // Row 0: 10 uniform keys
         let r0 = rowKeys[0]
         for (i, key) in r0.enumerated() {
-            key.frame = CGRect(x: CGFloat(i) * (letterW + hGap), y: 0, width: letterW, height: keyHeight)
+            key.frame = CGRect(x: leftX + CGFloat(i) * (letterW + hGap), y: topY, width: letterW, height: keyHeight)
         }
 
         // Row 1: 10 aligned keys (AZERTY/numbers) or 9 centered keys (QWERTY)
         let r1 = rowKeys[1]
-        let r1Y = keyHeight + vGap
+        let r1Y = topY + keyHeight + vGap
         let r1TotalW = CGFloat(r1.count) * letterW + CGFloat(max(0, r1.count - 1)) * hGap
-        let r1StartX = (totalWidth - r1TotalW) / 2.0
+        let r1StartX = leftX + (totalWidth - r1TotalW) / 2.0
         for (i, key) in r1.enumerated() {
             key.frame = CGRect(x: r1StartX + CGFloat(i) * (letterW + hGap), y: r1Y, width: letterW, height: keyHeight)
         }
 
         // Row 2: Shift/Subpage + centered letter keys (exact column alignment) + Backspace
         let r2 = rowKeys[2]
-        let r2Y = 2 * (keyHeight + vGap)
+        let r2Y = topY + 2 * (keyHeight + vGap)
         if let first = r2.first, let last = r2.last, r2.count >= 2 {
-            first.frame = CGRect(x: 0, y: r2Y, width: modifierWidth, height: keyHeight)
-            last.frame = CGRect(x: totalWidth - modifierWidth, y: r2Y, width: modifierWidth, height: keyHeight)
+            first.frame = CGRect(x: leftX, y: r2Y, width: modifierWidth, height: keyHeight)
+            last.frame = CGRect(x: leftX + totalWidth - modifierWidth, y: r2Y, width: modifierWidth, height: keyHeight)
 
             let midKeys = Array(r2.dropFirst().dropLast())
             if page == .letters {
                 let midTotalW = CGFloat(midKeys.count) * letterW + CGFloat(max(0, midKeys.count - 1)) * hGap
-                let midStartX = (totalWidth - midTotalW) / 2.0
+                let midStartX = leftX + (totalWidth - midTotalW) / 2.0
                 for (i, key) in midKeys.enumerated() {
                     key.frame = CGRect(x: midStartX + CGFloat(i) * (letterW + hGap), y: r2Y, width: letterW, height: keyHeight)
                 }
             } else {
-                // Numbers/Symbols row 3 (. , ? ! ') stretches cleanly between modifiers
                 let innerInset: CGFloat = 10.0
                 let available = totalWidth - 2 * modifierWidth - 2 * innerInset
                 let count = max(1, midKeys.count)
                 let symW = (available - CGFloat(count - 1) * hGap) / CGFloat(count)
-                let startX = modifierWidth + innerInset
+                let startX = leftX + modifierWidth + innerInset
                 for (i, key) in midKeys.enumerated() {
                     key.frame = CGRect(x: startX + CGFloat(i) * (symW + hGap), y: r2Y, width: symW, height: keyHeight)
                 }
@@ -332,27 +339,32 @@ final class NativeKeyboardGridView: UIView {
 
         // Row 3: Symmetrical Wispr Flow / iOS 27 bottom bar (123 — TalkFlow — Return)
         let r3 = rowKeys[3]
-        let r3Y = 3 * (keyHeight + vGap)
+        let r3Y = topY + 3 * (keyHeight + vGap)
         let sideW = min(94, max(78, totalWidth * 0.235))
         if needsInputModeSwitchKey, r3.count == 4 {
             let toggleW: CGFloat = 48
             let globeW: CGFloat = 42
-            let spaceX = toggleW + hGap + globeW + hGap
-            let spaceW = max(60, totalWidth - spaceX - hGap - sideW)
-            r3[0].frame = CGRect(x: 0, y: r3Y, width: toggleW, height: keyHeight)
-            r3[1].frame = CGRect(x: toggleW + hGap, y: r3Y, width: globeW, height: keyHeight)
+            let spaceX = leftX + toggleW + hGap + globeW + hGap
+            let spaceW = max(60, totalWidth - (toggleW + hGap + globeW + hGap) - hGap - sideW)
+            r3[0].frame = CGRect(x: leftX, y: r3Y, width: toggleW, height: keyHeight)
+            r3[1].frame = CGRect(x: leftX + toggleW + hGap, y: r3Y, width: globeW, height: keyHeight)
             r3[2].frame = CGRect(x: spaceX, y: r3Y, width: spaceW, height: keyHeight)
-            r3[3].frame = CGRect(x: totalWidth - sideW, y: r3Y, width: sideW, height: keyHeight)
+            r3[3].frame = CGRect(x: leftX + totalWidth - sideW, y: r3Y, width: sideW, height: keyHeight)
         } else if r3.count == 3 {
-            let spaceX = sideW + hGap
+            let spaceX = leftX + sideW + hGap
             let spaceW = max(80, totalWidth - 2 * sideW - 2 * hGap)
-            r3[0].frame = CGRect(x: 0, y: r3Y, width: sideW, height: keyHeight)
+            r3[0].frame = CGRect(x: leftX, y: r3Y, width: sideW, height: keyHeight)
             r3[1].frame = CGRect(x: spaceX, y: r3Y, width: spaceW, height: keyHeight)
-            r3[2].frame = CGRect(x: totalWidth - sideW, y: r3Y, width: sideW, height: keyHeight)
+            r3[2].frame = CGRect(x: leftX + totalWidth - sideW, y: r3Y, width: sideW, height: keyHeight)
         }
     }
 
     // MARK: - 120 Hz Multi-Touch Voronoi Routing
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return nil }
+        return bounds.contains(point) ? self : nil
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
@@ -407,21 +419,26 @@ final class NativeKeyboardGridView: UIView {
         }
     }
 
+    /// Unbounded full-surface Voronoi key resolution:
+    /// A tap ANYWHERE between two keys or in the outer margins ALWAYS resolves to the closest key
+    /// (zero dead pixels across the entire keyboard, with slight priority for letter keys over modifiers in gaps).
     private func nearestKey(to point: CGPoint) -> KeyCapView? {
-        // Fast exact-hit check
         for key in allKeys where key.frame.contains(point) {
             return key
         }
-        // Voronoi fallback: closest key rect within generous 24pt forgiveness
         var bestKey: KeyCapView?
-        var bestDistSq: CGFloat = 24.0 * 24.0
+        var bestScore: CGFloat = .greatestFiniteMagnitude
         for key in allKeys {
             let f = key.frame
             let dx = max(f.minX - point.x, 0, point.x - f.maxX)
             let dy = max(f.minY - point.y, 0, point.y - f.maxY)
-            let dSq = dx * dx + dy * dy
-            if dSq < bestDistSq {
-                bestDistSq = dSq
+            // Primary metric: Euclidean distance to key rect; subtle -2pt favor for letters in gaps
+            var dist = hypot(dx, dy)
+            if case .character = key.action {
+                dist = max(0, dist - 2.0)
+            }
+            if dist < bestScore {
+                bestScore = dist
                 bestKey = key
             }
         }
@@ -533,7 +550,7 @@ final class NativeKeyboardGridView: UIView {
             ? UIColor(white: 1.0, alpha: highContrast ? 0.24 : 0.175)
             : UIColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 0.92)
         let activeShift: UIColor = isDark ? UIColor(white: 1.0, alpha: 0.34) : .white
-        let highlight: UIColor = isDark ? UIColor(white: 1.0, alpha: 0.38) : UIColor(white: 0.84, alpha: 1.0)
+        let highlight: UIColor = isDark ? UIColor(white: 1.0, alpha: 0.44) : UIColor(white: 0.82, alpha: 1.0)
         let fg: UIColor = isDark ? .white : .black
 
         return VisualStyle(
@@ -580,6 +597,7 @@ final class KeyCapView: UIView {
     init(action: NativeKeyAction) {
         self.action = action
         super.init(frame: .zero)
+        isUserInteractionEnabled = false
         isAccessibilityElement = true
 
         label.textAlignment = .center

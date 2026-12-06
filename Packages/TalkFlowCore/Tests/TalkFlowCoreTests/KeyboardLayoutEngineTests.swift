@@ -102,6 +102,18 @@ struct KeyboardLayoutEngineTests {
         #expect(KeyboardLayoutEngine.splitFrenchElision("bonjour") == nil)
     }
 
+    @Test("French fast corrections handle common contractions and unaccented words preserving casing")
+    func frenchFastCorrections() {
+        #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "ca") == "ça")
+        #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "Ca") == "Ça")
+        #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "cest") == "c'est")
+        #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "Cest") == "C'est")
+        #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "jai") == "j'ai")
+        #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "Meme") == "Même")
+        #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "daccord") == "d'accord")
+        #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "bonjour") == nil)
+    }
+
     @Test("Voice snippets and stats work cleanly")
     func snippetsAndStats() {
         let snippet = VoiceSnippet(trigger: "mon mail", expansion: "youssef@example.com")

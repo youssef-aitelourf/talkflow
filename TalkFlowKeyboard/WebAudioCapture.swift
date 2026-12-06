@@ -86,12 +86,14 @@ final class WebAudioCapture: NSObject {
     }
 
     func tearDown() {
+        isAttached = false
+        isReady = false
         stop()
+        webView.uiDelegate = nil
+        webView.navigationDelegate = nil
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "capture")
         webView.removeFromSuperview()
-        isAttached = false
-        isReady = false
     }
 
     private func stopLocally() {
@@ -259,6 +261,7 @@ extension WebAudioCapture: WKUIDelegate, WKNavigationDelegate {
         if wasCapturing {
             onInterrupted?("web-process-terminated")
         }
+        guard isAttached else { return }
         webView.loadHTMLString(Self.captureHTML, baseURL: URL(string: "https://talkflow-dictation.invalid/"))
     }
 }

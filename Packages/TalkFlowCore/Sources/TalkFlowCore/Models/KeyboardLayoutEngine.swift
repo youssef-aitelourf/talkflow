@@ -180,6 +180,88 @@ public enum KeyboardLayoutEngine {
         return word.isEmpty ? nil : word
     }
 
+    /// High-confidence French contractions & unaccented words that `UITextChecker` often misses
+    /// (or falsely skips because of English collisions like `ca` / `meme`).
+    /// Always still shows the left `"original"` slot so the user can keep the literal spelling in 1 tap.
+    private static let frenchFastCorrections: [String: String] = [
+        "ca": "ça",
+        "cest": "c'est",
+        "cetait": "c'était",
+        "jai": "j'ai",
+        "javais": "j'avais",
+        "jen": "j'en",
+        "jy": "j'y",
+        "jaime": "j'aime",
+        "jsuis": "je suis",
+        "quil": "qu'il",
+        "quils": "qu'ils",
+        "quon": "qu'on",
+        "quest": "qu'est",
+        "daccord": "d'accord",
+        "aujourdhui": "aujourd'hui",
+        "quelquun": "quelqu'un",
+        "peutetre": "peut-être",
+        "aussitot": "aussitôt",
+        "bientot": "bientôt",
+        "plutot": "plutôt",
+        "tres": "très",
+        "deja": "déjà",
+        "voila": "voilà",
+        "apres": "après",
+        "etre": "être",
+        "ete": "été",
+        "meme": "même",
+        "memes": "mêmes",
+        "probleme": "problème",
+        "problemes": "problèmes",
+        "systeme": "système",
+        "reponse": "réponse",
+        "repondre": "répondre",
+        "telephone": "téléphone",
+        "numero": "numéro",
+        "desole": "désolé",
+        "desolee": "désolée",
+        "genial": "génial",
+        "idee": "idée",
+        "idees": "idées",
+        "verifie": "vérifie",
+        "verifier": "vérifier",
+        "reglages": "réglages",
+        "reglage": "réglage",
+        "dictee": "dictée",
+        "arrete": "arrête",
+        "arreter": "arrêter",
+        "fenetre": "fenêtre",
+        "fete": "fête",
+        "tete": "tête",
+        "pret": "prêt",
+        "prete": "prête",
+        "jusqua": "jusqu'à",
+        "lappli": "l'appli",
+        "lapplication": "l'application",
+        "lecran": "l'écran",
+        "loption": "l'option",
+        "dailleurs": "d'ailleurs",
+        "dabitude": "d'habitude",
+        "dhabitude": "d'habitude",
+        "nest": "n'est",
+        "sest": "s'est",
+        "cava": "ça va",
+    ]
+
+    public static func frenchFastCorrection(for word: String) -> String? {
+        let lower = word.lowercased()
+        guard let replacement = frenchFastCorrections[lower] else { return nil }
+        guard let first = word.first else { return replacement }
+        if word == word.uppercased() && word.count > 1 {
+            return replacement.uppercased()
+        }
+        if first.isUppercase {
+            return replacement.prefix(1).uppercased() + replacement.dropFirst()
+        }
+        return replacement
+    }
+
     public static func splitFrenchElision(_ word: String) -> (prefix: String, stem: String)? {
         let lower = word.lowercased()
         let prefixes = ["qu'", "qu’", "l'", "l’", "d'", "d’", "j'", "j’", "c'", "c’", "n'", "n’", "s'", "s’", "t'", "t’", "m'", "m’"]

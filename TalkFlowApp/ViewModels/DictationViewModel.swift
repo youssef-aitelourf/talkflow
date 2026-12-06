@@ -103,7 +103,8 @@ final class DictationViewModel {
             provider: provider,
             model: settings.activeModel,
             apiKey: apiKey,
-            systemPrompt: settings.effectiveSystemPrompt
+            systemPrompt: settings.effectiveSystemPrompt,
+            customDictionary: settings.customDictionary
         )
     }
 

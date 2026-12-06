@@ -5,6 +5,7 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     public let model: String
     public let apiKey: String
     public let systemPrompt: String
+    public let customDictionary: [String]
     public let updatedAt: Date
 
     public init(
@@ -12,13 +13,29 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
         model: String,
         apiKey: String,
         systemPrompt: String,
+        customDictionary: [String] = [],
         updatedAt: Date = Date()
     ) {
         self.provider = provider
         self.model = model
         self.apiKey = apiKey
         self.systemPrompt = systemPrompt
+        self.customDictionary = customDictionary
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case provider, model, apiKey, systemPrompt, customDictionary, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.provider = try c.decode(TranscriptionProvider.self, forKey: .provider)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.apiKey = try c.decode(String.self, forKey: .apiKey)
+        self.systemPrompt = try c.decode(String.self, forKey: .systemPrompt)
+        self.customDictionary = try c.decodeIfPresent([String].self, forKey: .customDictionary) ?? []
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     public var isUsable: Bool {
