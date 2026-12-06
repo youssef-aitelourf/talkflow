@@ -56,6 +56,21 @@ struct SettingsView: View {
 
             Toggle("Vibrations du clavier", isOn: $viewModel.settings.keyboardHapticsEnabled)
 
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Session micro (façon Flow)")
+                    .font(.subheadline.weight(.medium))
+                Picker("Session micro", selection: $viewModel.settings.backgroundSessionDuration) {
+                    ForEach(BackgroundSessionDuration.allCases) { duration in
+                        Text(duration.shortLabel).tag(duration)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(viewModel.settings.backgroundSessionDuration.helperDescription)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 2)
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("1. Ouvre Réglages iOS → Général → Clavier → Claviers → Ajouter un clavier → TalkFlow.")
                 Text("2. Appuie sur TalkFlow puis active « Autoriser l'accès complet » (indispensable pour lancer la dictée et insérer le texte).")

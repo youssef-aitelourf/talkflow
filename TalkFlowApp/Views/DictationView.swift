@@ -87,27 +87,47 @@ struct DictationView: View {
     }
 
     private var providerStatusBar: some View {
-        Button {
-            viewModel.showSettingsSheet = true
-        } label: {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(viewModel.hasActiveAPIKey ? Color.green : Color.orange)
-                    .frame(width: 8, height: 8)
-                Text(viewModel.settings.provider.shortName)
-                    .font(.caption.weight(.semibold))
-                Text("•")
-                    .foregroundStyle(.secondary)
-                Text(viewModel.activeModelDisplay)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        HStack(spacing: 8) {
+            Button {
+                viewModel.showSettingsSheet = true
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(viewModel.hasActiveAPIKey ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    Text(viewModel.settings.provider.shortName)
+                        .font(.caption.weight(.semibold))
+                    Text("•")
+                        .foregroundStyle(.secondary)
+                    Text(viewModel.activeModelDisplay)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.thinMaterial, in: Capsule())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.thinMaterial, in: Capsule())
+            .buttonStyle(.plain)
+
+            if viewModel.isBackgroundSessionActive && viewModel.state == .idle {
+                Button {
+                    viewModel.deactivateBackgroundBridge()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "mic.slash.fill")
+                            .font(.caption2.weight(.semibold))
+                        Text("Couper micro")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .buttonStyle(.plain)
     }
 
     private var styleSelectorBar: some View {

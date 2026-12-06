@@ -142,6 +142,52 @@ struct TranscriptionClientTests {
         #expect(result == "On va shipper la feature demain, let's go!")
     }
 
+    @Test("Thinking parts and inline thought tags are stripped and reasoning_effort is none for Gemini 3.8")
+    func stripsThinkingPartsAndUsesNoneEffort() async throws {
+        defer { MockURLProtocol.reset() }
+
+        let sampleAudio = Data([0x01, 0x02, 0x03, 0x04])
+        MockURLProtocol.setHandler { request in
+            let bodyData = try #require(requestBodyData(from: request))
+            let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(json["reasoning_effort"] as? String == "none")
+
+            let responseJSON = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": [
+                      { "type": "reasoning", "text": "The user wants a clean transcription...", "thought": true },
+                      { "type": "text", "text": "<think>internal scratchpad</think>OK, ça marche bien." }
+                    ]
+                  }
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (response, responseJSON)
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        let result = try await client.transcribe(
+            audioData: sampleAudio,
+            provider: .googleAIStudio,
+            model: "gemini-3.8-flash",
+            apiKey: "AIza-test",
+            systemPrompt: TranscriptionSettings.defaultSystemPrompt
+        )
+
+        #expect(result == "OK, ça marche bien.")
+    }
+
     @Test("Google AI Studio endpoint routing and array content response parsing")
     func googleAIStudioRouting() async throws {
         defer { MockURLProtocol.reset() }

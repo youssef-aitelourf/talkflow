@@ -31,6 +31,13 @@ final class DictationViewModel {
             if oldValue.provider != settings.provider {
                 refreshSetupStatus()
             }
+            if oldValue.backgroundSessionDuration != settings.backgroundSessionDuration {
+                if settings.backgroundSessionDuration.keepsSessionWarm {
+                    activateBackgroundBridge()
+                } else if state != .recording {
+                    deactivateBackgroundBridge()
+                }
+            }
         }
     }
 
@@ -49,7 +56,6 @@ final class DictationViewModel {
     private(set) var isBackgroundSessionActive: Bool = false
 
     private static let onboardingDismissedKey = "talkflow.onboardingDismissed.v1"
-    private static let idleAutoShutdownSeconds: TimeInterval = 15 * 60
 
     private var flowServer: FlowSessionServer?
     private var idleShutdownTask: Task<Void, Never>?
@@ -86,6 +92,12 @@ final class DictationViewModel {
     }
 
     func activateBackgroundBridge() {
+        guard settings.backgroundSessionDuration.keepsSessionWarm else {
+            if state != .recording {
+                deactivateBackgroundBridge()
+            }
+            return
+        }
         if flowServer == nil {
             let handler = FlowSessionBridgeHandler(viewModel: self)
             let server = FlowSessionServer(handler: handler)
@@ -108,8 +120,12 @@ final class DictationViewModel {
 
     private func resetIdleShutdownTimer() {
         idleShutdownTask?.cancel()
+        idleShutdownTask = nil
+        guard let timeout = settings.backgroundSessionDuration.timeoutSeconds else {
+            return
+        }
         idleShutdownTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Self.idleAutoShutdownSeconds))
+            try? await Task.sleep(for: .seconds(timeout))
             guard !Task.isCancelled, let self, self.state == .idle else { return }
             self.deactivateBackgroundBridge()
         }
@@ -154,12 +170,17 @@ final class DictationViewModel {
             return FlowActionResponse(ok: false, error: "Aucun enregistrement actif")
         }
 
+        let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
         let audio: RecordedAudio
         do {
-            audio = try audioRecorder.stopRecording(keepEngineWarm: true)
+            audio = try audioRecorder.stopRecording(keepEngineWarm: keepWarm)
         } catch {
             state = .idle
+            if !keepWarm { deactivateBackgroundBridge() }
             return FlowActionResponse(ok: false, error: error.localizedDescription)
+        }
+        if !keepWarm {
+            isBackgroundSessionActive = false
         }
         lastRecordedAudio = audio
         state = .transcribing
@@ -205,11 +226,16 @@ final class DictationViewModel {
     }
 
     func handleRemoteCancel() {
+        let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
         if state == .recording {
-            audioRecorder.cancelRecording(keepEngineWarm: true)
+            audioRecorder.cancelRecording(keepEngineWarm: keepWarm)
             state = .idle
         }
-        resetIdleShutdownTimer()
+        if keepWarm {
+            resetIdleShutdownTimer()
+        } else {
+            deactivateBackgroundBridge()
+        }
     }
 
     func refreshSetupStatus() {
@@ -378,7 +404,9 @@ final class DictationViewModel {
             ) { [weak self] in
                 self?.stopAndTranscribe()
             }
-            isBackgroundSessionActive = flowServer?.isRunning == true && audioRecorder.isEngineWarm
+            isBackgroundSessionActive = settings.backgroundSessionDuration.keepsSessionWarm
+                && flowServer?.isRunning == true
+                && audioRecorder.isEngineWarm
             state = .recording
             resetIdleShutdownTimer()
             triggerImpactHaptic(style: .medium)
@@ -390,7 +418,11 @@ final class DictationViewModel {
 
     func cancelRecording() {
         guard state == .recording else { return }
-        audioRecorder.cancelRecording(keepEngineWarm: isBackgroundSessionActive)
+        let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
+        audioRecorder.cancelRecording(keepEngineWarm: keepWarm)
+        if !keepWarm {
+            deactivateBackgroundBridge()
+        }
         state = .idle
         isKeyboardSession = false
         triggerImpactHaptic(style: .light)
@@ -398,15 +430,22 @@ final class DictationViewModel {
 
     func stopAndTranscribe() {
         guard state == .recording else { return }
+        let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
 
         do {
-            let audio = try audioRecorder.stopRecording(keepEngineWarm: true)
+            let audio = try audioRecorder.stopRecording(keepEngineWarm: keepWarm)
+            if !keepWarm {
+                deactivateBackgroundBridge()
+            }
             lastRecordedAudio = audio
             triggerImpactHaptic(style: .light)
             Task {
                 await transcribe(audio: audio)
             }
         } catch {
+            if !keepWarm {
+                deactivateBackgroundBridge()
+            }
             state = .idle
             errorMessage = error.localizedDescription
             triggerErrorHaptic()

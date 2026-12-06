@@ -50,6 +50,7 @@ jobs:
           echo "Booting iOS Simulator: ${SIM_ID}"
           xcrun simctl boot "${SIM_ID}" || true
           xcrun simctl bootstatus "${SIM_ID}" -b
+          xcrun simctl privacy "${SIM_ID}" grant microphone com.youssef.talkflow || true
           rm -rf build/TestResults.xcresult build/screenshots
           mkdir -p build/screenshots
           xcodebuild \

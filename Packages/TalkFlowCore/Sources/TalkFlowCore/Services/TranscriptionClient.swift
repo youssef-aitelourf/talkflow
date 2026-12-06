@@ -67,7 +67,7 @@ public struct TranscriptionClient: Sendable {
         )
 
         let text = try await send(payload: payload, provider: provider, apiKey: trimmedKey)
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = Self.stripInlineThoughtTags(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
             throw TranscriptionError.emptyResponse
         }
@@ -107,12 +107,24 @@ public struct TranscriptionClient: Sendable {
         for model: String,
         provider: TranscriptionProvider
     ) -> String? {
-        guard provider == .googleAIStudio else { return nil }
         let lower = model.lowercased()
-        if lower.contains("gemini-3.8") || lower.contains("gemini-3.7") || lower.contains("gemini-3.6") {
-            return "low"
+        if lower.contains("gemini-3") || lower.contains("gemini-2.5") {
+            return "none"
         }
         return nil
+    }
+
+    static func stripInlineThoughtTags(_ text: String) -> String {
+        var result = text
+        let patterns = [
+            #"(?s)<thought>.*?</thought>"#,
+            #"(?s)<think>.*?</think>"#,
+            #"(?s)<reasoning>.*?</reasoning>"#,
+        ]
+        for pattern in patterns {
+            result = result.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        return result
     }
 
     private func send(
@@ -326,6 +338,16 @@ private enum ResponseContent: Decodable {
     struct ResponsePart: Decodable {
         let type: String?
         let text: String?
+        let thought: Bool?
+
+        var isThinkingPart: Bool {
+            if thought == true { return true }
+            if let t = type?.lowercased(),
+               t == "thinking" || t == "reasoning" || t == "thought" || t == "analysis" {
+                return true
+            }
+            return false
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -344,7 +366,8 @@ private enum ResponseContent: Decodable {
         case .string(let value):
             return value
         case .parts(let parts):
-            return parts.compactMap(\.text).joined()
+            let nonThought = parts.filter { !$0.isThinkingPart }
+            return nonThought.compactMap(\.text).joined()
         }
     }
 }

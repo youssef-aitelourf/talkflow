@@ -1,5 +1,56 @@
 import Foundation
 
+/// Controls how long TalkFlow keeps the background audio session warm after a dictation.
+/// Matches Wispr Flow's "Flow Session" duration preference.
+public enum BackgroundSessionDuration: String, CaseIterable, Codable, Identifiable, Sendable {
+    case closeImmediately = "immediate"
+    case fiveMinutes = "5m"
+    case fifteenMinutes = "15m"
+    case thirtyMinutes = "30m"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .closeImmediately: "Immédiat"
+        case .fiveMinutes: "5 min"
+        case .fifteenMinutes: "15 min"
+        case .thirtyMinutes: "30 min"
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .closeImmediately: "Fermer après chaque dictée"
+        case .fiveMinutes: "Garder ouverte 5 min"
+        case .fifteenMinutes: "Garder ouverte 15 min"
+        case .thirtyMinutes: "Garder ouverte 30 min"
+        }
+    }
+
+    public var helperDescription: String {
+        switch self {
+        case .closeImmediately:
+            "Le micro se coupe instantanément dès que tu arrêtes de parler (aucun indicateur Dynamic Island en arrière-plan)."
+        case .fiveMinutes, .fifteenMinutes, .thirtyMinutes:
+            "Garde la session prête pendant \(shortLabel) pour dicter directement depuis le clavier sans rouvrir TalkFlow (indicateur micro actif sur la Dynamic Island)."
+        }
+    }
+
+    public var keepsSessionWarm: Bool {
+        self != .closeImmediately
+    }
+
+    public var timeoutSeconds: TimeInterval? {
+        switch self {
+        case .closeImmediately: nil
+        case .fiveMinutes: 5 * 60
+        case .fifteenMinutes: 15 * 60
+        case .thirtyMinutes: 30 * 60
+        }
+    }
+}
+
 public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public static let defaultSystemPrompt = DictationStyle.natural.buildSystemPrompt()
     public static let defaultMaxRecordingSeconds = 300
@@ -14,6 +65,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public var autoCopyToClipboard: Bool
     public var autoInsertFromKeyboard: Bool
     public var keyboardHapticsEnabled: Bool
+    public var backgroundSessionDuration: BackgroundSessionDuration
     public var maxRecordingSeconds: Int
 
     public init(
@@ -27,6 +79,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         autoCopyToClipboard: Bool = true,
         autoInsertFromKeyboard: Bool = true,
         keyboardHapticsEnabled: Bool = true,
+        backgroundSessionDuration: BackgroundSessionDuration = .closeImmediately,
         maxRecordingSeconds: Int = TranscriptionSettings.defaultMaxRecordingSeconds
     ) {
         self.provider = provider
@@ -39,6 +92,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.autoCopyToClipboard = autoCopyToClipboard
         self.autoInsertFromKeyboard = autoInsertFromKeyboard
         self.keyboardHapticsEnabled = keyboardHapticsEnabled
+        self.backgroundSessionDuration = backgroundSessionDuration
         self.maxRecordingSeconds = maxRecordingSeconds
     }
 
@@ -53,6 +107,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         case autoCopyToClipboard
         case autoInsertFromKeyboard
         case keyboardHapticsEnabled
+        case backgroundSessionDuration
         case maxRecordingSeconds
     }
 
@@ -68,6 +123,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.autoCopyToClipboard = try container.decodeIfPresent(Bool.self, forKey: .autoCopyToClipboard) ?? true
         self.autoInsertFromKeyboard = try container.decodeIfPresent(Bool.self, forKey: .autoInsertFromKeyboard) ?? true
         self.keyboardHapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .keyboardHapticsEnabled) ?? true
+        self.backgroundSessionDuration = try container.decodeIfPresent(BackgroundSessionDuration.self, forKey: .backgroundSessionDuration) ?? .closeImmediately
         self.maxRecordingSeconds = try container.decodeIfPresent(Int.self, forKey: .maxRecordingSeconds) ?? Self.defaultMaxRecordingSeconds
     }
 
