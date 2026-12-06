@@ -170,10 +170,14 @@ final class KeyboardViewController: UIInputViewController {
 
     @discardableResult
     private func openContainingAppViaResponder(with url: URL) -> Bool {
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
         var responder: UIResponder? = self
         while let current = responder {
-            if let application = current as? UIApplication {
-                application.open(url, options: [:], completionHandler: nil)
+            if current.responds(to: selector),
+               let imp = current.method(for: selector) {
+                typealias OpenURLFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+                let openURL = unsafeBitCast(imp, to: OpenURLFunc.self)
+                openURL(current, selector, url as NSURL, [:], nil)
                 return true
             }
             responder = current.next
