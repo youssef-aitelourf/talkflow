@@ -1,95 +1,54 @@
-# TalkFlow (iOS + SideStore + Google AI Studio / OpenRouter)
+# TalkFlow (iOS + macOS)
 
-Application iOS personnelle de dictée intelligente inspirée de Wispr Flow, installée via **SideStore** (compte Apple gratuit, sans App Store).
+Application personnelle de dictée vocale intelligente inspirée de **Wispr Flow**, disponible sur **iPhone** (app + clavier personnalisé via SideStore) et sur **macOS** (app barre des menus + pilule flottante + raccourcis `Fn` / `Fn + Espace`).
 
-Conçue pour dicter naturellement en **français**, en **anglais** ou en **franglais (code-switching)** : la transcription supprime les hésitations (*« euh »*, *« um »*, *« like »*, répétitions) et ajoute la ponctuation sans jamais traduire.
-
----
-
-## Architecture (Phase 1)
-
-- **1 seul App ID** consommé dans SideStore en Phase 1 (sur la limite de 10 App IDs / 7 jours d'un compte Apple gratuit).
-- **`Packages/TalkFlowCore`** : Swift Package partagé (iOS 17+ / macOS 14+) contenant :
-  - `TranscriptionProvider` : support natif de **Google AI Studio** (`gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`) et **OpenRouter** (`google/gemini-3.5-flash`).
-  - `TranscriptionClient` : envoi de l'audio WAV 16 kHz mono 16-bit (~32 Ko/s) en base64 via `/chat/completions` (`input_audio`), gestion complète des erreurs (hors-ligne, timeout, 401/403, 402/429, audio > 10 Mo).
-  - `KeychainSecretStore` : stockage chiffré des clés API dans le Keychain iOS (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) — aucune clé dans le code ni dans `UserDefaults`.
-  - `TranscriptionHistoryStore` & `TranscriptionSettingsStore`.
-- **`TalkFlowApp`** : app SwiftUI (iOS 17+) avec enregistrement `AVAudioRecorder` + metering temps réel, conservation temporaire du dernier audio en RAM pour réessayer en cas d'erreur réseau, copie automatique dans le presse-papier, historique (50 entrées), et deep link `talkflow://dictate` déjà prêt pour la Phase 2.
+Conçue pour dicter naturellement en **français**, **anglais** ou **franglais** : suppression des hésitations, auto-corrections rétroactives, zéro tiret cadratin (`—`), et nettoyage fluide en une passe via **Google AI Studio** (API native Gemini `generateContent`) ou **OpenRouter**.
 
 ---
 
-## Étape 1 — Installer SideStore & déployer l'IPA
+## Architecture actuelle (100 % local / on-premise)
 
-### 1. Installer SideStore sur l'iPhone
-Suis la documentation officielle de [SideStore](https://docs.sidestore.io/) :
-1. Installer SideStore via AltServer / `iloader` avec ton compte Apple gratuit.
-2. Générer et importer le **pairing file** de ton iPhone.
-3. Installer et activer le **VPN local** requis par SideStore (ex. StosVPN / WireGuard selon ta version de SideStore).
-4. Dans SideStore → Réglages, activer le **rafraîchissement en arrière-plan**.
-
-### 2. Générer `TalkFlow.ipa`
-
-#### Option A — Via GitHub Actions (sans installer Xcode sur ton Mac)
-1. Pousse ce dépôt sur GitHub (dépôt privé recommandé).
-2. Le workflow [`.github/workflows/build-ipa.yml`](.github/workflows/build-ipa.yml) se déclenche automatiquement sur `main` (ou manuellement via **Actions → Build SideStore IPA → Run workflow**).
-3. Télécharge l'artifact **`TalkFlow-IPA`** directement depuis Safari sur ton iPhone (ou crée un tag `v0.1.0` pour obtenir un lien direct dans **Releases**).
-4. Ouvre `TalkFlow.ipa` dans **SideStore** : SideStore réécrit le bundle ID avec ton Team ID gratuit et signe l'app pour 7 jours.
-
-#### Option B — En local (si Xcode.app est installé)
-```bash
-chmod +x scripts/build-ipa.sh
-./scripts/build-ipa.sh
-```
-L'IPA non signé est généré dans `build/TalkFlow.ipa`. Transfère-le sur ton iPhone (AirDrop / Fichiers) puis importe-le dans SideStore.
-
-### 3. Vérification SideStore
-- [ ] L'app **TalkFlow** apparaît dans SideStore avec une expiration à **7 jours**.
-- [ ] Un **refresh manuel** dans SideStore réussit (VPN local actif).
-- [ ] L'app s'ouvre normalement sur l'iPhone.
+- **`Packages/TalkFlowCore`** : Swift Package partagé (iOS 17+ / macOS 14+, 36 tests unitaires) :
+  - `TranscriptionClient` : API native Google AI Studio (`gemini-3.8-flash`, `thinkingBudget: 0`, `includeThoughts: false`) et OpenRouter, nettoyage déterministe (zéro em-dash, zéro double espace).
+  - `DictationStyle` : profils *Naturel*, *Message*, *Pro*, *Brut* + dictionnaire personnel + snippets vocaux.
+  - `SpeechActivityMonitor` : arrêt auto après 5 s de silence + garde-fou anti-hallucination avant appel API.
+  - `PendingAudioStore` : sauvegarde locale des `.wav` en cas d'échec réseau/API pour réessayer plus tard.
+  - `TranscriptionHistoryStore` & `TranscriptionHistoryExporter` : historique local (500 entrées) + export JSON ISO-8601.
+  - `HotkeyStateMachine`, `KeyboardLayoutEngine`, `KeyboardVocabularyStore`, `WAVEncoder`, `KeychainSecretStore`.
+- **`TalkFlowApp` & `TalkFlowKeyboard` (iOS)** :
+  - Clavier AZERTY/QWERTY 100 % UIKit pur (zéro SwiftUI dans l'extension) : routage tactile Voronoi sans zone morte, bulle d'aperçu Apple, trackpad barre d'espace, correcteur bilingue FR/EN (`UITextChecker` + `UILexicon` + apprentissage quotidien).
+  - Dictée vocale directe dans le clavier sans changer d'app (`WebAudioCapture`), waveform animée temps réel et menu de ton intégré.
+  - Mises à jour auto SideStore via `source.json` généré par [`.github/workflows/build-ipa.yml`](.github/workflows/build-ipa.yml).
+- **`TalkFlowMac` (macOS)** :
+  - App barre des menus + pilule flottante non-activante (`FloatingHUDController`).
+  - Raccourcis Wispr Flow : maintenir `Fn` (Push-to-Talk), `Fn + Espace` (Mains libres), `Échap` (Annuler), fallback `Ctrl + Option`.
+  - Injection directe (`kAXSelectedTextAttribute` sur apps natives + `⌘V` auto avec restauration du presse-papiers).
 
 ---
 
-## Étape 2 — Configurer la clé API
+## Commandes locales utiles
 
-### Option A — Google AI Studio (recommandé si tu as Google AI Pro)
-Ton abonnement **Google AI Pro** inclut **10 $/mois de crédits API Gemini** (en plus du tier gratuit d'AI Studio) :
-1. Ouvre [Google AI Studio](https://aistudio.google.com/) avec ton compte Google AI Pro.
-2. Réclame/lie tes crédits Google Developer Program dans AI Studio si ce n'est pas déjà fait.
-3. Crée une clé API (**Get API key → Create API key**).
-4. Dans TalkFlow → **Réglages**, choisis **Google AI Studio**, colle la clé (`AIza...`), appuie sur **Enregistrer dans le Keychain**, puis **Tester la connexion**.
-
-### Option B — OpenRouter
-1. Crée une clé sur [OpenRouter](https://openrouter.ai/keys).
-2. Dans TalkFlow → **Réglages**, choisis **OpenRouter** (modèle par défaut `google/gemini-3.5-flash`), colle la clé (`sk-or-v1-...`), enregistre-la dans le Keychain, puis clique sur **Tester la connexion**.
-
----
-
-## Développement & Tests locaux
-
-Même sans Xcode.app installé, les tests unitaires de `TalkFlowCore` s'exécutent directement via Swift Testing :
-
+### Tests unitaires (`TalkFlowCore`)
 ```bash
 swift test --package-path Packages/TalkFlowCore
 ```
 
-Pour générer le projet Xcode localement avec XcodeGen :
+### Compiler & installer l'app macOS (`/Applications/TalkFlow.app`)
+```bash
+./scripts/build-mac-app.sh --install
+```
+*(Signe automatiquement avec le certificat Trousseau `TalkFlow Local Dev` s'il existe afin de conserver Accessibilité et Micro entre les rebuilds.)*
 
+### Générer le projet Xcode iOS
 ```bash
 xcodegen generate --spec project.yml
 ```
 
 ---
 
-## Étape 3 — Test de durée (7 jours)
+## Roadmap & Architecture Future
 
-1. Laisse l'iPhone vivre normalement pendant **7 jours** sans lancer de refresh manuel.
-2. Au jour 8, vérifie que **TalkFlow** s'ouvre toujours et que la date d'expiration dans SideStore a bien été renouvelée.
-3. Si l'app ne s'ouvre plus : vérifie que le VPN local SideStore, l'actualisation en arrière-plan iOS et la tâche de refresh automatique de SideStore sont bien actifs.
-
----
-
-## Phase 2 (prochaine itération, après validation SideStore + qualité API)
-
-- Ajout de la cible **Custom Keyboard Extension** (2e App ID).
-- Bouton **Dicter** sur le clavier ouvrant `talkflow://dictate` via la responder chain compatible iOS 18+ (`UIApplication.open(_:options:completionHandler:)`).
-- Partage de la transcription entre l'app et le clavier via **App Group dynamique** (`ALTAppGroups` après réécriture SideStore) avec **fallback automatique presse-papier** (`UIPasteboard`) si le compte gratuit bloque l'entitlement App Group.
+Voir [**`docs/ROADMAP.md`**](docs/ROADMAP.md) pour la vision à venir :
+- Migration vers une **API hébergée** (traitement, parsing, prompts et synchro côté serveur).
+- Comparaison STT (**Gemini multimodal** vs **OpenAI Whisper Cloud** vs **Apple Speech on-device**) et compatibilité multi-OS éventuelle.
+- **Profil de ton auto-évolutif** (via export JSON de l'historique), **Darija marocaine native**, et **contexte Mac par app**.
