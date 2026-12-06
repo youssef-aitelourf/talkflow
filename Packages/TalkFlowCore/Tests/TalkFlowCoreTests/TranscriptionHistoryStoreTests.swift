@@ -110,4 +110,61 @@ struct TranscriptionHistoryStoreTests {
         try secrets.saveSecret("   ", for: "apiKey.openRouter")
         #expect(try secrets.readSecret(for: "apiKey.openRouter") == nil)
     }
+
+    @Test("PendingAudioStore persists failed WAV audio on disk, enforces cap, and deletes cleanly")
+    func pendingAudioStoreLifecycle() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("talkflow.pending.\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = PendingAudioStore(directoryURL: dir, maxEntries: 2)
+        let wav1 = WAVEncoder.encodePCM16Mono(pcmData: Data(repeating: 0x11, count: 640), sampleRate: 16_000)
+        let wav2 = WAVEncoder.encodePCM16Mono(pcmData: Data(repeating: 0x22, count: 640), sampleRate: 16_000)
+        let wav3 = WAVEncoder.encodePCM16Mono(pcmData: Data(repeating: 0x33, count: 640), sampleRate: 16_000)
+
+        let r1 = try #require(store.save(audioData: wav1, durationSeconds: 2.0, style: .natural, lastError: "Offline"))
+        let r2 = try #require(store.save(audioData: wav2, durationSeconds: 3.0, style: .professional, lastError: "Timeout"))
+        let r3 = try #require(store.save(audioData: wav3, durationSeconds: 4.0, style: .message, lastError: "HTTP 500"))
+
+        let loaded = store.load()
+        #expect(loaded.count == 2)
+        #expect(loaded.map(\.id) == [r3.id, r2.id])
+        #expect(store.readAudioData(for: r1.id) == nil)
+        #expect(store.readAudioData(for: r3.id) == wav3)
+
+        let updated = store.updateError(id: r3.id, message: "Still offline")
+        #expect(updated.first?.lastError == "Still offline")
+
+        let afterDelete = store.delete(id: r3.id)
+        #expect(afterDelete.count == 1)
+        #expect(store.readAudioData(for: r3.id) == nil)
+    }
+
+    @Test("TranscriptionHistoryExporter outputs structured ISO-8601 JSON with totals and style")
+    func historyJSONExport() throws {
+        let records = [
+            TranscriptionRecord(
+                text: "Premier test export JSON",
+                durationSeconds: 3.5,
+                provider: .googleAIStudio,
+                model: "gemini-3.8-flash",
+                style: .professional
+            ),
+            TranscriptionRecord(
+                text: "Deuxième message",
+                durationSeconds: 2.0,
+                provider: .googleAIStudio,
+                model: "gemini-3.8-flash",
+                style: .message
+            ),
+        ]
+
+        let jsonString = try TranscriptionHistoryExporter.exportJSONString(records: records)
+        let data = try #require(jsonString.data(using: .utf8))
+        let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(obj["totalRecords"] as? Int == 2)
+        #expect(obj["totalWords"] as? Int == 6)
+        let items = try #require(obj["records"] as? [[String: Any]])
+        #expect(items.first?["style"] as? String == "professional")
+        #expect(items.first?["text"] as? String == "Premier test export JSON")
+    }
 }
