@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import UIKit
 import WebKit
@@ -27,6 +28,7 @@ final class WebAudioCapture: NSObject {
 
     private let webView: WKWebView
     private var heartbeat: Timer?
+    private var resumeAudioTask: Task<Void, Never>?
 
     override init() {
         let configuration = WKWebViewConfiguration()
@@ -45,7 +47,10 @@ final class WebAudioCapture: NSObject {
     }
 
     func attachIfNeeded(to view: UIView) {
-        guard !isAttached else { return }
+        if isAttached {
+            reattach(to: view)
+            return
+        }
         isAttached = true
         view.addSubview(webView)
         view.sendSubviewToBack(webView)
@@ -53,7 +58,17 @@ final class WebAudioCapture: NSObject {
         webView.loadHTMLString(Self.captureHTML, baseURL: URL(string: "https://talkflow-dictation.invalid/"))
     }
 
+    /// Moves the live invisible WKWebView into a new superview (e.g. after screen rotation recreates UIInputViewController)
+    /// without interrupting the active getUserMedia capture stream.
+    func reattach(to view: UIView) {
+        guard isAttached, webView.superview !== view else { return }
+        view.addSubview(webView)
+        view.sendSubviewToBack(webView)
+    }
+
     func start() {
+        resumeAudioTask?.cancel()
+        resumeAudioTask = nil
         guard !isCapturing else { return }
         if !isReady {
             pendingStart = true
@@ -82,7 +97,9 @@ final class WebAudioCapture: NSObject {
         pendingStart = false
         guard isCapturing else { return }
         stopLocally()
-        webView.evaluateJavaScript("window.stopCapture && window.stopCapture(); 0")
+        webView.evaluateJavaScript("window.stopCapture && window.stopCapture(); 0") { _, _ in
+            Self.notifyBackgroundAudioToResume()
+        }
     }
 
     func tearDown() {
@@ -94,6 +111,24 @@ final class WebAudioCapture: NSObject {
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "capture")
         webView.removeFromSuperview()
+        scheduleBackgroundAudioResume()
+    }
+
+    private func scheduleBackgroundAudioResume() {
+        Self.notifyBackgroundAudioToResume()
+        resumeAudioTask?.cancel()
+        resumeAudioTask = Task { @MainActor [weak self] in
+            // Follow-up once WebKit's GPU/WebContent process finishes releasing the mic hardware
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled else { return }
+            if self?.isCapturing != true {
+                Self.notifyBackgroundAudioToResume()
+            }
+        }
+    }
+
+    private nonisolated static func notifyBackgroundAudioToResume() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func stopLocally() {

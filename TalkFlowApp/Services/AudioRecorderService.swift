@@ -183,8 +183,21 @@ private enum NonIsolatedAudioTap {
 @MainActor
 @Observable
 final class AudioRecorderService: NSObject {
-    static let sessionOptions: AVAudioSession.CategoryOptions = [
+    enum AutoStopReason: Equatable, Sendable {
+        case maxDurationReached
+        case silenceAfterSpeech
+        case initialSilence
+    }
+
+    static let warmSessionOptions: AVAudioSession.CategoryOptions = [
         .mixWithOthers,
+        .defaultToSpeaker,
+        .allowBluetoothA2DP,
+    ]
+
+    /// One-shot recording options (without `.mixWithOthers`) so iOS formally pauses AirPods/Spotify/Apple Music
+    /// and resumes playback cleanly via `.notifyOthersOnDeactivation` as soon as dictation stops.
+    static let oneShotSessionOptions: AVAudioSession.CategoryOptions = [
         .defaultToSpeaker,
         .allowBluetoothA2DP,
     ]
@@ -198,6 +211,7 @@ final class AudioRecorderService: NSObject {
     private let captureBox = PCMCaptureBox()
     private var meteringTask: Task<Void, Never>?
     private var startDate: Date?
+    private var speechMonitor: SpeechActivityMonitor?
     nonisolated(unsafe) private var configObserver: NSObjectProtocol?
 
     deinit {
@@ -220,7 +234,7 @@ final class AudioRecorderService: NSObject {
     }
 
     @discardableResult
-    func ensureBackgroundEngineWarm() -> Bool {
+    func ensureBackgroundEngineWarm(mixWithOthers: Bool = true) -> Bool {
         guard AVAudioApplication.shared.recordPermission == .granted else {
             isEngineWarm = false
             return false
@@ -230,10 +244,11 @@ final class AudioRecorderService: NSObject {
             return true
         }
 
+        let targetOptions = mixWithOthers ? Self.warmSessionOptions : Self.oneShotSessionOptions
         let session = AVAudioSession.sharedInstance()
         do {
-            if session.category != .playAndRecord || session.categoryOptions != Self.sessionOptions {
-                try session.setCategory(.playAndRecord, mode: .default, options: Self.sessionOptions)
+            if session.category != .playAndRecord || session.categoryOptions != targetOptions {
+                try session.setCategory(.playAndRecord, mode: .default, options: targetOptions)
             }
             try session.setActive(true)
         } catch {
@@ -288,13 +303,14 @@ final class AudioRecorderService: NSObject {
     func startRecording(
         maxDurationSeconds: Int,
         allowBackgroundWithoutWarmStart: Bool = false,
-        onAutoStop: @escaping @MainActor () -> Void
+        mixWithOthers: Bool = false,
+        onAutoStop: @escaping @MainActor (AutoStopReason) -> Void
     ) throws {
         if !(engine?.isRunning == true) {
             guard !allowBackgroundWithoutWarmStart else {
                 throw AudioRecorderError.failedToStartRecording("Session audio en veille — ouvre TalkFlow une fois.")
             }
-            guard ensureBackgroundEngineWarm() else {
+            guard ensureBackgroundEngineWarm(mixWithOthers: mixWithOthers) else {
                 throw AudioRecorderError.failedToStartRecording("Impossible d'activer le moteur audio.")
             }
         }
@@ -303,6 +319,13 @@ final class AudioRecorderService: NSObject {
         startDate = Date()
         elapsedSeconds = 0
         normalizedPower = 0
+        // normalizedPower is mapped from [-55 dB ... 0 dB] to [0 ... 1]; 0.24 ≈ -42 dBFS
+        speechMonitor = SpeechActivityMonitor(
+            startedAt: Date().timeIntervalSinceReferenceDate,
+            speechThreshold: 0.24,
+            silenceTimeoutAfterSpeech: 5.0,
+            initialSilenceTimeout: 5.5
+        )
         isRecording = true
 
         startMeteringLoop(maxDurationSeconds: maxDurationSeconds, onAutoStop: onAutoStop)
@@ -337,6 +360,7 @@ final class AudioRecorderService: NSObject {
     func cancelRecording(keepEngineWarm: Bool = true) {
         meteringTask?.cancel()
         meteringTask = nil
+        speechMonitor = nil
         captureBox.cancelCapture()
         startDate = nil
         isRecording = false
@@ -350,6 +374,7 @@ final class AudioRecorderService: NSObject {
             }
             engine = nil
             isEngineWarm = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
@@ -373,20 +398,38 @@ final class AudioRecorderService: NSObject {
 
     private func startMeteringLoop(
         maxDurationSeconds: Int,
-        onAutoStop: @escaping @MainActor () -> Void
+        onAutoStop: @escaping @MainActor (AutoStopReason) -> Void
     ) {
         meteringTask?.cancel()
         let limit = TimeInterval(max(10, maxDurationSeconds))
         meteringTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, self.isRecording else { break }
+                let nowDate = Date()
                 if let start = self.startDate {
-                    self.elapsedSeconds = Date().timeIntervalSince(start)
+                    self.elapsedSeconds = nowDate.timeIntervalSince(start)
                 }
-                self.normalizedPower = self.captureBox.currentPower()
+                let power = self.captureBox.currentPower()
+                self.normalizedPower = power
+
                 if self.elapsedSeconds >= limit {
-                    onAutoStop()
+                    onAutoStop(.maxDurationReached)
                     break
+                }
+                if let decision = self.speechMonitor?.ingest(
+                    level: power,
+                    now: nowDate.timeIntervalSinceReferenceDate
+                ) {
+                    switch decision {
+                    case .continueRecording:
+                        break
+                    case .autoStopWithSpeech:
+                        onAutoStop(.silenceAfterSpeech)
+                        return
+                    case .autoCancelNoSpeech:
+                        onAutoStop(.initialSilence)
+                        return
+                    }
                 }
                 try? await Task.sleep(for: .milliseconds(80))
             }

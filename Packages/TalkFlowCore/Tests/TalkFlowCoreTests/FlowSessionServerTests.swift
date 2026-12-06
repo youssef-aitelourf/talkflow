@@ -96,4 +96,46 @@ struct FlowSessionServerTests {
         #expect(String(data: wav.subdata(in: 12..<16), encoding: .ascii) == "fmt ")
         #expect(String(data: wav.subdata(in: 36..<40), encoding: .ascii) == "data")
     }
+
+    @Test("SpeechActivityMonitor auto-stops after 5s trailing silence and auto-cancels after 5.5s initial silence")
+    func speechActivityMonitorAutoStop() {
+        // Case 1: Silence from the start -> autoCancelNoSpeech at 5.5s
+        var silentMonitor = SpeechActivityMonitor(startedAt: 100.0)
+        #expect(silentMonitor.ingest(level: 0.002, now: 103.0) == .continueRecording)
+        #expect(silentMonitor.hasDetectedSpeech == false)
+        #expect(silentMonitor.evaluate(now: 105.6) == .autoCancelNoSpeech)
+
+        // Case 2: Speech heard at t=101s, then 5s silence -> autoStopWithSpeech at t=106s
+        var activeMonitor = SpeechActivityMonitor(startedAt: 100.0)
+        #expect(activeMonitor.ingest(level: 0.08, now: 101.0) == .continueRecording)
+        #expect(activeMonitor.hasDetectedSpeech == true)
+        #expect(activeMonitor.ingest(level: 0.003, now: 105.5) == .continueRecording)
+        #expect(activeMonitor.ingest(level: 0.002, now: 106.0) == .autoStopWithSpeech)
+
+        // Case 3: PCM16 RMS helper distinguishes silence vs voice signal
+        let silentPCM = Data(repeating: 0, count: 640)
+        #expect(SpeechActivityMonitor.computePCM16RMS(silentPCM) == 0)
+
+        var loudSamples = [Int16](repeating: 8000, count: 320)
+        let loudPCM = Data(bytes: &loudSamples, count: loudSamples.count * MemoryLayout<Int16>.size)
+        #expect(SpeechActivityMonitor.computePCM16RMS(loudPCM) > 0.2)
+    }
+
+    @Test("SharedTranscriptionBridge queues and drains keyboard history records cleanly")
+    func keyboardHistoryBridgeQueue() {
+        let suiteName = "talkflow.test.kbhistory.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let bridge = SharedTranscriptionBridge(defaults: defaults)
+        let r1 = TranscriptionRecord(text: "Premier test clavier", durationSeconds: 3, provider: .googleAIStudio, model: "gemini-3.8-flash")
+        let r2 = TranscriptionRecord(text: "Deuxième test clavier", durationSeconds: 4, provider: .googleAIStudio, model: "gemini-3.8-flash")
+        bridge.appendKeyboardHistoryRecord(r1)
+        bridge.appendKeyboardHistoryRecord(r2)
+
+        let drained = bridge.drainKeyboardHistoryRecords()
+        #expect(drained.count == 2)
+        #expect(drained.map(\.text) == ["Premier test clavier", "Deuxième test clavier"])
+        #expect(bridge.drainKeyboardHistoryRecords().isEmpty)
+    }
 }
