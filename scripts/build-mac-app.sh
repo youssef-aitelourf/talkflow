@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MAC_PKG_DIR="$ROOT_DIR/TalkFlowMac"
+BUILD_DIR="$ROOT_DIR/build/macos"
+APP_BUNDLE="$BUILD_DIR/TalkFlow.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+ICON_SRC="$ROOT_DIR/TalkFlowApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+INSTALL_TO_APPS=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL_TO_APPS=true ;;
+  esac
+done
+
+SWIFT_EXTRA_FLAGS=()
+XCODE_MACOS_PLUGINS="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+if [[ -d "$XCODE_MACOS_PLUGINS" ]]; then
+  SWIFT_EXTRA_FLAGS+=(-Xswiftc -plugin-path -Xswiftc "$XCODE_MACOS_PLUGINS")
+fi
+
+echo "→ Building TalkFlowMac (release)..."
+swift build --package-path "$MAC_PKG_DIR" -c release "${SWIFT_EXTRA_FLAGS[@]}"
+
+BIN_PATH="$(swift build --package-path "$MAC_PKG_DIR" -c release "${SWIFT_EXTRA_FLAGS[@]}" --show-bin-path)/TalkFlowMac"
+if [[ ! -f "$BIN_PATH" ]]; then
+  echo "ERROR: Built binary not found at $BIN_PATH" >&2
+  exit 1
+fi
+
+echo "→ Assembling $APP_BUNDLE..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$BIN_PATH" "$MACOS_DIR/TalkFlow"
+chmod +x "$MACOS_DIR/TalkFlow"
+
+# Convert existing TalkFlow iOS AppIcon.png into a crisp macOS .icns bundle
+if [[ -f "$ICON_SRC" ]] && command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
+  ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
+  rm -rf "$ICONSET_DIR"
+  mkdir -p "$ICONSET_DIR"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+  rm -rf "$ICONSET_DIR"
+fi
+
+cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>fr</string>
+  <key>CFBundleDisplayName</key>
+  <string>TalkFlow</string>
+  <key>CFBundleExecutable</key>
+  <string>TalkFlow</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.youssef.talkflow.mac</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>TalkFlow</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.3.28</string>
+  <key>CFBundleVersion</key>
+  <string>28</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>TalkFlow utilise votre microphone pour transcrire et nettoyer votre voix sur Mac.</string>
+</dict>
+</plist>
+EOF
+
+echo "→ Ad-hoc signing TalkFlow.app (stable bundle identifier for Accessibility/Microphone permissions)..."
+codesign --force --deep --sign - --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
+
+echo "✓ Built $APP_BUNDLE"
+
+if [[ "$INSTALL_TO_APPS" == "true" ]]; then
+  echo "→ Installing to /Applications/TalkFlow.app..."
+  pkill -x TalkFlow 2>/dev/null || true
+  rm -rf "/Applications/TalkFlow.app"
+  cp -R "$APP_BUNDLE" "/Applications/TalkFlow.app"
+  echo "✓ Installed /Applications/TalkFlow.app"
+fi

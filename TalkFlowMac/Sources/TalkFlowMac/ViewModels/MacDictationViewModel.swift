@@ -1,0 +1,510 @@
+import AppKit
+import AVFoundation
+import Foundation
+import Observation
+import ServiceManagement
+import TalkFlowCore
+
+enum MacDictationState: Equatable {
+    case idle
+    case recording(handsFree: Bool)
+    case transcribing
+
+    var isRecording: Bool {
+        if case .recording = self { return true }
+        return false
+    }
+
+    var isHandsFree: Bool {
+        if case .recording(let handsFree) = self { return handsFree }
+        return false
+    }
+}
+
+enum MacConnectionTestState: Equatable {
+    case idle
+    case testing
+    case success
+    case failure(String)
+}
+
+@MainActor
+@Observable
+final class MacDictationViewModel {
+    let recorder = MacAudioRecorder()
+    let hotkeyMonitor = GlobalHotkeyMonitor()
+    private let textInjector = TextInjector()
+    private let secretStore: any SecretStoring
+    private let client: TranscriptionClient
+    private let historyStore: TranscriptionHistoryStore
+    private let settingsStore: TranscriptionSettingsStore
+
+    private static let hotkeyPresetKey = "talkflow.mac.hotkeyPreset.v1"
+    private static let autoStopSilenceKey = "talkflow.mac.autoStopSilence.v1"
+
+    var settings: TranscriptionSettings {
+        didSet {
+            settingsStore.save(settings)
+            if oldValue.provider != settings.provider {
+                refreshAPIKeyStatuses()
+            }
+        }
+    }
+
+    var hotkeyPreset: MacHotkeyPreset {
+        didSet {
+            UserDefaults.standard.set(hotkeyPreset.rawValue, forKey: Self.hotkeyPresetKey)
+            hotkeyMonitor.preset = hotkeyPreset
+        }
+    }
+
+    var autoStopOnSilenceInHandsFree: Bool {
+        didSet {
+            UserDefaults.standard.set(autoStopOnSilenceInHandsFree, forKey: Self.autoStopSilenceKey)
+        }
+    }
+
+    private(set) var state: MacDictationState = .idle
+    private(set) var history: [TranscriptionRecord]
+    private(set) var currentText: String = ""
+    private(set) var hudToastMessage: String?
+    private(set) var hudToastIsError: Bool = false
+    private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
+    private(set) var hasMicrophonePermission: Bool = false
+    private(set) var hasAccessibilityPermission: Bool = false
+    private(set) var isEventTapActive: Bool = false
+    var connectionTestState: MacConnectionTestState = .idle
+    var dictionaryImportBanner: String?
+
+    private var toastClearTask: Task<Void, Never>?
+    private var permissionPollTask: Task<Void, Never>?
+    private var hudController: FloatingHUDController?
+
+    init(
+        secretStore: any SecretStoring = KeychainSecretStore(service: "com.youssef.talkflow.mac"),
+        client: TranscriptionClient = TranscriptionClient(),
+        historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
+        settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore()
+    ) {
+        self.secretStore = secretStore
+        self.client = client
+        self.historyStore = historyStore
+        self.settingsStore = settingsStore
+        self.settings = settingsStore.load()
+        self.history = historyStore.load()
+
+        if let rawPreset = UserDefaults.standard.string(forKey: Self.hotkeyPresetKey),
+           let savedPreset = MacHotkeyPreset(rawValue: rawPreset) {
+            self.hotkeyPreset = savedPreset
+        } else {
+            self.hotkeyPreset = .fnGlobe
+        }
+
+        if UserDefaults.standard.object(forKey: Self.autoStopSilenceKey) != nil {
+            self.autoStopOnSilenceInHandsFree = UserDefaults.standard.bool(forKey: Self.autoStopSilenceKey)
+        } else {
+            self.autoStopOnSilenceInHandsFree = true
+        }
+
+        // First-launch convenience: bootstrap API key from local .env into macOS Keychain if Keychain is empty
+        MacLocalBootstrap.bootstrapAPIKeysFromLocalEnvIfNeeded(secretStore: secretStore)
+        refreshAPIKeyStatuses()
+        refreshPermissions()
+        configureHotkeys()
+    }
+
+    func attachHUD(_ controller: FloatingHUDController) {
+        self.hudController = controller
+        syncHUDVisibility()
+    }
+
+    func startServices() {
+        refreshPermissions()
+        hotkeyMonitor.preset = hotkeyPreset
+        hotkeyMonitor.start()
+        isEventTapActive = hotkeyMonitor.isUsingEventTap
+        startPermissionWatcherIfNeeded()
+    }
+
+    func stopServices() {
+        permissionPollTask?.cancel()
+        permissionPollTask = nil
+        hotkeyMonitor.stop()
+        if state.isRecording {
+            recorder.cancelRecording()
+            state = .idle
+        }
+    }
+
+    // MARK: - Computed Helpers
+
+    var hasActiveAPIKey: Bool {
+        apiKeyConfiguredByProvider[settings.provider] == true
+    }
+
+    var stats: DictationStats {
+        DictationStats(records: history)
+    }
+
+    var launchAtLoginEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            showToast("Lancement au démarrage indisponible (installe dans /Applications)", isError: true)
+        }
+    }
+
+    // MARK: - Permissions
+
+    func refreshPermissions() {
+        hasMicrophonePermission = (MacAudioRecorder.authorizationStatus == .authorized)
+        let trusted = TextInjector.isAccessibilityTrusted
+        let accessibilityJustGranted = trusted && !hasAccessibilityPermission
+        hasAccessibilityPermission = trusted
+
+        if accessibilityJustGranted && !hotkeyMonitor.isUsingEventTap {
+            hotkeyMonitor.start()
+        }
+        isEventTapActive = hotkeyMonitor.isUsingEventTap
+    }
+
+    func requestMicrophonePermission() async {
+        _ = await recorder.requestPermission()
+        refreshPermissions()
+    }
+
+    func requestAccessibilityPermission() {
+        TextInjector.requestAccessibilityPrompt()
+        openAccessibilitySettings()
+        startPermissionWatcherIfNeeded()
+    }
+
+    func openMicrophoneSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openKeyboardSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func startPermissionWatcherIfNeeded() {
+        permissionPollTask?.cancel()
+        guard !hasAccessibilityPermission || !hasMicrophonePermission else { return }
+        permissionPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self else { break }
+                self.refreshPermissions()
+                if self.hasAccessibilityPermission && self.hasMicrophonePermission {
+                    break
+                }
+            }
+        }
+    }
+
+    // MARK: - Hotkey Wiring
+
+    private func configureHotkeys() {
+        hotkeyMonitor.preset = hotkeyPreset
+        hotkeyMonitor.onStartRecording = { [weak self] handsFree in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.startRecording(handsFree: handsFree)
+            }
+        }
+        hotkeyMonitor.onPromoteToHandsFree = { [weak self] in
+            guard let self, self.state.isRecording else { return }
+            self.state = .recording(handsFree: true)
+            if self.autoStopOnSilenceInHandsFree {
+                self.recorder.enableSilenceAutoStop()
+            }
+            self.syncHUDVisibility()
+        }
+        hotkeyMonitor.onStopAndTranscribe = { [weak self] in
+            self?.stopAndTranscribe()
+        }
+        hotkeyMonitor.onCancelRecording = { [weak self] in
+            self?.cancelRecording()
+        }
+    }
+
+    // MARK: - Dictation Lifecycle
+
+    func toggleManualRecording() {
+        switch state {
+        case .idle:
+            Task { @MainActor in
+                await startRecording(handsFree: true)
+            }
+        case .recording:
+            hotkeyMonitor.notifyExternalStop()
+            stopAndTranscribe()
+        case .transcribing:
+            break
+        }
+    }
+
+    func startRecording(handsFree: Bool) async {
+        guard state == .idle else { return }
+        clearToast()
+
+        guard hasActiveAPIKey else {
+            hotkeyMonitor.notifyExternalStop()
+            showToast("Clé API manquante — configure-la dans Réglages", isError: true)
+            return
+        }
+
+        let granted = await recorder.requestPermission()
+        refreshPermissions()
+        guard granted else {
+            hotkeyMonitor.notifyExternalStop()
+            showToast("Autorise le micro dans Réglages Système", isError: true)
+            return
+        }
+
+        do {
+            try recorder.startRecording(
+                maxDurationSeconds: settings.maxRecordingSeconds,
+                autoStopOnSilence: handsFree && autoStopOnSilenceInHandsFree
+            ) { [weak self] reason in
+                guard let self else { return }
+                self.hotkeyMonitor.notifyExternalStop()
+                if reason == .initialSilence {
+                    self.cancelRecording(toast: "Aucune voix détectée")
+                } else {
+                    self.stopAndTranscribe()
+                }
+            }
+            state = .recording(handsFree: handsFree)
+            syncHUDVisibility()
+        } catch {
+            hotkeyMonitor.notifyExternalStop()
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    func stopAndTranscribe() {
+        guard state.isRecording else { return }
+        hotkeyMonitor.notifyExternalStop()
+
+        let audio: MacRecordedAudio
+        do {
+            audio = try recorder.stopRecording()
+        } catch {
+            state = .idle
+            syncHUDVisibility()
+            if case MacAudioRecorderError.emptyAudio = error {
+                showToast("Audio trop court", isError: false)
+            } else {
+                showToast(error.localizedDescription, isError: true)
+            }
+            return
+        }
+
+        state = .transcribing
+        syncHUDVisibility()
+
+        let provider = settings.provider
+        let model = settings.activeModel
+        let prompt = settings.effectiveSystemPrompt
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let apiKey = (try? self.secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+            do {
+                let text = try await self.client.transcribe(
+                    audioData: audio.data,
+                    audioFormat: "wav",
+                    provider: provider,
+                    model: model,
+                    apiKey: apiKey,
+                    systemPrompt: prompt
+                )
+                self.currentText = text
+                let record = TranscriptionRecord(
+                    text: text,
+                    durationSeconds: audio.durationSeconds,
+                    provider: provider,
+                    model: model
+                )
+                self.history = self.historyStore.append(record)
+                self.state = .idle
+
+                let injection = self.textInjector.inject(text)
+                switch injection {
+                case .pastedDirectly:
+                    self.syncHUDVisibility()
+                case .copiedToClipboardOnly:
+                    self.showToast("Copié — fais ⌘V (active Accessibilité pour coller auto)", isError: false)
+                }
+            } catch {
+                self.state = .idle
+                self.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func cancelRecording(toast: String? = nil) {
+        if state.isRecording {
+            recorder.cancelRecording()
+        }
+        hotkeyMonitor.notifyExternalStop()
+        state = .idle
+        if let toast {
+            showToast(toast, isError: false)
+        } else {
+            syncHUDVisibility()
+        }
+    }
+
+    // MARK: - API Keys, Dictionary, Snippets, History
+
+    func refreshAPIKeyStatuses() {
+        var map: [TranscriptionProvider: Bool] = [:]
+        for provider in TranscriptionProvider.allCases {
+            let key = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+            map[provider] = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        apiKeyConfiguredByProvider = map
+    }
+
+    func maskedAPIKey(for provider: TranscriptionProvider) -> String {
+        guard let key = try? secretStore.readSecret(for: provider.keychainAccount), !key.isEmpty else {
+            return ""
+        }
+        if key.count <= 8 {
+            return String(repeating: "•", count: key.count)
+        }
+        return "\(key.prefix(4))••••\(key.suffix(4))"
+    }
+
+    func saveAPIKey(_ rawKey: String, for provider: TranscriptionProvider) {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? secretStore.deleteSecret(for: provider.keychainAccount)
+        } else {
+            try? secretStore.saveSecret(trimmed, for: provider.keychainAccount)
+        }
+        refreshAPIKeyStatuses()
+        connectionTestState = .idle
+    }
+
+    func testConnection() async {
+        connectionTestState = .testing
+        let provider = settings.provider
+        let model = settings.activeModel
+        let key = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        do {
+            try await client.testConnection(provider: provider, model: model, apiKey: key)
+            connectionTestState = .success
+        } catch {
+            connectionTestState = .failure(error.localizedDescription)
+        }
+    }
+
+    func addDictionaryWord(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !settings.customDictionary.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            settings.customDictionary.append(trimmed)
+        }
+    }
+
+    func removeDictionaryWord(_ word: String) {
+        settings.customDictionary.removeAll { $0 == word }
+    }
+
+    func importMacOSLocalDictionary() {
+        let words = MacLocalBootstrap.readMacOSLocalDictionaryWords()
+        guard !words.isEmpty else {
+            dictionaryImportBanner = "Aucun mot trouvé dans ~/Library/Spelling/LocalDictionary."
+            return
+        }
+        var added = 0
+        for word in words {
+            if !settings.customDictionary.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
+                settings.customDictionary.append(word)
+                added += 1
+            }
+        }
+        dictionaryImportBanner = added > 0
+            ? "\(added) mot(s) importé(s) depuis ton dictionnaire macOS."
+            : "Tous les mots de ton dictionnaire macOS (\(words.count)) sont déjà présents."
+    }
+
+    func addSnippet(trigger: String, expansion: String) {
+        let t = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        let e = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !e.isEmpty else { return }
+        settings.snippets.append(VoiceSnippet(trigger: t, expansion: e))
+    }
+
+    func deleteSnippet(id: UUID) {
+        settings.snippets.removeAll { $0.id == id }
+    }
+
+    func copyToClipboard(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+
+    func deleteHistoryRecord(id: UUID) {
+        history = historyStore.delete(id: id)
+    }
+
+    func clearHistory() {
+        historyStore.clear()
+        history = []
+    }
+
+    // MARK: - HUD Helpers
+
+    private func showToast(_ message: String, isError: Bool) {
+        hudToastMessage = message
+        hudToastIsError = isError
+        syncHUDVisibility()
+
+        toastClearTask?.cancel()
+        toastClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled, let self else { return }
+            self.hudToastMessage = nil
+            self.syncHUDVisibility()
+        }
+    }
+
+    private func clearToast() {
+        toastClearTask?.cancel()
+        toastClearTask = nil
+        hudToastMessage = nil
+        hudToastIsError = false
+    }
+
+    private func syncHUDVisibility() {
+        let shouldShow = (state != .idle) || (hudToastMessage != nil)
+        if shouldShow {
+            hudController?.show()
+        } else {
+            hudController?.hide()
+        }
+    }
+}
