@@ -905,6 +905,11 @@ final class KeyboardViewController: UIInputViewController {
             dictationSession.capturedPCM.removeAll(keepingCapacity: false)
             // Immediately stop WebKit mic tracks & free WKWebView -> Dynamic Island disappears & AirPods music resumes!
             tearDownWebAudioCapture()
+            guard SpeechActivityMonitor.containsSpeech(inPCM16: pcm) else {
+                setDictationMode(.idle)
+                flashStatus("Aucune voix détectée")
+                return
+            }
             transcribeCapturedPCM(pcm, durationSeconds: TimeInterval(elapsed))
             return
         }

@@ -294,6 +294,9 @@ final class MacAudioRecorder {
         guard pcmData.count >= 1600 else {
             throw MacAudioRecorderError.emptyAudio
         }
+        guard SpeechActivityMonitor.containsSpeech(inPCM16: pcmData) else {
+            throw MacAudioRecorderError.emptyAudio
+        }
         let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcmData, sampleRate: 16_000)
         return MacRecordedAudio(data: wavData, durationSeconds: duration)
     }

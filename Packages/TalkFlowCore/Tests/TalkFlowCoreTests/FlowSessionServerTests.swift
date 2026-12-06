@@ -119,6 +119,15 @@ struct FlowSessionServerTests {
         var loudSamples = [Int16](repeating: 8000, count: 320)
         let loudPCM = Data(bytes: &loudSamples, count: loudSamples.count * MemoryLayout<Int16>.size)
         #expect(SpeechActivityMonitor.computePCM16RMS(loudPCM) > 0.2)
+
+        // Case 4: Silence guard rejects 1s of silence/room hum, accepts short spoken burst
+        let quietRoom = Data(repeating: 0, count: 32_000)
+        #expect(SpeechActivityMonitor.containsSpeech(inPCM16: quietRoom) == false)
+
+        var spokenBuffer = [Int16](repeating: 0, count: 16_000)
+        for i in 4000..<7000 { spokenBuffer[i] = 3500 } // ~180 ms spoken word inside 1s clip
+        let spokenPCM = Data(bytes: &spokenBuffer, count: spokenBuffer.count * MemoryLayout<Int16>.size)
+        #expect(SpeechActivityMonitor.containsSpeech(inPCM16: spokenPCM) == true)
     }
 
     @Test("SharedTranscriptionBridge queues and drains keyboard history records cleanly")

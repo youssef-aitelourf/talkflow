@@ -349,7 +349,7 @@ final class AudioRecorderService: NSObject {
             shutdownBackgroundEngine()
         }
 
-        guard !pcmData.isEmpty else {
+        guard !pcmData.isEmpty, SpeechActivityMonitor.containsSpeech(inPCM16: pcmData) else {
             throw AudioRecorderError.failedToReadRecording
         }
 

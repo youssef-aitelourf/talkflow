@@ -51,6 +51,51 @@ public struct SpeechActivityMonitor: Sendable, Equatable {
         return Float(sqrt(sumSq / Double(sampled)))
     }
 
+    /// Scans 16 kHz mono Int16 PCM audio in 160 ms windows to verify at least one window
+    /// contains actual voice energy (prevents LLM hallucinations on silent/accidental recordings
+    /// while still accepting very short single words like "Oui" or "OK").
+    public static func containsSpeech(inPCM16 pcmData: Data, speechThreshold: Float = 0.014) -> Bool {
+        let bytesPerSample = MemoryLayout<Int16>.size
+        let totalSamples = pcmData.count / bytesPerSample
+        guard totalSamples >= 1600 else { return false } // < 0.1 s
+
+        // 160 ms window at 16 kHz = 2560 samples
+        let windowSamples = 2560
+        let stepSamples = 1280 // 50% overlap so short words aren't split across boundaries
+        var activeWindows = 0
+
+        return pcmData.withUnsafeBytes { rawBuffer in
+            let samples = rawBuffer.bindMemory(to: Int16.self)
+            var offset = 0
+            while offset < totalSamples {
+                let end = min(totalSamples, offset + windowSamples)
+                let count = end - offset
+                if count >= 400 {
+                    var sumSq: Double = 0
+                    var i = offset
+                    let strideStep = max(1, count / 128)
+                    var sampled = 0
+                    while i < end {
+                        let v = Double(samples[i]) / 32768.0
+                        sumSq += v * v
+                        sampled += 1
+                        i += strideStep
+                    }
+                    let rms = Float(sqrt(sumSq / Double(max(1, sampled))))
+                    if rms >= speechThreshold {
+                        activeWindows += 1
+                        if activeWindows >= 1 {
+                            return true
+                        }
+                    }
+                }
+                if end == totalSamples { break }
+                offset += stepSamples
+            }
+            return false
+        }
+    }
+
     /// Feeds a fresh audio energy sample and returns whether recording should continue or auto-stop.
     @discardableResult
     public mutating func ingest(level: Float, now: TimeInterval) -> Decision {

@@ -83,6 +83,7 @@ final class MacDictationViewModel {
     private var toastClearTask: Task<Void, Never>?
     private var permissionPollTask: Task<Void, Never>?
     private var hudController: FloatingHUDController?
+    private var cachedAPIKeys: [TranscriptionProvider: String] = [:]
 
     init(
         secretStore: any SecretStoring = KeychainSecretStore(service: "com.youssef.talkflow.mac"),
@@ -339,7 +340,7 @@ final class MacDictationViewModel {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let apiKey = (try? self.secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+            let apiKey = self.cachedAPIKey(for: provider)
             do {
                 let text = try await self.client.transcribe(
                     audioData: audio.data,
@@ -398,17 +399,27 @@ final class MacDictationViewModel {
 
     // MARK: - API Keys, Dictionary, Snippets, History
 
+    private func cachedAPIKey(for provider: TranscriptionProvider) -> String {
+        if let cached = cachedAPIKeys[provider] {
+            return cached
+        }
+        let key = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        cachedAPIKeys[provider] = key
+        return key
+    }
+
     func refreshAPIKeyStatuses() {
         var map: [TranscriptionProvider: Bool] = [:]
         for provider in TranscriptionProvider.allCases {
-            let key = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+            let key = cachedAPIKey(for: provider)
             map[provider] = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         apiKeyConfiguredByProvider = map
     }
 
     func maskedAPIKey(for provider: TranscriptionProvider) -> String {
-        guard let key = try? secretStore.readSecret(for: provider.keychainAccount), !key.isEmpty else {
+        let key = cachedAPIKey(for: provider)
+        guard !key.isEmpty else {
             return ""
         }
         if key.count <= 8 {
@@ -421,8 +432,10 @@ final class MacDictationViewModel {
         let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             try? secretStore.deleteSecret(for: provider.keychainAccount)
+            cachedAPIKeys[provider] = ""
         } else {
             try? secretStore.saveSecret(trimmed, for: provider.keychainAccount)
+            cachedAPIKeys[provider] = trimmed
         }
         refreshAPIKeyStatuses()
         connectionTestState = .idle
@@ -432,7 +445,7 @@ final class MacDictationViewModel {
         connectionTestState = .testing
         let provider = settings.provider
         let model = settings.activeModel
-        let key = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        let key = cachedAPIKey(for: provider)
         do {
             try await client.testConnection(provider: provider, model: model, apiKey: key)
             connectionTestState = .success
@@ -514,7 +527,7 @@ final class MacDictationViewModel {
             snippets: settings.snippets,
             customInstructions: settings.customInstructions
         )
-        let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        let apiKey = cachedAPIKey(for: provider)
 
         do {
             let text = try await client.transcribe(
