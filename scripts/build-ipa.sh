@@ -48,6 +48,10 @@ fi
 
 echo "==> Packaging de ${IPA_PATH}..."
 cp -R "${APP_PATH}" "${PAYLOAD_DIR}/WhisprFlow.app"
+
+echo "==> Ad-hoc fakesign (ajout LC_CODE_SIGNATURE pour compatibilité SideStore/AltSign)..."
+codesign --force --sign "-" --timestamp=none "${PAYLOAD_DIR}/WhisprFlow.app"
+
 (
   cd "${BUILD_DIR}"
   zip -qry "${IPA_PATH}" Payload
