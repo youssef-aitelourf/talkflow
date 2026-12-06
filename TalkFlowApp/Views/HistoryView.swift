@@ -8,53 +8,95 @@ struct HistoryView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if viewModel.history.isEmpty {
+                if viewModel.history.isEmpty && viewModel.pendingAudios.isEmpty {
                     ContentUnavailableView(
                         "Aucune dictée",
                         systemImage: "waveform",
-                        description: Text("Tes 50 dernières transcriptions et tes statistiques apparaîtront ici.")
+                        description: Text("Tes transcriptions, tes enregistrements en attente et tes statistiques apparaîtront ici.")
                     )
                 } else {
                     List {
-                        Section {
-                            statsCard
+                        if !viewModel.pendingAudios.isEmpty {
+                            Section("Enregistrements en attente (\(viewModel.pendingAudios.count))") {
+                                ForEach(viewModel.pendingAudios) { pending in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack {
+                                            Image(systemName: "exclamationmark.triangle.fill")
+                                                .foregroundStyle(.orange)
+                                            Text("Audio · \(Int(round(pending.durationSeconds)))s · \(pending.style.displayName)")
+                                                .font(.subheadline.weight(.semibold))
+                                            Spacer()
+                                            if viewModel.retryingPendingID == pending.id {
+                                                ProgressView()
+                                                    .controlSize(.small)
+                                            } else {
+                                                Button("Réessayer") {
+                                                    Task { await viewModel.retryPendingAudio(pending) }
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .controlSize(.mini)
+                                            }
+                                        }
+                                        Text(pending.lastError)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    .padding(.vertical, 2)
+                                    .swipeActions(edge: .trailing) {
+                                        Button(role: .destructive) {
+                                            viewModel.deletePendingAudio(id: pending.id)
+                                        } label: {
+                                            Label("Supprimer", systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        Section("Dictées récentes") {
-                            ForEach(viewModel.history) { record in
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Text(record.text)
-                                        .font(.body)
-                                        .lineLimit(4)
+                        if !viewModel.history.isEmpty {
+                            Section {
+                                statsCard
+                            }
 
-                                    HStack {
-                                        Text(record.createdAt, style: .relative)
-                                        Text("•")
-                                        Text("\(Int(round(record.durationSeconds)))s")
-                                        Text("•")
-                                        Text(record.provider.shortName)
-                                        Spacer()
-                                        Button {
-                                            viewModel.copyText(record.text)
-                                        } label: {
-                                            Label("Copier", systemImage: "doc.on.doc")
-                                                .font(.caption.weight(.semibold))
+                            Section("Dictées récentes") {
+                                ForEach(viewModel.history) { record in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(record.text)
+                                            .font(.body)
+                                            .lineLimit(4)
+
+                                        HStack {
+                                            Text(record.createdAt, style: .relative)
+                                            Text("•")
+                                            Text("\(Int(round(record.durationSeconds)))s")
+                                            if let style = record.style {
+                                                Text("•")
+                                                Text(style.displayName)
+                                            }
+                                            Spacer()
+                                            Button {
+                                                viewModel.copyText(record.text)
+                                            } label: {
+                                                Label("Copier", systemImage: "doc.on.doc")
+                                                    .font(.caption.weight(.semibold))
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                     }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                }
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    viewModel.selectHistoryRecord(record)
-                                }
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
-                                        viewModel.deleteHistoryRecord(id: record.id)
-                                    } label: {
-                                        Label("Supprimer", systemImage: "trash")
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        viewModel.selectHistoryRecord(record)
+                                    }
+                                    .swipeActions(edge: .trailing) {
+                                        Button(role: .destructive) {
+                                            viewModel.deleteHistoryRecord(id: record.id)
+                                        } label: {
+                                            Label("Supprimer", systemImage: "trash")
+                                        }
                                     }
                                 }
                             }
@@ -64,9 +106,19 @@ struct HistoryView: View {
             }
             .navigationTitle("Historique")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                viewModel.syncKeyboardHistory()
+            }
             .toolbar {
                 if !viewModel.history.isEmpty {
-                    ToolbarItem(placement: .topBarLeading) {
+                    ToolbarItemGroup(placement: .topBarLeading) {
+                        if let exportURL = viewModel.historyJSONExportURL() {
+                            ShareLink(item: exportURL) {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                            .accessibilityLabel("Exporter en JSON")
+                        }
+
                         Button("Vider", role: .destructive) {
                             viewModel.clearHistory()
                         }

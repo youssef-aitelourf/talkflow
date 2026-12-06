@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import ServiceManagement
 import TalkFlowCore
+import UniformTypeIdentifiers
 
 enum MacDictationState: Equatable {
     case idle
@@ -37,6 +38,7 @@ final class MacDictationViewModel {
     private let secretStore: any SecretStoring
     private let client: TranscriptionClient
     private let historyStore: TranscriptionHistoryStore
+    private let pendingAudioStore: PendingAudioStore
     private let settingsStore: TranscriptionSettingsStore
 
     private static let hotkeyPresetKey = "talkflow.mac.hotkeyPreset.v1"
@@ -66,6 +68,8 @@ final class MacDictationViewModel {
 
     private(set) var state: MacDictationState = .idle
     private(set) var history: [TranscriptionRecord]
+    private(set) var pendingAudios: [PendingAudioRecord]
+    private(set) var retryingPendingID: UUID?
     private(set) var currentText: String = ""
     private(set) var hudToastMessage: String?
     private(set) var hudToastIsError: Bool = false
@@ -84,14 +88,17 @@ final class MacDictationViewModel {
         secretStore: any SecretStoring = KeychainSecretStore(service: "com.youssef.talkflow.mac"),
         client: TranscriptionClient = TranscriptionClient(),
         historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
+        pendingAudioStore: PendingAudioStore = PendingAudioStore(),
         settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore()
     ) {
         self.secretStore = secretStore
         self.client = client
         self.historyStore = historyStore
+        self.pendingAudioStore = pendingAudioStore
         self.settingsStore = settingsStore
         self.settings = settingsStore.load()
         self.history = historyStore.load()
+        self.pendingAudios = pendingAudioStore.load()
 
         if let rawPreset = UserDefaults.standard.string(forKey: Self.hotkeyPresetKey),
            let savedPreset = MacHotkeyPreset(rawValue: rawPreset) {
@@ -327,6 +334,7 @@ final class MacDictationViewModel {
 
         let provider = settings.provider
         let model = settings.activeModel
+        let style = settings.style
         let prompt = settings.effectiveSystemPrompt
 
         Task { @MainActor [weak self] in
@@ -346,7 +354,8 @@ final class MacDictationViewModel {
                     text: text,
                     durationSeconds: audio.durationSeconds,
                     provider: provider,
-                    model: model
+                    model: model,
+                    style: style
                 )
                 self.history = self.historyStore.append(record)
                 self.state = .idle
@@ -359,8 +368,17 @@ final class MacDictationViewModel {
                     self.showToast("Copié — fais ⌘V (active Accessibilité pour coller auto)", isError: false)
                 }
             } catch {
+                self.pendingAudioStore.save(
+                    audioData: audio.data,
+                    durationSeconds: audio.durationSeconds,
+                    style: style,
+                    audioFormat: "wav",
+                    lastError: error.localizedDescription,
+                    sourceWasKeyboard: false
+                )
+                self.pendingAudios = self.pendingAudioStore.load()
                 self.state = .idle
-                self.showToast(error.localizedDescription, isError: true)
+                self.showToast("Audio sauvé (Réessayer dans Historique)", isError: true)
             }
         }
     }
@@ -477,6 +495,77 @@ final class MacDictationViewModel {
     func clearHistory() {
         historyStore.clear()
         history = []
+    }
+
+    func retryPendingAudio(_ pending: PendingAudioRecord) async {
+        guard retryingPendingID == nil else { return }
+        guard let audioData = pendingAudioStore.readAudioData(for: pending.id) else {
+            pendingAudios = pendingAudioStore.delete(id: pending.id)
+            return
+        }
+
+        retryingPendingID = pending.id
+        defer { retryingPendingID = nil }
+
+        let provider = settings.provider
+        let model = settings.activeModel
+        let prompt = pending.style.buildSystemPrompt(
+            customDictionary: settings.customDictionary,
+            snippets: settings.snippets,
+            customInstructions: settings.customInstructions
+        )
+        let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+
+        do {
+            let text = try await client.transcribe(
+                audioData: audioData,
+                audioFormat: pending.audioFormat,
+                provider: provider,
+                model: model,
+                apiKey: apiKey,
+                systemPrompt: prompt
+            )
+            currentText = text
+            let record = TranscriptionRecord(
+                text: text,
+                durationSeconds: pending.durationSeconds,
+                provider: provider,
+                model: model,
+                style: pending.style
+            )
+            history = historyStore.append(record)
+            pendingAudios = pendingAudioStore.delete(id: pending.id)
+            copyToClipboard(text)
+            showToast("Dictée récupérée et copiée", isError: false)
+        } catch {
+            pendingAudios = pendingAudioStore.updateError(id: pending.id, message: error.localizedDescription)
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    func deletePendingAudio(id: UUID) {
+        pendingAudios = pendingAudioStore.delete(id: id)
+    }
+
+    func exportHistoryJSON() {
+        guard let data = try? TranscriptionHistoryExporter.exportJSONData(records: history) else {
+            showToast("Erreur lors de la génération du JSON", isError: true)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        let dateStr = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate])
+        panel.nameFieldStringValue = "talkflow-historique-\(dateStr).json"
+
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try data.write(to: url, options: .atomic)
+                showToast("Historique exporté en JSON", isError: false)
+            } catch {
+                showToast(error.localizedDescription, isError: true)
+            }
+        }
     }
 
     // MARK: - HUD Helpers

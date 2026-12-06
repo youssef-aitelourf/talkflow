@@ -372,14 +372,17 @@ struct TranscriptionClientTests {
         )
     }
 
-    @Test("Output sanitizer strips double spaces, trailing line spaces, and excess blank lines")
+    @Test("Output sanitizer strips double spaces, em/en-dashes, trailing line spaces, and excess blank lines")
     func outputSanitizerCleansWhitespaceAndPromptsIncludeOrthographyRules() {
-        let dirty = "La clé restera  active.   \r\n\r\n\r\n  Deuxième   paragraphe.\n"
+        let dirty = "La clé restera  active — vraiment — pour tout le monde.   \r\n\r\n\r\n— Premier point\n  Deuxième   paragraphe.\n"
         let cleaned = TranscriptionClient.sanitizeOutput(dirty)
-        #expect(cleaned == "La clé restera active.\n\nDeuxième paragraphe.")
+        #expect(!cleaned.contains("—"))
+        #expect(!cleaned.contains("–"))
+        #expect(cleaned == "La clé restera active, vraiment, pour tout le monde.\n\n- Premier point\nDeuxième paragraphe.")
 
         let naturalPrompt = DictationStyle.natural.buildSystemPrompt()
         #expect(naturalPrompt.contains("ORTHOGRAPHY & TYPOGRAPHY"))
+        #expect(naturalPrompt.contains("NEVER use em-dashes"))
         #expect(naturalPrompt.contains("PDF"))
         #expect(naturalPrompt.contains("ou quelque chose comme ça"))
 

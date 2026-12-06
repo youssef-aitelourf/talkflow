@@ -66,6 +66,7 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
             ORTHOGRAPHY & TYPOGRAPHY (STRICT):
             - Produce impeccable spelling, accents, agreements, and hyphens (e.g. "cette voie-là", "peut-être", "c'est-à-dire", "qu'est-ce que").
             - Capitalize standard technical acronyms properly (PDF, API, VPN, SSH, URL, SQL, CSV, DNS, IP, HTML, JSON, HTTP, iOS, macOS).
+            - NEVER use em-dashes (—) or en-dashes (–) as punctuation. Use commas, colons, parentheses, or separate sentences so the text always feels naturally human-written.
             - Never emit double spaces, stray spaces before commas/periods, or trailing whitespace.
             """,
             """

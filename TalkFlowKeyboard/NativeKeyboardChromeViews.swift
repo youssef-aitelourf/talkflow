@@ -16,6 +16,7 @@ enum KeyboardDictationMode: Equatable {
 /// - Accent state: full-width French accent buttons + close (✕)
 final class NativeKeyboardTopBarView: UIView {
     var onToggleTypingMode: (() -> Void)?
+    var onSelectStyle: ((DictationStyle) -> Void)?
     var onMicTap: (() -> Void)?
     var onStopDictation: (() -> Void)?
     var onCancelDictation: (() -> Void)?
@@ -50,6 +51,9 @@ final class NativeKeyboardTopBarView: UIView {
     // Accent bar container
     private let accentStack = UIStackView()
 
+    // Inline tone/style switcher bar (zero UIMenu/extension crash risk, 100% pure UIKit)
+    private let styleMenuStack = UIStackView()
+
     private var currentSuggestions: [KeyboardSuggestion] = []
     private var currentAccents: [String] = []
     private var currentAvailableText: String?
@@ -57,6 +61,8 @@ final class NativeKeyboardTopBarView: UIView {
     private var currentHasFullAccess = true
     private var currentStatusMessage: String?
     private var currentMode: KeyboardDictationMode = .idle
+    private var currentStyle: DictationStyle = .natural
+    private var isStyleMenuOpen = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -198,6 +204,14 @@ final class NativeKeyboardTopBarView: UIView {
         accentStack.isHidden = true
         addSubview(accentStack)
 
+        // 5. Inline Style/Tone Switcher bar (Naturel / Message / Pro / Brut + Mode toggle + Close)
+        styleMenuStack.axis = .horizontal
+        styleMenuStack.alignment = .center
+        styleMenuStack.spacing = 5
+        styleMenuStack.translatesAutoresizingMaskIntoConstraints = false
+        styleMenuStack.isHidden = true
+        addSubview(styleMenuStack)
+
         NSLayoutConstraint.activate([
             idleStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             idleStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
@@ -247,6 +261,11 @@ final class NativeKeyboardTopBarView: UIView {
             accentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             accentStack.topAnchor.constraint(equalTo: topAnchor),
             accentStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            styleMenuStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            styleMenuStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            styleMenuStack.topAnchor.constraint(equalTo: topAnchor),
+            styleMenuStack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
     }
 
@@ -276,14 +295,30 @@ final class NativeKeyboardTopBarView: UIView {
         waveformView.pushLevel(normalizedPower)
     }
 
+    func setSelectedStyle(_ style: DictationStyle) {
+        currentStyle = style
+        if isStyleMenuOpen {
+            rebuildStyleMenu()
+        }
+    }
+
+    func closeStyleMenuIfOpen() {
+        guard isStyleMenuOpen else { return }
+        isStyleMenuOpen = false
+        refreshVisibility()
+    }
+
     func setTypingMode(showLetterKeys: Bool, hasFullAccess: Bool) {
         currentShowLetterKeys = showLetterKeys
         currentHasFullAccess = hasFullAccess
-        let iconName = showLetterKeys ? "waveform" : "keyboard"
-        let cfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        let iconName = showLetterKeys ? "slider.horizontal.3" : "keyboard"
+        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
         modeToggleButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
-        modeToggleButton.accessibilityLabel = showLetterKeys ? "Mode dictée seule" : "Afficher le clavier"
+        modeToggleButton.accessibilityLabel = showLetterKeys ? "Ton et mode clavier" : "Afficher le clavier"
         micButton.isHidden = !(hasFullAccess && showLetterKeys)
+        if isStyleMenuOpen {
+            rebuildStyleMenu()
+        }
         refreshCenterContent()
     }
 
@@ -313,8 +348,10 @@ final class NativeKeyboardTopBarView: UIView {
 
     private func refreshVisibility() {
         let showingAccents = !currentAccents.isEmpty
+        let showingStyleMenu = !showingAccents && isStyleMenuOpen && currentMode == .idle
         accentStack.isHidden = !showingAccents
-        idleStack.isHidden = showingAccents || currentMode != .idle
+        styleMenuStack.isHidden = !showingStyleMenu
+        idleStack.isHidden = showingAccents || showingStyleMenu || currentMode != .idle
         recordingStack.isHidden = showingAccents || currentMode != .recording
         transcribingStack.isHidden = showingAccents || currentMode != .transcribing
     }
@@ -453,6 +490,76 @@ final class NativeKeyboardTopBarView: UIView {
         accentStack.addArrangedSubview(closeBtn)
     }
 
+    private func rebuildStyleMenu() {
+        for sub in styleMenuStack.arrangedSubviews {
+            styleMenuStack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let bg = isDark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 1.0, alpha: 0.92)
+        let selectedBg = isDark ? UIColor.white : UIColor.black
+        let selectedFg = isDark ? UIColor.black : UIColor.white
+        let fg: UIColor = isDark ? .white : .black
+
+        let styles = DictationStyle.allCases
+        for (idx, style) in styles.enumerated() {
+            let isSelected = (style == currentStyle)
+            let btn = UIButton(type: .system)
+            btn.tag = idx
+            btn.setTitle(style.displayName, for: .normal)
+            btn.titleLabel?.font = .systemFont(ofSize: 13.5, weight: isSelected ? .semibold : .medium)
+            btn.titleLabel?.adjustsFontSizeToFitWidth = true
+            btn.titleLabel?.minimumScaleFactor = 0.78
+            btn.setTitleColor(isSelected ? selectedFg : fg, for: .normal)
+            btn.backgroundColor = isSelected ? selectedBg : bg
+            btn.layer.cornerRadius = 15
+            btn.layer.cornerCurve = .continuous
+            btn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            btn.addTarget(self, action: #selector(handleStyleButtonTap(_:)), for: .touchUpInside)
+            styleMenuStack.addArrangedSubview(btn)
+        }
+
+        // Quick Voice-Only / Typing-Keyboard toggle right beside the tones
+        let padBtn = UIButton(type: .system)
+        padBtn.setImage(
+            UIImage(
+                systemName: currentShowLetterKeys ? "waveform" : "keyboard",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            ),
+            for: .normal
+        )
+        padBtn.tintColor = fg
+        padBtn.backgroundColor = bg
+        padBtn.layer.cornerRadius = 16
+        padBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            padBtn.widthAnchor.constraint(equalToConstant: 32),
+            padBtn.heightAnchor.constraint(equalToConstant: 32),
+        ])
+        padBtn.accessibilityLabel = currentShowLetterKeys ? "Mode dictée seule" : "Afficher les touches"
+        padBtn.addTarget(self, action: #selector(handlePadToggleFromMenu), for: .touchUpInside)
+        styleMenuStack.addArrangedSubview(padBtn)
+
+        let closeBtn = UIButton(type: .system)
+        closeBtn.setImage(
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
+            for: .normal
+        )
+        closeBtn.tintColor = .secondaryLabel
+        closeBtn.backgroundColor = bg
+        closeBtn.layer.cornerRadius = 16
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            closeBtn.widthAnchor.constraint(equalToConstant: 32),
+            closeBtn.heightAnchor.constraint(equalToConstant: 32),
+        ])
+        closeBtn.addTarget(self, action: #selector(handleCloseStyleMenuTap), for: .touchUpInside)
+        styleMenuStack.addArrangedSubview(closeBtn)
+    }
+
     private func applyTheme() {
         let isDark = traitCollection.userInterfaceStyle == .dark
         let keyCapBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
@@ -476,11 +583,44 @@ final class NativeKeyboardTopBarView: UIView {
 
         if !currentSuggestions.isEmpty { rebuildSuggestions() }
         if !currentAccents.isEmpty { rebuildAccents() }
+        if isStyleMenuOpen { rebuildStyleMenu() }
     }
 
     // MARK: - Actions
 
-    @objc private func handleToggleTap() { onToggleTypingMode?() }
+    @objc private func handleToggleTap() {
+        if !currentShowLetterKeys {
+            // In Voice-Only mode, tapping the top-left keyboard icon immediately brings back the keys
+            onToggleTypingMode?()
+            return
+        }
+        isStyleMenuOpen.toggle()
+        if isStyleMenuOpen {
+            rebuildStyleMenu()
+        }
+        refreshVisibility()
+    }
+
+    @objc private func handleStyleButtonTap(_ sender: UIButton) {
+        let styles = DictationStyle.allCases
+        guard sender.tag >= 0 && sender.tag < styles.count else { return }
+        let chosen = styles[sender.tag]
+        currentStyle = chosen
+        isStyleMenuOpen = false
+        refreshVisibility()
+        onSelectStyle?(chosen)
+    }
+
+    @objc private func handlePadToggleFromMenu() {
+        isStyleMenuOpen = false
+        refreshVisibility()
+        onToggleTypingMode?()
+    }
+
+    @objc private func handleCloseStyleMenuTap() {
+        isStyleMenuOpen = false
+        refreshVisibility()
+    }
     @objc private func handleMicTap() { onMicTap?() }
     @objc private func handleStopRecTap() { onStopDictation?() }
     @objc private func handleCancelRecTap() { onCancelDictation?() }

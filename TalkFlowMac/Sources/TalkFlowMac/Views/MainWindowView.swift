@@ -318,6 +318,13 @@ private struct MacHistoryTabView: View {
                 TextField("Rechercher dans l'historique local…", text: $query)
                     .textFieldStyle(.roundedBorder)
                 if !viewModel.history.isEmpty {
+                    Button {
+                        viewModel.exportHistoryJSON()
+                    } label: {
+                        Label("Exporter JSON", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+
                     Button("Tout effacer", role: .destructive) {
                         viewModel.clearHistory()
                     }
@@ -327,7 +334,7 @@ private struct MacHistoryTabView: View {
 
             Divider()
 
-            if filtered.isEmpty {
+            if filtered.isEmpty && viewModel.pendingAudios.isEmpty {
                 ContentUnavailableView(
                     "Aucune dictée",
                     systemImage: "waveform",
@@ -335,35 +342,77 @@ private struct MacHistoryTabView: View {
                 )
             } else {
                 List {
-                    ForEach(filtered) { record in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(record.text)
-                                .font(.body)
-                                .textSelection(.enabled)
-                            HStack {
-                                Text(record.createdAt, style: .relative)
-                                Text("·")
-                                Text("\(record.text.split(whereSeparator: \.isWhitespace).count) mots")
-                                Text("·")
-                                Text(record.model)
-                                Spacer()
-                                Button {
-                                    viewModel.copyToClipboard(record.text)
-                                } label: {
-                                    Image(systemName: "doc.on.doc")
+                    if !viewModel.pendingAudios.isEmpty {
+                        Section("Enregistrements en attente (\(viewModel.pendingAudios.count))") {
+                            ForEach(viewModel.pendingAudios) { pending in
+                                HStack(spacing: 12) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("Audio non transcrit · \(Int(round(pending.durationSeconds)))s · \(pending.style.displayName)")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text(pending.lastError)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    Spacer()
+                                    if viewModel.retryingPendingID == pending.id {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Button("Réessayer") {
+                                            Task { await viewModel.retryPendingAudio(pending) }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    }
+                                    Button(role: .destructive) {
+                                        viewModel.deletePendingAudio(id: pending.id)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
                                 }
-                                .buttonStyle(.borderless)
-                                Button(role: .destructive) {
-                                    viewModel.deleteHistoryRecord(id: record.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless)
+                                .padding(.vertical, 4)
                             }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 6)
+                    }
+
+                    Section("Transcriptions (\(filtered.count))") {
+                        ForEach(filtered) { record in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(record.text)
+                                    .font(.body)
+                                    .textSelection(.enabled)
+                                HStack {
+                                    Text(record.createdAt, style: .relative)
+                                    Text("·")
+                                    Text("\(record.wordCount) mots")
+                                    if let style = record.style {
+                                        Text("·")
+                                        Text(style.displayName)
+                                    }
+                                    Text("·")
+                                    Text(record.model)
+                                    Spacer()
+                                    Button {
+                                        viewModel.copyToClipboard(record.text)
+                                    } label: {
+                                        Image(systemName: "doc.on.doc")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    Button(role: .destructive) {
+                                        viewModel.deleteHistoryRecord(id: record.id)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 6)
+                        }
                     }
                 }
             }

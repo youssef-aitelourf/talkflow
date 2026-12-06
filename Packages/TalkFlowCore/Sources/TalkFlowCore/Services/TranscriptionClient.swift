@@ -147,6 +147,12 @@ public struct TranscriptionClient: Sendable {
         var result = stripInlineThoughtTags(text)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        // Convert leading em/en-dash bullets to simple ASCII hyphens
+        result = result.replacingOccurrences(of: #"(?m)^[ \t]*[—–][ \t]*"#, with: "- ", options: .regularExpression)
+        // Strip AI-looking inline em/en-dashes (" — " / "—") into natural commas (avoiding double punctuation)
+        result = result.replacingOccurrences(of: #"(?<=[:;,.\!\?\(])[ \t]*[—–][ \t]*"#, with: " ", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"[ \t]*[—–][ \t]*"#, with: ", ", options: .regularExpression)
+        result = result.replacingOccurrences(of: #",[ \t]*([,\.;:\!\?\)])"#, with: "$1", options: .regularExpression)
         // Collapse accidental double/multiple spaces on the same line
         result = result.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
         // Strip trailing spaces before line breaks and leading spaces after line breaks

@@ -6,6 +6,8 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     public let apiKey: String
     public let systemPrompt: String
     public let customDictionary: [String]
+    public let snippets: [VoiceSnippet]
+    public let customInstructions: String
     public let updatedAt: Date
 
     public init(
@@ -14,6 +16,8 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
         apiKey: String,
         systemPrompt: String,
         customDictionary: [String] = [],
+        snippets: [VoiceSnippet] = [],
+        customInstructions: String = "",
         updatedAt: Date = Date()
     ) {
         self.provider = provider
@@ -21,11 +25,13 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
         self.apiKey = apiKey
         self.systemPrompt = systemPrompt
         self.customDictionary = customDictionary
+        self.snippets = snippets
+        self.customInstructions = customInstructions
         self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case provider, model, apiKey, systemPrompt, customDictionary, updatedAt
+        case provider, model, apiKey, systemPrompt, customDictionary, snippets, customInstructions, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -35,11 +41,22 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
         self.apiKey = try c.decode(String.self, forKey: .apiKey)
         self.systemPrompt = try c.decode(String.self, forKey: .systemPrompt)
         self.customDictionary = try c.decodeIfPresent([String].self, forKey: .customDictionary) ?? []
+        self.snippets = try c.decodeIfPresent([VoiceSnippet].self, forKey: .snippets) ?? []
+        self.customInstructions = try c.decodeIfPresent(String.self, forKey: .customInstructions) ?? ""
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
     public var isUsable: Bool {
         !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Rebuilds the prompt dynamically when the user switches tone/style right inside the keyboard menu.
+    public func effectiveSystemPrompt(for style: DictationStyle) -> String {
+        style.buildSystemPrompt(
+            customDictionary: customDictionary,
+            snippets: snippets,
+            customInstructions: customInstructions
+        )
     }
 }
 

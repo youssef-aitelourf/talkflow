@@ -44,6 +44,8 @@ final class DictationViewModel {
 
     private(set) var state: DictationState = .idle
     private(set) var history: [TranscriptionRecord]
+    private(set) var pendingAudios: [PendingAudioRecord]
+    private(set) var retryingPendingID: UUID?
     var currentText: String = ""
     var errorMessage: String?
     var showCopiedBanner: Bool = false
@@ -67,6 +69,7 @@ final class DictationViewModel {
     private let secretStore: any SecretStoring
     private let client: TranscriptionClient
     private let historyStore: TranscriptionHistoryStore
+    private let pendingAudioStore: PendingAudioStore
     private let settingsStore: TranscriptionSettingsStore
     private let sharedBridge: SharedTranscriptionBridge
     private var copiedBannerTask: Task<Void, Never>?
@@ -76,6 +79,7 @@ final class DictationViewModel {
         secretStore: any SecretStoring = KeychainSecretStore(),
         client: TranscriptionClient = TranscriptionClient(),
         historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
+        pendingAudioStore: PendingAudioStore = PendingAudioStore(),
         settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
         sharedBridge: SharedTranscriptionBridge = SharedTranscriptionBridge()
     ) {
@@ -83,10 +87,12 @@ final class DictationViewModel {
         self.secretStore = secretStore
         self.client = client
         self.historyStore = historyStore
+        self.pendingAudioStore = pendingAudioStore
         self.settingsStore = settingsStore
         self.sharedBridge = sharedBridge
         self.settings = settingsStore.load()
         self.history = historyStore.load()
+        self.pendingAudios = pendingAudioStore.load()
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         evaluateInitialOnboarding()
@@ -97,10 +103,12 @@ final class DictationViewModel {
     /// Imports dictations completed directly in the keyboard extension into TalkFlow's History & Stats.
     func syncKeyboardHistory() {
         let imported = sharedBridge.drainKeyboardHistoryRecords()
-        guard !imported.isEmpty else { return }
-        for record in imported {
-            history = historyStore.append(record)
+        if !imported.isEmpty {
+            for record in imported {
+                history = historyStore.append(record)
+            }
         }
+        pendingAudios = pendingAudioStore.load()
     }
 
     func currentKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
@@ -114,7 +122,9 @@ final class DictationViewModel {
             model: settings.activeModel,
             apiKey: apiKey,
             systemPrompt: settings.effectiveSystemPrompt,
-            customDictionary: settings.customDictionary
+            customDictionary: settings.customDictionary,
+            snippets: settings.snippets,
+            customInstructions: settings.customInstructions
         )
     }
 
@@ -251,7 +261,8 @@ final class DictationViewModel {
                 text: text,
                 durationSeconds: audio.durationSeconds,
                 provider: provider,
-                model: model
+                model: model,
+                style: style
             )
             history = historyStore.append(record)
             sharedBridge.publish(
@@ -260,6 +271,15 @@ final class DictationViewModel {
             resetIdleShutdownTimer()
             return FlowActionResponse(ok: true, text: text)
         } catch {
+            pendingAudioStore.save(
+                audioData: audio.data,
+                durationSeconds: audio.durationSeconds,
+                style: style,
+                audioFormat: "wav",
+                lastError: error.localizedDescription,
+                sourceWasKeyboard: true
+            )
+            pendingAudios = pendingAudioStore.load()
             state = .idle
             errorMessage = error.localizedDescription
             resetIdleShutdownTimer()
@@ -547,7 +567,8 @@ final class DictationViewModel {
                 text: text,
                 durationSeconds: audio.durationSeconds,
                 provider: provider,
-                model: model
+                model: model,
+                style: style
             )
             history = historyStore.append(record)
 
@@ -571,8 +592,17 @@ final class DictationViewModel {
                 isKeyboardSession = false
             }
         } catch {
+            pendingAudioStore.save(
+                audioData: audio.data,
+                durationSeconds: audio.durationSeconds,
+                style: style,
+                audioFormat: "wav",
+                lastError: error.localizedDescription,
+                sourceWasKeyboard: fromKeyboard
+            )
+            pendingAudios = pendingAudioStore.load()
             state = .idle
-            errorMessage = error.localizedDescription
+            errorMessage = "\(error.localizedDescription) (Audio sauvegardé dans Historique)"
             triggerErrorHaptic()
         }
     }
@@ -610,6 +640,70 @@ final class DictationViewModel {
 
     func deleteHistoryRecord(id: UUID) {
         history = historyStore.delete(id: id)
+    }
+
+    func retryPendingAudio(_ pending: PendingAudioRecord) async {
+        guard retryingPendingID == nil else { return }
+        guard let audioData = pendingAudioStore.readAudioData(for: pending.id) else {
+            pendingAudios = pendingAudioStore.delete(id: pending.id)
+            return
+        }
+
+        retryingPendingID = pending.id
+        defer { retryingPendingID = nil }
+
+        let provider = settings.provider
+        let model = settings.activeModel
+        let prompt = pending.style.buildSystemPrompt(
+            customDictionary: settings.customDictionary,
+            snippets: settings.snippets,
+            customInstructions: settings.customInstructions
+        )
+        let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+
+        do {
+            let text = try await client.transcribe(
+                audioData: audioData,
+                audioFormat: pending.audioFormat,
+                provider: provider,
+                model: model,
+                apiKey: apiKey,
+                systemPrompt: prompt
+            )
+            currentText = text
+            let record = TranscriptionRecord(
+                text: text,
+                durationSeconds: pending.durationSeconds,
+                provider: provider,
+                model: model,
+                style: pending.style
+            )
+            history = historyStore.append(record)
+            pendingAudios = pendingAudioStore.delete(id: pending.id)
+            copyText(text)
+        } catch {
+            pendingAudios = pendingAudioStore.updateError(id: pending.id, message: error.localizedDescription)
+            errorMessage = error.localizedDescription
+            triggerErrorHaptic()
+        }
+    }
+
+    func deletePendingAudio(id: UUID) {
+        pendingAudios = pendingAudioStore.delete(id: id)
+    }
+
+    func historyJSONExportURL() -> URL? {
+        guard let data = try? TranscriptionHistoryExporter.exportJSONData(records: history) else {
+            return nil
+        }
+        let dateStr = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate])
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("talkflow-historique-\(dateStr).json")
+        do {
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
     }
 
     func clearHistory() {

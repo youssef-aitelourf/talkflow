@@ -286,6 +286,7 @@ final class KeyboardViewController: UIInputViewController {
     private var voicePadView: NativeVoicePadView?
 
     private let bridge = SharedTranscriptionBridge()
+    private let pendingAudioStore = PendingAudioStore()
     private let flowClient = FlowSessionClient()
     private let transcriptionClient = TranscriptionClient()
     private let secretStore = KeychainSecretStore(service: "com.youssef.talkflow.keyboard.cache")
@@ -346,6 +347,7 @@ final class KeyboardViewController: UIInputViewController {
         // 1. Pure UIKit 44 pt Top Bar
         topBarView.translatesAutoresizingMaskIntoConstraints = false
         topBarView.onToggleTypingMode = { [weak self] in self?.toggleTypingMode() }
+        topBarView.onSelectStyle = { [weak self] style in self?.selectStyleFromKeyboard(style) }
         topBarView.onMicTap = { [weak self] in self?.startInPlaceDictation() }
         topBarView.onStopDictation = { [weak self] in self?.stopInPlaceDictation() }
         topBarView.onCancelDictation = { [weak self] in self?.cancelInPlaceDictation() }
@@ -443,6 +445,7 @@ final class KeyboardViewController: UIInputViewController {
         // keeps recording seamlessly without cutting the mic!
         if dictationSession.usingWebAudioCapture && dictationSession.dictationMode == .recording {
             let bridge = self.bridge
+            let pendingStore = self.pendingAudioStore
             let client = self.transcriptionClient
             dictationSession.disappearGraceTask?.cancel()
             dictationSession.disappearGraceTask = Task { @MainActor in
@@ -465,23 +468,34 @@ final class KeyboardViewController: UIInputViewController {
                 if hadSpeech, pcm.count >= 3200, let config, config.isUsable {
                     session.dictationMode = .transcribing
                     let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
-                    if let text = try? await client.transcribe(
-                        audioData: wavData,
-                        audioFormat: "wav",
-                        provider: config.provider,
-                        model: config.model,
-                        apiKey: config.apiKey,
-                        systemPrompt: config.systemPrompt
-                    ) {
+                    do {
+                        let text = try await client.transcribe(
+                            audioData: wavData,
+                            audioFormat: "wav",
+                            provider: config.provider,
+                            model: config.model,
+                            apiKey: config.apiKey,
+                            systemPrompt: config.effectiveSystemPrompt(for: style)
+                        )
                         let record = TranscriptionRecord(
                             text: text,
                             durationSeconds: TimeInterval(elapsed),
                             provider: config.provider,
-                            model: config.model
+                            model: config.model,
+                            style: style
                         )
                         bridge.appendKeyboardHistoryRecord(record)
                         bridge.publish(
                             SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
+                        )
+                    } catch {
+                        pendingStore.save(
+                            audioData: wavData,
+                            durationSeconds: TimeInterval(elapsed),
+                            style: style,
+                            audioFormat: "wav",
+                            lastError: error.localizedDescription,
+                            sourceWasKeyboard: true
                         )
                     }
                 }
@@ -510,6 +524,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func syncViewsState() {
+        topBarView.setSelectedStyle(selectedStyle)
         topBarView.setTypingMode(showLetterKeys: showLetterKeys, hasFullAccess: hasFullAccess)
         topBarView.setMode(dictationMode, recordingSeconds: recordingSeconds)
         gridView.isHidden = !showLetterKeys
@@ -580,6 +595,9 @@ final class KeyboardViewController: UIInputViewController {
     private func reloadSharedPreferences() {
         if let savedStyle = bridge.readPreferredStyle() {
             selectedStyle = savedStyle
+        } else if let localStyleRaw = UserDefaults.standard.string(forKey: "talkflow.keyboard.style"),
+                  let localStyle = DictationStyle(rawValue: localStyleRaw) {
+            selectedStyle = localStyle
         }
         if let savedLayout = bridge.readPreferredLayout() {
             layoutMode = savedLayout
@@ -597,6 +615,14 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             showLetterKeys = true
         }
+    }
+
+    private func selectStyleFromKeyboard(_ style: DictationStyle) {
+        selectedStyle = style
+        bridge.savePreferredStyle(style)
+        UserDefaults.standard.set(style.rawValue, forKey: "talkflow.keyboard.style")
+        triggerKeyHaptic(strong: false)
+        flashStatus("Ton : \(style.displayName)")
     }
 
     private func toggleTypingMode() {
@@ -939,7 +965,9 @@ final class KeyboardViewController: UIInputViewController {
         setDictationMode(.transcribing)
         let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
         let style = dictationSession.activeStyle
+        let effectivePrompt = config.effectiveSystemPrompt(for: style)
         let bridge = self.bridge
+        let pendingStore = self.pendingAudioStore
         let client = self.transcriptionClient
 
         Task { @MainActor [weak self] in
@@ -950,7 +978,7 @@ final class KeyboardViewController: UIInputViewController {
                     provider: config.provider,
                     model: config.model,
                     apiKey: config.apiKey,
-                    systemPrompt: config.systemPrompt
+                    systemPrompt: effectivePrompt
                 )
 
                 // Always persist into shared History & Bridge so nothing is ever lost (even across rotation/dismissal)
@@ -958,7 +986,8 @@ final class KeyboardViewController: UIInputViewController {
                     text: text,
                     durationSeconds: durationSeconds,
                     provider: config.provider,
-                    model: config.model
+                    model: config.model,
+                    style: style
                 )
                 bridge.appendKeyboardHistoryRecord(record)
                 let payload = SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
@@ -972,11 +1001,20 @@ final class KeyboardViewController: UIInputViewController {
                     self.insertDictatedText(text, markBridgeID: payload.id)
                 }
             } catch {
+                // Save failed audio to PendingAudioStore so the user can retry it in TalkFlow's History tab!
+                pendingStore.save(
+                    audioData: wavData,
+                    durationSeconds: durationSeconds,
+                    style: style,
+                    audioFormat: "wav",
+                    lastError: error.localizedDescription,
+                    sourceWasKeyboard: true
+                )
                 KeyboardDictationSession.shared.dictationMode = .idle
                 KeyboardDictationSession.shared.recordingSeconds = 0
                 if let self {
                     self.setDictationMode(.idle)
-                    self.flashStatus(error.localizedDescription)
+                    self.flashStatus("Audio sauvé (Réessayer dans TalkFlow)")
                 }
             }
         }
@@ -1182,6 +1220,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleCharacterTap(_ char: String) {
         lastLocalEditTime = CACurrentMediaTime()
+        topBarView.closeStyleMenuIfOpen()
         if !activeAccents.isEmpty {
             setActiveAccents([])
         }

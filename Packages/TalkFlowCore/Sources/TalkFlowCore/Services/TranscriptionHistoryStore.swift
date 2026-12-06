@@ -8,7 +8,7 @@ public final class TranscriptionHistoryStore {
     public init(
         defaults: UserDefaults = .standard,
         storageKey: String = "talkflow.transcriptionHistory.v1",
-        maxEntries: Int = 50
+        maxEntries: Int = 500
     ) {
         self.defaults = defaults
         self.storageKey = storageKey
