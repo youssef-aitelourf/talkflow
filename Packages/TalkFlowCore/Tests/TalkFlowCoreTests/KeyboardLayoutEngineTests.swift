@@ -131,6 +131,36 @@ struct KeyboardLayoutEngineTests {
         #expect(KeyboardLayoutEngine.correctionDistanceScore(typed: "cest", candidate: "c'est") == 1)
     }
 
+    @Test("KeyboardVocabularyStore learns daily words after 2 uses, ranks completions by frequency, and persists")
+    func dailyVocabularyStoreLearning() {
+        let suiteName = "talkflow.test.vocab.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = KeyboardVocabularyStore(defaults: defaults, maxEntries: 100)
+        // 1st use is recorded but not yet auto-protected
+        #expect(store.recordTypedWord("Nessus", now: 100) == false)
+        #expect(store.isKnownWord("nessus") == false)
+        // 2nd use promotes it to known vocabulary
+        #expect(store.recordTypedWord("Nessus", now: 200) == true)
+        #expect(store.isKnownWord("nessus") == true)
+
+        // Frequency ranking for prefix completions ("ta" -> "talkflow" > "tableau")
+        store.recordTypedWord("tableau", now: 100)
+        store.recordTypedWord("tableau", now: 110)
+        store.recordTypedWord("TalkFlow", now: 120)
+        store.recordTypedWord("TalkFlow", now: 130)
+        store.recordTypedWord("TalkFlow", now: 140)
+        let completions = store.topCompletions(for: "ta", limit: 2)
+        #expect(completions == ["TalkFlow", "tableau"])
+
+        // Explicit keep protects immediately & flushes to persistence
+        store.protectExplicitWord("franglais", now: 300)
+        let reloaded = KeyboardVocabularyStore(defaults: defaults, maxEntries: 100)
+        #expect(reloaded.isKnownWord("franglais") == true)
+        #expect(reloaded.isKnownWord("nessus") == true)
+    }
+
     @Test("Voice snippets and stats work cleanly")
     func snippetsAndStats() {
         let snippet = VoiceSnippet(trigger: "mon mail", expansion: "youssef@example.com")
