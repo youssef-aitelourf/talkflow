@@ -319,8 +319,8 @@ final class AudioRecorderService: NSObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.engine === targetEngine else { return }
-                if !targetEngine.isRunning {
+                guard let self else { return }
+                if self.engine?.isRunning != true {
                     self.isEngineWarm = false
                 }
             }
