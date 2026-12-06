@@ -3,6 +3,7 @@ import TalkFlowCore
 
 struct DictationView: View {
     @Bindable var viewModel: DictationViewModel
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -11,8 +12,8 @@ struct DictationView: View {
 
                 styleSelectorBar
 
-                if !viewModel.hasActiveAPIKey {
-                    missingKeyBanner
+                if !viewModel.setupStatus.isCoreSetupComplete {
+                    incompleteSetupBanner
                 }
 
                 if viewModel.showKeyboardReadyBanner {
@@ -69,6 +70,14 @@ struct DictationView: View {
             }
             .sheet(isPresented: $viewModel.showHistorySheet) {
                 HistoryView(viewModel: viewModel)
+            }
+            .sheet(isPresented: $viewModel.showOnboardingSheet) {
+                OnboardingView(viewModel: viewModel)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    viewModel.refreshSetupStatus()
+                }
             }
         }
     }
@@ -147,20 +156,25 @@ struct DictationView: View {
         .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private var missingKeyBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "key.fill")
+    private var incompleteSetupBanner: some View {
+        let missingLabels = viewModel.setupStatus.missingSteps
+            .filter { $0 != .actionButton }
+            .map(\.shortLabel)
+            .joined(separator: ", ")
+
+        return HStack(spacing: 12) {
+            Image(systemName: "wand.and.stars")
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Clé API requise")
+                Text("Configuration à terminer")
                     .font(.subheadline.weight(.semibold))
-                Text("Ajoute ta clé \(viewModel.settings.provider.displayName) dans le Keychain.")
+                Text("Manquant : \(missingLabels)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
             Button("Configurer") {
-                viewModel.showSettingsSheet = true
+                viewModel.relaunchOnboarding()
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)

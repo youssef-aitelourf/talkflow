@@ -1,7 +1,8 @@
+import AVFoundation
 import Foundation
 import Observation
-import UIKit
 import TalkFlowCore
+import UIKit
 
 enum DictationState: Equatable {
     case idle
@@ -25,6 +26,9 @@ final class DictationViewModel {
         didSet {
             settingsStore.save(settings)
             sharedBridge.savePreferredStyle(settings.style)
+            if oldValue.provider != settings.provider {
+                refreshSetupStatus()
+            }
         }
     }
 
@@ -37,7 +41,11 @@ final class DictationViewModel {
     var isKeyboardSession: Bool = false
     var showSettingsSheet: Bool = false
     var showHistorySheet: Bool = false
+    var showOnboardingSheet: Bool = false
     var connectionTestState: ConnectionTestState = .idle
+    private(set) var setupStatus: SetupStatus = SetupStatus()
+
+    private static let onboardingDismissedKey = "talkflow.onboardingDismissed.v1"
 
     private(set) var lastRecordedAudio: RecordedAudio?
     private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
@@ -66,6 +74,42 @@ final class DictationViewModel {
         self.settings = settingsStore.load()
         self.history = historyStore.load()
         refreshAPIKeyStatuses()
+        refreshSetupStatus()
+        evaluateInitialOnboarding()
+    }
+
+    func refreshSetupStatus() {
+        refreshAPIKeyStatuses()
+        setupStatus = SetupStatus(
+            microphonePermission: AVAudioApplication.shared.recordPermission,
+            hasAPIKey: hasActiveAPIKey,
+            isKeyboardEnabled: SetupStatus.detectKeyboardEnabled()
+        )
+    }
+
+    func evaluateInitialOnboarding() {
+        let dismissed = UserDefaults.standard.bool(forKey: Self.onboardingDismissedKey)
+        if !dismissed && !setupStatus.isCoreSetupComplete {
+            showOnboardingSheet = true
+        }
+    }
+
+    func completeOrSkipOnboarding() {
+        UserDefaults.standard.set(true, forKey: Self.onboardingDismissedKey)
+        showOnboardingSheet = false
+        refreshSetupStatus()
+    }
+
+    func relaunchOnboarding() {
+        refreshSetupStatus()
+        showSettingsSheet = false
+        showOnboardingSheet = true
+    }
+
+    func requestMicrophoneForOnboarding() async -> Bool {
+        let granted = await audioRecorder.requestPermission()
+        refreshSetupStatus()
+        return granted
     }
 
     var hasActiveAPIKey: Bool {
@@ -342,14 +386,14 @@ final class DictationViewModel {
 
     func saveAPIKey(_ value: String, for provider: TranscriptionProvider) throws {
         try secretStore.saveSecret(value, for: provider.keychainAccount)
-        refreshAPIKeyStatuses()
+        refreshSetupStatus()
         connectionTestState = .idle
         errorMessage = nil
     }
 
     func deleteAPIKey(for provider: TranscriptionProvider) throws {
         try secretStore.deleteSecret(for: provider.keychainAccount)
-        refreshAPIKeyStatuses()
+        refreshSetupStatus()
         connectionTestState = .idle
     }
 

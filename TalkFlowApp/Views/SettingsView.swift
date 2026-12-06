@@ -57,6 +57,15 @@ struct SettingsView: View {
             } label: {
                 Label("Ouvrir les Réglages iOS", systemImage: "keyboard")
             }
+
+            Button {
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    viewModel.relaunchOnboarding()
+                }
+            } label: {
+                Label("Relancer l'assistant de configuration", systemImage: "wand.and.stars")
+            }
         } header: {
             Text("Clavier iOS & Bouton Action")
         }
