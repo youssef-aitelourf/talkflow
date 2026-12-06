@@ -696,8 +696,6 @@ final class NativeVoicePadView: UIView {
     }
 
     @objc private func handleBigTap() {
-        liveWaveform.setBarColor(fg)
-
         if currentMode == .recording {
             onStopDictation?()
         } else {

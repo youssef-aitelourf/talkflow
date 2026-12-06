@@ -89,8 +89,14 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 </plist>
 EOF
 
-echo "→ Ad-hoc signing TalkFlow.app (stable bundle identifier for Accessibility/Microphone permissions)..."
-codesign --force --deep --sign - --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
+SIGN_IDENTITY="${TALKFLOW_CODESIGN_IDENTITY:-TalkFlow Local Dev}"
+if security find-identity -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -q "\"$SIGN_IDENTITY\""; then
+  echo "→ Signing TalkFlow.app with Keychain identity \"$SIGN_IDENTITY\" (persists Accessibility/Microphone permissions across rebuilds)..."
+  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
+else
+  echo "→ Ad-hoc signing TalkFlow.app (tip: create a '$SIGN_IDENTITY' Code Signing cert in Keychain to persist Accessibility across rebuilds)..."
+  codesign --force --deep --sign - --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
+fi
 
 echo "✓ Built $APP_BUNDLE"
 
