@@ -142,7 +142,7 @@ struct TranscriptionClientTests {
         #expect(result == "On va shipper la feature demain, let's go!")
     }
 
-    @Test("Thinking parts and inline thought tags are stripped and reasoning_effort is none for Gemini 3.8")
+    @Test("Thinking parts and inline thought tags are stripped and reasoning_effort is none on OpenRouter for Gemini 3.8")
     func stripsThinkingPartsAndUsesNoneEffort() async throws {
         defer { MockURLProtocol.reset() }
 
@@ -179,32 +179,42 @@ struct TranscriptionClientTests {
         let client = TranscriptionClient(session: makeSession())
         let result = try await client.transcribe(
             audioData: sampleAudio,
-            provider: .googleAIStudio,
-            model: "gemini-3.8-flash",
-            apiKey: "AIza-test",
+            provider: .openRouter,
+            model: "google/gemini-3.8-flash",
+            apiKey: "sk-or-test",
             systemPrompt: TranscriptionSettings.defaultSystemPrompt
         )
 
         #expect(result == "OK, ça marche bien.")
     }
 
-    @Test("Google AI Studio endpoint routing and array content response parsing")
+    @Test("Google AI Studio uses native generateContent with thinkingBudget=0, includeThoughts=false & filters thought parts")
     func googleAIStudioRouting() async throws {
         defer { MockURLProtocol.reset() }
 
         let sampleAudio = Data([0x00, 0x01, 0x02])
 
         MockURLProtocol.setHandler { request in
-            #expect(request.url == TranscriptionProvider.googleAIStudio.endpointURL)
-            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer AIza-test")
-            #expect(request.value(forHTTPHeaderField: "X-Title") == nil)
+            #expect(request.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")
+            #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "AIza-test")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+
+            let bodyData = try #require(requestBodyData(from: request))
+            let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            let genCfg = try #require(json["generationConfig"] as? [String: Any])
+            let thinkCfg = try #require(genCfg["thinkingConfig"] as? [String: Any])
+            #expect(thinkCfg["thinkingBudget"] as? Int == 0)
+            #expect(thinkCfg["includeThoughts"] as? Bool == false)
 
             let responseJSON = """
             {
-              "choices": [
+              "candidates": [
                 {
-                  "message": {
-                    "content": [{"type": "text", "text": "Bonjour world."}]
+                  "content": {
+                    "parts": [
+                      {"text": "Internal English reasoning that must never appear", "thought": true},
+                      {"text": "Bonjour world."}
+                    ]
                   }
                 }
               ]
@@ -350,7 +360,7 @@ struct TranscriptionClientTests {
 
         MockURLProtocol.setHandler { request in
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            let body = #"{"choices":[{"message":{"content":"OK"}}]}"#.data(using: .utf8)!
+            let body = #"{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"#.data(using: .utf8)!
             return (response, body)
         }
 

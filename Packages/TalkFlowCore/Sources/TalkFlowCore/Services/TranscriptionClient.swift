@@ -45,28 +45,42 @@ public struct TranscriptionClient: Sendable {
             ? provider.defaultModel
             : model.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let reasoningEffort = Self.defaultReasoningEffort(for: resolvedModel, provider: provider)
+        let text: String
+        switch provider {
+        case .googleAIStudio:
+            text = try await sendNativeGeminiGenerateContent(
+                model: resolvedModel,
+                apiKey: trimmedKey,
+                systemPrompt: systemPrompt,
+                userText: "Transcribe and clean this audio dictation.",
+                audioData: audioData,
+                audioFormat: audioFormat,
+                temperature: 0.1,
+                maxOutputTokens: nil
+            )
+        case .openRouter:
+            let reasoningEffort = Self.defaultReasoningEffort(for: resolvedModel, provider: provider)
+            let payload = ChatCompletionRequest(
+                model: resolvedModel,
+                temperature: 0.1,
+                reasoningEffort: reasoningEffort,
+                messages: [
+                    .text(role: "system", text: systemPrompt),
+                    .multimodal(
+                        role: "user",
+                        parts: [
+                            .text("Transcribe and clean this audio dictation."),
+                            .inputAudio(
+                                data: audioData.base64EncodedString(),
+                                format: audioFormat
+                            ),
+                        ]
+                    ),
+                ]
+            )
+            text = try await sendOpenAICompat(payload: payload, provider: provider, apiKey: trimmedKey)
+        }
 
-        let payload = ChatCompletionRequest(
-            model: resolvedModel,
-            temperature: 0.1,
-            reasoningEffort: reasoningEffort,
-            messages: [
-                .text(role: "system", text: systemPrompt),
-                .multimodal(
-                    role: "user",
-                    parts: [
-                        .text("Transcribe and clean this audio dictation."),
-                        .inputAudio(
-                            data: audioData.base64EncodedString(),
-                            format: audioFormat
-                        ),
-                    ]
-                ),
-            ]
-        )
-
-        let text = try await send(payload: payload, provider: provider, apiKey: trimmedKey)
         let cleaned = Self.sanitizeOutput(text)
         guard !cleaned.isEmpty else {
             throw TranscriptionError.emptyResponse
@@ -88,16 +102,31 @@ public struct TranscriptionClient: Sendable {
             ? provider.defaultModel
             : model.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let payload = ChatCompletionRequest(
-            model: resolvedModel,
-            temperature: 0,
-            maxTokens: 8,
-            messages: [
-                .text(role: "user", text: "Reply with OK."),
-            ]
-        )
+        let responseText: String
+        switch provider {
+        case .googleAIStudio:
+            responseText = try await sendNativeGeminiGenerateContent(
+                model: resolvedModel,
+                apiKey: trimmedKey,
+                systemPrompt: nil,
+                userText: "Reply with OK.",
+                audioData: nil,
+                audioFormat: "wav",
+                temperature: 0,
+                maxOutputTokens: 16
+            )
+        case .openRouter:
+            let payload = ChatCompletionRequest(
+                model: resolvedModel,
+                temperature: 0,
+                maxTokens: 8,
+                messages: [
+                    .text(role: "user", text: "Reply with OK."),
+                ]
+            )
+            responseText = try await sendOpenAICompat(payload: payload, provider: provider, apiKey: trimmedKey)
+        }
 
-        let responseText = try await send(payload: payload, provider: provider, apiKey: trimmedKey)
         guard !responseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TranscriptionError.emptyResponse
         }
@@ -141,7 +170,111 @@ public struct TranscriptionClient: Sendable {
         return result
     }
 
-    private func send(
+    private static func supportsThinkingConfig(model: String) -> Bool {
+        let lower = model.lowercased()
+        return lower.contains("gemini-3") || lower.contains("gemini-2.5")
+    }
+
+    private static func audioMimeType(for format: String) -> String {
+        switch format.lowercased() {
+        case "wav": "audio/wav"
+        case "m4a", "mp4": "audio/mp4"
+        case "mp3": "audio/mp3"
+        case "ogg": "audio/ogg"
+        case "flac": "audio/flac"
+        default: "audio/wav"
+        }
+    }
+
+    /// Native Google AI Studio `generateContent` endpoint — guarantees `thinkingBudget: 0`,
+    /// `includeThoughts: false`, and strict `part.thought != true` filtering so internal reasoning
+    /// can NEVER be concatenated into the dictation output (unlike the OpenAI-compat shim).
+    private func sendNativeGeminiGenerateContent(
+        model: String,
+        apiKey: String,
+        systemPrompt: String?,
+        userText: String,
+        audioData: Data?,
+        audioFormat: String,
+        temperature: Double,
+        maxOutputTokens: Int?
+    ) async throws -> String {
+        let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst("models/".count)) : model
+        let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanModel
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):generateContent") else {
+            throw TranscriptionError.invalidResponse
+        }
+
+        var userParts: [GeminiRequestPart] = [.text(userText)]
+        if let audioData {
+            userParts.append(
+                .inlineData(
+                    mimeType: Self.audioMimeType(for: audioFormat),
+                    data: audioData.base64EncodedString()
+                )
+            )
+        }
+
+        let thinkingConfig: GeminiThinkingConfig? = Self.supportsThinkingConfig(model: cleanModel)
+            ? GeminiThinkingConfig(thinkingBudget: 0, includeThoughts: false)
+            : nil
+
+        let payload = GeminiGenerateContentRequest(
+            systemInstruction: systemPrompt.map { GeminiContent(role: nil, parts: [.text($0)]) },
+            contents: [GeminiContent(role: "user", parts: userParts)],
+            generationConfig: GeminiGenerationConfig(
+                temperature: temperature,
+                maxOutputTokens: maxOutputTokens,
+                thinkingConfig: thinkingConfig
+            )
+        )
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeoutSeconds
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        request.httpBody = try JSONEncoder().encode(payload)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            throw mapURLError(urlError)
+        } catch {
+            throw TranscriptionError.networkUnavailable
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw TranscriptionError.invalidResponse
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw mapHTTPError(statusCode: httpResponse.statusCode, data: data, provider: .googleAIStudio)
+        }
+
+        let decoded: GeminiGenerateContentResponse
+        do {
+            decoded = try JSONDecoder().decode(GeminiGenerateContentResponse.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+
+        guard let parts = decoded.candidates?.first?.content?.parts else {
+            throw TranscriptionError.emptyResponse
+        }
+        let nonThoughtText = parts
+            .filter { $0.thought != true }
+            .compactMap(\.text)
+            .joined()
+
+        guard !nonThoughtText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TranscriptionError.emptyResponse
+        }
+        return nonThoughtText
+    }
+
+    private func sendOpenAICompat(
         payload: ChatCompletionRequest,
         provider: TranscriptionProvider,
         apiKey: String
@@ -392,4 +525,70 @@ private struct APIErrorEnvelope: Decodable {
     }
 
     let error: APIErrorBody?
+}
+
+// MARK: - Native Google AI Studio (Gemini generateContent) wire models
+
+private struct GeminiGenerateContentRequest: Encodable {
+    let systemInstruction: GeminiContent?
+    let contents: [GeminiContent]
+    let generationConfig: GeminiGenerationConfig
+}
+
+private struct GeminiContent: Encodable {
+    let role: String?
+    let parts: [GeminiRequestPart]
+}
+
+private enum GeminiRequestPart: Encodable {
+    case text(String)
+    case inlineData(mimeType: String, data: String)
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case inlineData
+    }
+
+    struct InlineDataPayload: Encodable {
+        let mimeType: String
+        let data: String
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .text(let value):
+            try container.encode(value, forKey: .text)
+        case .inlineData(let mimeType, let data):
+            try container.encode(InlineDataPayload(mimeType: mimeType, data: data), forKey: .inlineData)
+        }
+    }
+}
+
+private struct GeminiGenerationConfig: Encodable {
+    let temperature: Double
+    let maxOutputTokens: Int?
+    let thinkingConfig: GeminiThinkingConfig?
+}
+
+private struct GeminiThinkingConfig: Encodable {
+    let thinkingBudget: Int
+    let includeThoughts: Bool
+}
+
+private struct GeminiGenerateContentResponse: Decodable {
+    struct Candidate: Decodable {
+        struct Content: Decodable {
+            struct Part: Decodable {
+                let text: String?
+                let thought: Bool?
+            }
+
+            let parts: [Part]?
+        }
+
+        let content: Content?
+    }
+
+    let candidates: [Candidate]?
 }

@@ -17,6 +17,8 @@ build/
 .swiftpm/
 Packages/TalkFlowCore/.build/
 Packages/TalkFlowCore/.swiftpm/
+TalkFlowMac/.build/
+TalkFlowMac/.swiftpm/
 
 # Secrets & local env
 .env

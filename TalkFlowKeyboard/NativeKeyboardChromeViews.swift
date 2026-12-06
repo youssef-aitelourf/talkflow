@@ -38,6 +38,7 @@ final class NativeKeyboardTopBarView: UIView {
     private let cancelRecButton = UIButton(type: .system)
     private let recStatusStack = UIStackView()
     private let recDotView = UIView()
+    private let waveformView = NativeWaveformBarsView(barCount: 9, barWidth: 3.0, barSpacing: 3.0, maxHeight: 24.0)
     private let recTimeLabel = UILabel()
     private let stopRecButton = UIButton(type: .system)
 
@@ -143,16 +144,19 @@ final class NativeKeyboardTopBarView: UIView {
         cancelRecButton.accessibilityLabel = "Annuler la dictée"
 
         recDotView.backgroundColor = .systemRed
-        recDotView.layer.cornerRadius = 4
+        recDotView.layer.cornerRadius = 3.5
         recDotView.translatesAutoresizingMaskIntoConstraints = false
 
-        recTimeLabel.font = .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
+        waveformView.translatesAutoresizingMaskIntoConstraints = false
+
+        recTimeLabel.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
         recTimeLabel.text = "0:00"
 
         recStatusStack.axis = .horizontal
         recStatusStack.alignment = .center
-        recStatusStack.spacing = 6
+        recStatusStack.spacing = 10
         recStatusStack.addArrangedSubview(recDotView)
+        recStatusStack.addArrangedSubview(waveformView)
         recStatusStack.addArrangedSubview(recTimeLabel)
 
         let recCenterHolder = UIView()
@@ -228,8 +232,9 @@ final class NativeKeyboardTopBarView: UIView {
 
             cancelRecButton.widthAnchor.constraint(equalToConstant: 36),
             cancelRecButton.heightAnchor.constraint(equalToConstant: 36),
-            recDotView.widthAnchor.constraint(equalToConstant: 8),
-            recDotView.heightAnchor.constraint(equalToConstant: 8),
+            recDotView.widthAnchor.constraint(equalToConstant: 7),
+            recDotView.heightAnchor.constraint(equalToConstant: 7),
+            waveformView.heightAnchor.constraint(equalToConstant: 24),
             recStatusStack.centerXAnchor.constraint(equalTo: recCenterHolder.centerXAnchor),
             recStatusStack.centerYAnchor.constraint(equalTo: recCenterHolder.centerYAnchor),
             stopRecButton.widthAnchor.constraint(equalToConstant: 42),
@@ -248,8 +253,12 @@ final class NativeKeyboardTopBarView: UIView {
     // MARK: - State Updates
 
     func setMode(_ mode: KeyboardDictationMode, recordingSeconds: Int = 0) {
+        let enteringRecording = (mode == .recording && currentMode != .recording)
         currentMode = mode
         recTimeLabel.text = String(format: "%d:%02d", recordingSeconds / 60, recordingSeconds % 60)
+        if enteringRecording || mode != .recording {
+            waveformView.reset()
+        }
         if mode == .transcribing {
             spinner.startAnimating()
         } else {
@@ -260,6 +269,11 @@ final class NativeKeyboardTopBarView: UIView {
 
     func updateRecordingSeconds(_ seconds: Int) {
         recTimeLabel.text = String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    func pushAudioLevel(_ normalizedPower: Float) {
+        guard currentMode == .recording else { return }
+        waveformView.pushLevel(normalizedPower)
     }
 
     func setTypingMode(showLetterKeys: Bool, hasFullAccess: Bool) {
@@ -454,7 +468,8 @@ final class NativeKeyboardTopBarView: UIView {
 
         cancelRecButton.backgroundColor = keyCapBg
         cancelRecButton.tintColor = .secondaryLabel
-        recTimeLabel.textColor = fg
+        waveformView.setBarColor(fg)
+        recTimeLabel.textColor = fg.withAlphaComponent(0.85)
         transcribingLabel.textColor = .secondaryLabel
         insertPillButton.backgroundColor = keyCapBg
         insertPillButton.setTitleColor(fg, for: .normal)
@@ -499,6 +514,8 @@ final class NativeVoicePadView: UIView {
     var onNextKeyboard: (() -> Void)?
 
     private let bigActionButton = UIButton(type: .system)
+    private let liveWaveform = NativeWaveformBarsView(barCount: 11, barWidth: 4.5, barSpacing: 5.0, maxHeight: 54.0)
+    private let waveformTapButton = UIButton(type: .custom)
     private let spinner = UIActivityIndicatorView(style: .large)
     private let bottomRow = UIStackView()
     private let abcButton = UIButton(type: .system)
@@ -532,6 +549,17 @@ final class NativeVoicePadView: UIView {
         bigActionButton.layer.cornerRadius = 43
         bigActionButton.addTarget(self, action: #selector(handleBigTap), for: .touchUpInside)
         addSubview(bigActionButton)
+
+        liveWaveform.translatesAutoresizingMaskIntoConstraints = false
+        liveWaveform.isHidden = true
+        liveWaveform.isUserInteractionEnabled = false
+        addSubview(liveWaveform)
+
+        waveformTapButton.translatesAutoresizingMaskIntoConstraints = false
+        waveformTapButton.isHidden = true
+        waveformTapButton.accessibilityLabel = "Arrêter la dictée"
+        waveformTapButton.addTarget(self, action: #selector(handleBigTap), for: .touchUpInside)
+        addSubview(waveformTapButton)
 
         spinner.translatesAutoresizingMaskIntoConstraints = false
         spinner.isHidden = true
@@ -571,6 +599,15 @@ final class NativeVoicePadView: UIView {
             bigActionButton.widthAnchor.constraint(equalToConstant: 86),
             bigActionButton.heightAnchor.constraint(equalToConstant: 86),
 
+            liveWaveform.centerXAnchor.constraint(equalTo: bigActionButton.centerXAnchor),
+            liveWaveform.centerYAnchor.constraint(equalTo: bigActionButton.centerYAnchor),
+            liveWaveform.heightAnchor.constraint(equalToConstant: 56),
+
+            waveformTapButton.centerXAnchor.constraint(equalTo: bigActionButton.centerXAnchor),
+            waveformTapButton.centerYAnchor.constraint(equalTo: bigActionButton.centerYAnchor),
+            waveformTapButton.widthAnchor.constraint(equalToConstant: 160),
+            waveformTapButton.heightAnchor.constraint(equalToConstant: 76),
+
             spinner.centerXAnchor.constraint(equalTo: bigActionButton.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: bigActionButton.centerYAnchor),
 
@@ -586,9 +623,16 @@ final class NativeVoicePadView: UIView {
     }
 
     func update(mode: KeyboardDictationMode, needsGlobe: Bool, hasFullAccess: Bool) {
+        let enteringRecording = (mode == .recording && currentMode != .recording)
         currentMode = mode
         globeButton.isHidden = !needsGlobe
-        bigActionButton.isHidden = (mode == .transcribing) || !hasFullAccess
+        let showLiveWave = (mode == .recording) && hasFullAccess
+        bigActionButton.isHidden = (mode != .idle) || !hasFullAccess
+        liveWaveform.isHidden = !showLiveWave
+        waveformTapButton.isHidden = !showLiveWave
+        if enteringRecording || !showLiveWave {
+            liveWaveform.reset()
+        }
         spinner.isHidden = mode != .transcribing
         if mode == .transcribing {
             spinner.startAnimating()
@@ -598,6 +642,11 @@ final class NativeVoicePadView: UIView {
         applyTheme()
     }
 
+    func pushAudioLevel(_ normalizedPower: Float) {
+        guard currentMode == .recording else { return }
+        liveWaveform.pushLevel(normalizedPower)
+    }
+
     private func applyTheme() {
         let isDark = traitCollection.userInterfaceStyle == .dark
         let weight: UIFont.Weight = traitCollection.legibilityWeight == .bold ? .semibold : .medium
@@ -605,6 +654,8 @@ final class NativeVoicePadView: UIView {
         let keyCapBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
         let specialBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 0.92)
         let fg: UIColor = isDark ? .white : .black
+
+        liveWaveform.setBarColor(fg)
 
         if currentMode == .recording {
             bigActionButton.backgroundColor = .systemRed
@@ -645,6 +696,8 @@ final class NativeVoicePadView: UIView {
     }
 
     @objc private func handleBigTap() {
+        liveWaveform.setBarColor(fg)
+
         if currentMode == .recording {
             onStopDictation?()
         } else {
@@ -657,4 +710,89 @@ final class NativeVoicePadView: UIView {
     @objc private func handleSpaceTap() { onSpaceTap?() }
     @objc private func handleBackspaceTap() { onBackspaceTap?() }
     @objc private func handleReturnTap() { onReturnTap?() }
+}
+
+/// Pure UIKit scrolling multi-bar live voice waveform (zero SwiftUI overhead).
+/// Mirrors TalkFlowMac's floating HUD waveform so the iPhone keyboard reacts dynamically to speech.
+final class NativeWaveformBarsView: UIView {
+    private let barCount: Int
+    private let barWidth: CGFloat
+    private let barSpacing: CGFloat
+    private let maxBarHeight: CGFloat
+    private let minBarHeight: CGFloat
+    private var barViews: [UIView] = []
+    private var levels: [CGFloat]
+
+    init(barCount: Int, barWidth: CGFloat, barSpacing: CGFloat, maxHeight: CGFloat) {
+        self.barCount = max(3, barCount)
+        self.barWidth = barWidth
+        self.barSpacing = barSpacing
+        self.maxBarHeight = maxHeight
+        self.minBarHeight = max(4.0, maxHeight * 0.17)
+        self.levels = Array(repeating: 0.08, count: max(3, barCount))
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+
+        for _ in 0..<self.barCount {
+            let bar = UIView()
+            bar.backgroundColor = .label
+            bar.layer.cornerRadius = barWidth / 2.0
+            bar.layer.cornerCurve = .continuous
+            addSubview(bar)
+            barViews.append(bar)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let width = CGFloat(barCount) * barWidth + CGFloat(max(0, barCount - 1)) * barSpacing
+        return CGSize(width: width, height: maxBarHeight)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyBarFrames()
+    }
+
+    func setBarColor(_ color: UIColor) {
+        for bar in barViews {
+            bar.backgroundColor = color
+        }
+    }
+
+    func reset() {
+        levels = Array(repeating: 0.08, count: barCount)
+        applyBarFrames()
+    }
+
+    func pushLevel(_ normalizedPower: Float) {
+        let clamped = CGFloat(max(0.08, min(1.0, normalizedPower)))
+        levels.removeFirst()
+        levels.append(clamped)
+        UIView.animate(withDuration: 0.08, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+            self.applyBarFrames()
+        }
+    }
+
+    private func applyBarFrames() {
+        let totalW = CGFloat(barCount) * barWidth + CGFloat(max(0, barCount - 1)) * barSpacing
+        let startX = (bounds.width - totalW) / 2.0
+        let midY = bounds.height / 2.0
+        let effectiveMax = min(maxBarHeight, bounds.height > 0 ? bounds.height : maxBarHeight)
+
+        for (index, bar) in barViews.enumerated() {
+            let level = index < levels.count ? levels[index] : 0.08
+            // Subtle center-weighted envelope so waveform curves naturally like Apple / Wispr Flow
+            let centerDist = abs(CGFloat(index) - CGFloat(barCount - 1) / 2.0) / max(1.0, CGFloat(barCount - 1) / 2.0)
+            let envelope = 1.0 - 0.25 * centerDist
+            let h = max(minBarHeight, min(effectiveMax, minBarHeight + (effectiveMax - minBarHeight) * level * envelope))
+            let x = startX + CGFloat(index) * (barWidth + barSpacing)
+            bar.frame = CGRect(x: x, y: midY - h / 2.0, width: barWidth, height: h)
+        }
+    }
 }
