@@ -36,7 +36,7 @@ final class WebAudioCapture: NSObject {
         webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: configuration)
         super.init()
 
-        configuration.userContentController.add(WeakCaptureMessageHandler(self), name: "capture")
+        webView.configuration.userContentController.add(WeakCaptureMessageHandler(self), name: "capture")
         webView.uiDelegate = self
         webView.navigationDelegate = self
         webView.alpha = 0.01
@@ -240,16 +240,18 @@ final class WebAudioCapture: NSObject {
 }
 
 extension WebAudioCapture: WKUIDelegate, WKNavigationDelegate {
+    @objc(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:)
     func webView(
         _ webView: WKWebView,
         requestMediaCapturePermissionFor origin: WKSecurityOrigin,
         initiatedByFrame frame: WKFrameInfo,
         type: WKMediaCaptureType,
-        decisionHandler: @escaping (WKPermissionDecision) -> Void
+        decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
     ) {
         decisionHandler(type == .microphone ? .grant : .deny)
     }
 
+    @objc
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isReady = false
         let wasCapturing = isCapturing
