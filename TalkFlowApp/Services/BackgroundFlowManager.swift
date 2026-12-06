@@ -49,4 +49,10 @@ final class FlowSessionBridgeHandler: FlowSessionRequestHandling, @unchecked Sen
             return FlowActionResponse(ok: true)
         }
     }
+
+    func handleConfig() async -> SharedKeyboardTranscriptionConfig? {
+        await MainActor.run {
+            viewModel?.currentKeyboardConfig()
+        }
+    }
 }

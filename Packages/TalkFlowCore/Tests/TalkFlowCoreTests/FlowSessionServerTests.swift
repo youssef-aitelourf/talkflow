@@ -29,6 +29,15 @@ private actor MockFlowHandler: FlowSessionRequestHandling {
         status = .idle
         return FlowActionResponse(ok: true)
     }
+
+    func handleConfig() async -> SharedKeyboardTranscriptionConfig? {
+        SharedKeyboardTranscriptionConfig(
+            provider: .googleAIStudio,
+            model: "gemini-3.8-flash",
+            apiKey: "test-key",
+            systemPrompt: "Clean prompt"
+        )
+    }
 }
 
 @Suite(.serialized)
@@ -70,6 +79,11 @@ struct FlowSessionServerTests {
 
         let cancelResp = try #require(await client.cancelRecording())
         #expect(cancelResp.ok)
+
+        let cfg = try #require(await client.fetchConfig(timeout: 2.0))
+        #expect(cfg.provider == .googleAIStudio)
+        #expect(cfg.model == "gemini-3.8-flash")
+        #expect(cfg.apiKey == "test-key")
     }
 
     @Test("WAVEncoder produces valid 44-byte RIFF/WAVE header for 16kHz mono PCM")

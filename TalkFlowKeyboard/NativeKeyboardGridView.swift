@@ -169,13 +169,8 @@ final class NativeKeyboardGridView: UIView {
             case .character(let base):
                 if page == .letters {
                     let display = KeyboardLayoutEngine.displayCharacter(base, shift: shift)
-                    let fontSize = shift.isUppercased ? style.uppercaseFontSize : style.lowercaseFontSize
-                    key.updateLabel(
-                        text: display,
-                        fontSize: fontSize,
-                        weight: style.letterWeight,
-                        fgColor: style.fgColor
-                    )
+                    let font = shift.isUppercased ? style.uppercaseFont : style.lowercaseFont
+                    key.updateLabel(text: display, font: font, fgColor: style.fgColor)
                     key.accessibilityLabel = display
                 }
             case .shift:
@@ -200,11 +195,11 @@ final class NativeKeyboardGridView: UIView {
                 let display = page == .letters
                     ? KeyboardLayoutEngine.displayCharacter(base, shift: shift)
                     : base
-                let fontSize = (page == .letters && !shift.isUppercased)
-                    ? style.lowercaseFontSize
-                    : style.uppercaseFontSize
+                let font = (page == .letters && !shift.isUppercased)
+                    ? style.lowercaseFont
+                    : style.uppercaseFont
                 key.setColors(normal: style.keyCapColor, highlighted: style.highlightColor)
-                key.updateLabel(text: display, fontSize: fontSize, weight: style.letterWeight, fgColor: style.fgColor)
+                key.updateLabel(text: display, font: font, fgColor: style.fgColor)
                 key.accessibilityLabel = display
                 key.accessibilityIdentifier = "key_\(base)"
                 key.accessibilityTraits = .keyboardKey
@@ -215,14 +210,14 @@ final class NativeKeyboardGridView: UIView {
             case .symbolSubpage:
                 let title = page == .numbers ? "#+=" : "123"
                 key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
-                key.updateLabel(text: title, fontSize: style.specialFontSize - 1, weight: style.specialWeight, fgColor: style.fgColor)
+                key.updateLabel(text: title, font: style.spaceFont, fgColor: style.fgColor)
                 key.accessibilityLabel = page == .numbers ? "Symboles supplémentaires" : "Chiffres"
                 key.accessibilityIdentifier = "key_subpage"
                 key.accessibilityTraits = .button
 
             case .backspace:
                 key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
-                key.updateSymbol(name: "delete.left", pointSize: style.specialFontSize + 2, weight: style.specialSymbolWeight, fgColor: style.fgColor)
+                key.updateSymbol(name: "delete.left", config: style.symbolConfig, fgColor: style.fgColor)
                 key.accessibilityLabel = "Supprimer"
                 key.accessibilityIdentifier = "key_backspace"
                 key.accessibilityTraits = .button
@@ -230,14 +225,14 @@ final class NativeKeyboardGridView: UIView {
             case .pageToggle:
                 let title = page == .letters ? "123" : "ABC"
                 key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
-                key.updateLabel(text: title, fontSize: style.specialFontSize, weight: style.specialWeight, fgColor: style.fgColor)
+                key.updateLabel(text: title, font: style.specialFont, fgColor: style.fgColor)
                 key.accessibilityLabel = page == .letters ? "Chiffres et symboles" : "Lettres"
                 key.accessibilityIdentifier = "key_123"
                 key.accessibilityTraits = .button
 
             case .globe:
                 key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
-                key.updateSymbol(name: "globe", pointSize: style.specialFontSize + 2, weight: style.specialSymbolWeight, fgColor: style.fgColor)
+                key.updateSymbol(name: "globe", config: style.symbolConfig, fgColor: style.fgColor)
                 key.accessibilityLabel = "Changer de clavier"
                 key.accessibilityIdentifier = "key_globe"
                 key.accessibilityTraits = .button
@@ -246,8 +241,7 @@ final class NativeKeyboardGridView: UIView {
                 key.setColors(normal: style.keyCapColor, highlighted: style.highlightColor)
                 key.updateLabel(
                     text: "TalkFlow",
-                    fontSize: style.specialFontSize - 0.5,
-                    weight: style.specialWeight,
+                    font: style.spaceFont,
                     fgColor: style.fgColor.withAlphaComponent(style.isDark ? 0.85 : 0.72)
                 )
                 key.accessibilityLabel = "Espace"
@@ -256,7 +250,7 @@ final class NativeKeyboardGridView: UIView {
 
             case .returnKey:
                 key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
-                key.updateSymbol(name: "return", pointSize: style.specialFontSize + 2, weight: style.specialSymbolWeight, fgColor: style.fgColor)
+                key.updateSymbol(name: "return", config: style.symbolConfig, fgColor: style.fgColor)
                 key.accessibilityLabel = "Retour"
                 key.accessibilityIdentifier = "key_return"
                 key.accessibilityTraits = .button
@@ -278,7 +272,7 @@ final class NativeKeyboardGridView: UIView {
         let bg = shift.isUppercased ? style.activeShiftColor : style.specialColor
         let fg = (shift.isUppercased && !style.isDark) ? UIColor.black : style.fgColor
         key.setColors(normal: bg, highlighted: style.highlightColor)
-        key.updateSymbol(name: iconName, pointSize: style.specialFontSize + 2, weight: style.specialSymbolWeight, fgColor: fg)
+        key.updateSymbol(name: iconName, config: style.symbolConfig, fgColor: fg)
         key.accessibilityLabel = label
         key.accessibilityIdentifier = "key_shift"
         var traits: UIAccessibilityTraits = .button
@@ -503,12 +497,11 @@ final class NativeKeyboardGridView: UIView {
 
     private struct VisualStyle {
         let isDark: Bool
-        let uppercaseFontSize: CGFloat
-        let lowercaseFontSize: CGFloat
-        let specialFontSize: CGFloat
-        let letterWeight: UIFont.Weight
-        let specialWeight: UIFont.Weight
-        let specialSymbolWeight: UIImage.SymbolWeight
+        let uppercaseFont: UIFont
+        let lowercaseFont: UIFont
+        let specialFont: UIFont
+        let spaceFont: UIFont
+        let symbolConfig: UIImage.SymbolConfiguration
         let keyCapColor: UIColor
         let specialColor: UIColor
         let activeShiftColor: UIColor
@@ -530,6 +523,10 @@ final class NativeKeyboardGridView: UIView {
         let lower = min(max(titleMetrics.scaledValue(for: 24.0, compatibleWith: traitCollection), 22), 28)
         let special = min(max(bodyMetrics.scaledValue(for: 16.0, compatibleWith: traitCollection), 15), 19)
 
+        let letterWeight: UIFont.Weight = isBold ? .semibold : .regular
+        let specialWeight: UIFont.Weight = isBold ? .semibold : .medium
+        let symWeight: UIImage.SymbolWeight = isBold ? .semibold : .medium
+
         let keyCap: UIColor = isDark
             ? UIColor(white: 1.0, alpha: highContrast ? 0.26 : 0.175)
             : UIColor(white: 1.0, alpha: 0.96)
@@ -542,19 +539,19 @@ final class NativeKeyboardGridView: UIView {
 
         return VisualStyle(
             isDark: isDark,
-            uppercaseFontSize: upper,
-            lowercaseFontSize: lower,
-            specialFontSize: special,
-            letterWeight: isBold ? .semibold : .regular,
-            specialWeight: isBold ? .semibold : .medium,
-            specialSymbolWeight: isBold ? .semibold : .medium,
+            uppercaseFont: UIFont.systemFont(ofSize: upper, weight: letterWeight),
+            lowercaseFont: UIFont.systemFont(ofSize: lower, weight: letterWeight),
+            specialFont: UIFont.systemFont(ofSize: special, weight: specialWeight),
+            spaceFont: UIFont.systemFont(ofSize: special - 0.5, weight: specialWeight),
+            symbolConfig: UIImage.SymbolConfiguration(pointSize: special + 2, weight: symWeight),
             keyCapColor: keyCap,
             specialColor: specialBg,
             activeShiftColor: activeShift,
             highlightColor: highlight,
             fgColor: fg,
             shadowColor: .black,
-            shadowOpacity: isDark ? 0.18 : 0.24,
+            // Zero drop shadow in Dark Mode (matches iOS 27 Liquid Glass & eliminates 30 offscreen GPU shadow passes/frame!)
+            shadowOpacity: isDark ? 0.0 : 0.22,
             borderColor: highContrast ? fg.withAlphaComponent(0.35) : nil
         )
     }
@@ -569,6 +566,17 @@ final class KeyCapView: UIView {
     private var normalBg: UIColor = .darkGray
     private var highlightedBg: UIColor = .gray
     private var isKeyHighlighted = false
+    private var unhighlightTask: Task<Void, Never>?
+    private var highlightBeganAt: CFTimeInterval = 0
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if layer.shadowOpacity > 0 && bounds.width > 0 && bounds.height > 0 {
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        } else if layer.shadowPath != nil {
+            layer.shadowPath = nil
+        }
+    }
 
     init(action: NativeKeyAction) {
         self.action = action
@@ -628,28 +636,56 @@ final class KeyCapView: UIView {
     }
 
     func setHighlighted(_ highlighted: Bool) {
-        guard isKeyHighlighted != highlighted else { return }
-        isKeyHighlighted = highlighted
+        if highlighted {
+            unhighlightTask?.cancel()
+            unhighlightTask = nil
+            highlightBeganAt = CACurrentMediaTime()
+            guard !isKeyHighlighted else { return }
+            isKeyHighlighted = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            backgroundColor = highlightedBg
+            CATransaction.commit()
+        } else {
+            guard isKeyHighlighted else { return }
+            let elapsed = CACurrentMediaTime() - highlightBeganAt
+            let remainingMs = Int(max(0, 0.055 - elapsed) * 1000)
+            if remainingMs >= 5 {
+                unhighlightTask?.cancel()
+                unhighlightTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(remainingMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.applyUnhighlight()
+                }
+            } else {
+                applyUnhighlight()
+            }
+        }
+    }
+
+    private func applyUnhighlight() {
+        isKeyHighlighted = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        backgroundColor = highlighted ? highlightedBg : normalBg
+        backgroundColor = normalBg
         CATransaction.commit()
     }
 
-    func updateLabel(text: String, fontSize: CGFloat, weight: UIFont.Weight, fgColor: UIColor) {
+    func updateLabel(text: String, font: UIFont, fgColor: UIColor) {
         if label.isHidden { label.isHidden = false }
         if !imageView.isHidden { imageView.isHidden = true }
         if label.text != text {
             label.text = text
         }
-        label.font = UIFont.systemFont(ofSize: fontSize, weight: weight)
+        if label.font !== font {
+            label.font = font
+        }
         label.textColor = fgColor
     }
 
-    func updateSymbol(name: String, pointSize: CGFloat, weight: UIImage.SymbolWeight, fgColor: UIColor) {
+    func updateSymbol(name: String, config: UIImage.SymbolConfiguration, fgColor: UIColor) {
         if !label.isHidden { label.isHidden = true }
         if imageView.isHidden { imageView.isHidden = false }
-        let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
         imageView.image = UIImage(systemName: name, withConfiguration: config)
         imageView.tintColor = fgColor
     }

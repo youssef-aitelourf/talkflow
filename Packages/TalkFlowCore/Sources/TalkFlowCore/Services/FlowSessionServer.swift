@@ -43,6 +43,11 @@ public protocol FlowSessionRequestHandling: Sendable {
     func handleStart(style: DictationStyle?) async -> FlowActionResponse
     func handleStop() async -> FlowActionResponse
     func handleCancel() async -> FlowActionResponse
+    func handleConfig() async -> SharedKeyboardTranscriptionConfig?
+}
+
+public extension FlowSessionRequestHandling {
+    func handleConfig() async -> SharedKeyboardTranscriptionConfig? { nil }
 }
 
 /// Lightweight loopback-only HTTP server (127.0.0.1) allowing TalkFlowKeyboard
@@ -146,6 +151,13 @@ public final class FlowSessionServer: @unchecked Sendable {
             let resp = await handler.handleHealth()
             return (200, (try? encoder.encode(resp)) ?? Data("{}".utf8))
 
+        case ("GET", "/config"):
+            if let cfg = await handler.handleConfig(), let data = try? encoder.encode(cfg) {
+                return (200, data)
+            }
+            let err = FlowActionResponse(ok: false, error: "Config unavailable")
+            return (404, (try? encoder.encode(err)) ?? Data("{}".utf8))
+
         case ("POST", "/start"):
             let styleParam = components?.queryItems?.first(where: { $0.name == "style" })?.value
             let style = styleParam.flatMap(DictationStyle.init(rawValue:))
@@ -204,6 +216,21 @@ public struct FlowSessionClient: Sendable {
               let http = resp as? HTTPURLResponse,
               http.statusCode == 200,
               let decoded = try? JSONDecoder().decode(FlowHealthResponse.self, from: data)
+        else {
+            return nil
+        }
+        return decoded
+    }
+
+    public func fetchConfig(timeout: TimeInterval = 0.5) async -> SharedKeyboardTranscriptionConfig? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/config") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = timeout
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: data)
         else {
             return nil
         }

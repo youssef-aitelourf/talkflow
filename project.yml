@@ -31,6 +31,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
+        ALTAppGroups:
+          - group.com.youssef.talkflow
         NSMicrophoneUsageDescription: TalkFlow utilise le microphone pour enregistrer ta dictée vocale et la transcrire en texte nettoyé.
         UIBackgroundModes:
           - audio
@@ -81,6 +83,9 @@ targets:
         CFBundleDisplayName: TalkFlow
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ALTAppGroups:
+          - group.com.youssef.talkflow
+        NSMicrophoneUsageDescription: Le clavier TalkFlow utilise le microphone pour enregistrer ta dictée directement sur place sans quitter ton application.
         LSApplicationQueriesSchemes:
           - talkflow
         NSAppTransportSecurity:

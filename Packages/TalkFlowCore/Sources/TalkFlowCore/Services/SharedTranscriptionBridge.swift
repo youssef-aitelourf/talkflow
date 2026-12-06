@@ -1,5 +1,31 @@
 import Foundation
 
+public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
+    public let provider: TranscriptionProvider
+    public let model: String
+    public let apiKey: String
+    public let systemPrompt: String
+    public let updatedAt: Date
+
+    public init(
+        provider: TranscriptionProvider,
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        updatedAt: Date = Date()
+    ) {
+        self.provider = provider
+        self.model = model
+        self.apiKey = apiKey
+        self.systemPrompt = systemPrompt
+        self.updatedAt = updatedAt
+    }
+
+    public var isUsable: Bool {
+        !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 public struct SharedDictationPayload: Codable, Equatable, Sendable {
     public let id: UUID
     public let text: String
@@ -36,6 +62,7 @@ public final class SharedTranscriptionBridge {
     private static let preferredStyleKey = "talkflow.bridge.preferredStyle.v1"
     private static let preferredLayoutKey = "talkflow.bridge.preferredLayout.v1"
     private static let keyboardHapticsKey = "talkflow.bridge.keyboardHaptics.v1"
+    private static let keyboardConfigKey = "talkflow.bridge.keyboardConfig.v1"
 
     public let appGroupID: String?
     private let defaults: UserDefaults?
@@ -124,6 +151,23 @@ public final class SharedTranscriptionBridge {
             return nil
         }
         return defaults.bool(forKey: Self.keyboardHapticsKey)
+    }
+
+    public func saveKeyboardConfig(_ config: SharedKeyboardTranscriptionConfig) {
+        guard let defaults, let data = try? JSONEncoder().encode(config) else {
+            return
+        }
+        defaults.set(data, forKey: Self.keyboardConfigKey)
+    }
+
+    public func readKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
+        guard let defaults,
+              let data = defaults.data(forKey: Self.keyboardConfigKey),
+              let config = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: data)
+        else {
+            return nil
+        }
+        return config
     }
 
     public static func discoverAppGroupID(bundle: Bundle = .main) -> String? {

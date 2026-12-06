@@ -28,6 +28,7 @@ final class DictationViewModel {
             sharedBridge.savePreferredStyle(settings.style)
             sharedBridge.savePreferredLayout(settings.keyboardLayout)
             sharedBridge.saveKeyboardHapticsEnabled(settings.keyboardHapticsEnabled)
+            syncKeyboardTranscriptionConfig()
             if oldValue.provider != settings.provider {
                 refreshSetupStatus()
             }
@@ -89,20 +90,43 @@ final class DictationViewModel {
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         evaluateInitialOnboarding()
+        syncKeyboardTranscriptionConfig()
+    }
+
+    func currentKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
+        let provider = settings.provider
+        let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return SharedKeyboardTranscriptionConfig(
+            provider: provider,
+            model: settings.activeModel,
+            apiKey: apiKey,
+            systemPrompt: settings.effectiveSystemPrompt
+        )
+    }
+
+    func syncKeyboardTranscriptionConfig() {
+        if let config = currentKeyboardConfig() {
+            sharedBridge.saveKeyboardConfig(config)
+        }
     }
 
     func activateBackgroundBridge() {
-        guard settings.backgroundSessionDuration.keepsSessionWarm else {
-            if state != .recording {
-                deactivateBackgroundBridge()
-            }
-            return
-        }
+        syncKeyboardTranscriptionConfig()
         if flowServer == nil {
             let handler = FlowSessionBridgeHandler(viewModel: self)
             let server = FlowSessionServer(handler: handler)
             try? server.start()
             flowServer = server
+        }
+        guard settings.backgroundSessionDuration.keepsSessionWarm else {
+            if state != .recording {
+                audioRecorder.shutdownBackgroundEngine()
+                isBackgroundSessionActive = false
+            }
+            return
         }
         let engineReady = audioRecorder.ensureBackgroundEngineWarm()
         isBackgroundSessionActive = flowServer?.isRunning == true && engineReady
@@ -598,6 +622,7 @@ final class DictationViewModel {
     func saveAPIKey(_ value: String, for provider: TranscriptionProvider) throws {
         try secretStore.saveSecret(value, for: provider.keychainAccount)
         refreshSetupStatus()
+        syncKeyboardTranscriptionConfig()
         connectionTestState = .idle
         errorMessage = nil
     }
