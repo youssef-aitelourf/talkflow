@@ -86,15 +86,100 @@ private final class PCMCaptureBox: @unchecked Sendable {
     }
 }
 
+/// Strictly `nonisolated` CoreAudio tap installer.
+///
+/// CRITICAL (Swift 6): `AVAudioInputNode.installTap` invokes its block on CoreAudio's real-time
+/// audio thread (`AURemoteIO`), NOT the MainActor. Creating the tap closure inside a `@MainActor`
+/// method causes Swift 6 to inject `_dispatch_assert_queue_main` into the Obj-C block and crash
+/// immediately with `SIGTRAP` on real iOS devices. Keeping tap installation in this `nonisolated`
+/// type guarantees zero MainActor executor assertions on the audio thread.
+private enum NonIsolatedAudioTap {
+    nonisolated static func install(on inputNode: AVAudioInputNode, box: PCMCaptureBox) -> Bool {
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: true
+        ) else {
+            return false
+        }
+
+        // Cache converter per-input-format on the audio thread so hardware route changes never mismatch.
+        final class ConverterHolder: @unchecked Sendable {
+            var sourceFormat: AVAudioFormat?
+            var converter: AVAudioConverter?
+        }
+        let holder = ConverterHolder()
+
+        inputNode.removeTap(onBus: 0)
+        // `format: nil` safely matches the node's actual hardware bus format (including iPhone 17 Pro multi-mic).
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
+            guard box.isCapturing else { return }
+            let bufFormat = buffer.format
+            guard bufFormat.sampleRate > 0, bufFormat.channelCount > 0, buffer.frameLength > 0 else {
+                return
+            }
+
+            if holder.sourceFormat != bufFormat || holder.converter == nil {
+                holder.sourceFormat = bufFormat
+                holder.converter = AVAudioConverter(from: bufFormat, to: targetFormat)
+            }
+            guard let converter = holder.converter else { return }
+
+            let power = computeNormalizedPower(buffer: buffer)
+            let ratio = 16_000.0 / bufFormat.sampleRate
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+                return
+            }
+
+            var provided = false
+            var convError: NSError?
+            let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
+                if provided {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                provided = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+
+            if status != .error, outBuffer.frameLength > 0, let int16Ptr = outBuffer.int16ChannelData?[0] {
+                let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
+                box.append(
+                    pcmBytes: UnsafeRawBufferPointer(start: int16Ptr, count: byteCount),
+                    normalizedPower: power
+                )
+            }
+        }
+        return true
+    }
+
+    private static func computeNormalizedPower(buffer: AVAudioPCMBuffer) -> Float {
+        guard let floatData = buffer.floatChannelData?[0], buffer.frameLength > 0 else {
+            return 0
+        }
+        let count = Int(buffer.frameLength)
+        var sumSq: Float = 0
+        let stride = max(1, count / 256)
+        var samples = 0
+        var i = 0
+        while i < count {
+            let s = floatData[i]
+            sumSq += s * s
+            samples += 1
+            i += stride
+        }
+        let rms = sqrt(sumSq / Float(max(1, samples)))
+        let db = 20 * log10(max(rms, 1e-6))
+        let clamped = max(-55.0, min(0.0, db))
+        return (clamped + 55.0) / 55.0
+    }
+}
+
 /// Single unified `AVAudioEngine` capture service used for BOTH foreground in-app dictation
 /// and **in-place background keyboard dictation** (zero app switch after the 1st launch, just like Wispr Flow).
-///
-/// Key iOS Audio Session choices:
-/// - Category `.playAndRecord` with `[.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]`
-///   (intentionally WITHOUT `.allowBluetooth` HFP so AirPods stay in full Hi-Fi A2DP stereo!).
-/// - Once started in foreground, the `AVAudioEngine` input tap remains warm (discarding samples
-///   in ~50 ns while idle). Starting a dictation from the keyboard simply flips `isCapturing = true`
-///   with 0 ms latency — completely eliminating iOS's `CannotStartRecording` background error.
 @MainActor
 @Observable
 final class AudioRecorderService: NSObject {
@@ -134,8 +219,6 @@ final class AudioRecorderService: NSObject {
         }
     }
 
-    /// Warms up the single Hi-Fi `.playAndRecord` `AVAudioEngine` in foreground so subsequent
-    /// keyboard dictations run 100% in-place in the background without ever leaving the user's app.
     @discardableResult
     func ensureBackgroundEngineWarm() -> Bool {
         guard AVAudioApplication.shared.recordPermission == .granted else {
@@ -166,48 +249,9 @@ final class AudioRecorderService: NSObject {
             return false
         }
 
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: true
-        ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+        guard NonIsolatedAudioTap.install(on: inputNode, box: captureBox) else {
             isEngineWarm = false
             return false
-        }
-
-        let box = captureBox
-        let ratio = 16_000.0 / inputFormat.sampleRate
-
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { buffer, _ in
-            guard box.isCapturing else { return }
-
-            let power = Self.computeNormalizedPower(buffer: buffer)
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
-                return
-            }
-
-            var provided = false
-            var convError: NSError?
-            let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
-                if provided {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                provided = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-
-            if status != .error, outBuffer.frameLength > 0, let int16Ptr = outBuffer.int16ChannelData?[0] {
-                let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
-                box.append(
-                    pcmBytes: UnsafeRawBufferPointer(start: int16Ptr, count: byteCount),
-                    normalizedPower: power
-                )
-            }
         }
 
         do {
@@ -347,26 +391,5 @@ final class AudioRecorderService: NSObject {
                 try? await Task.sleep(for: .milliseconds(80))
             }
         }
-    }
-
-    private nonisolated static func computeNormalizedPower(buffer: AVAudioPCMBuffer) -> Float {
-        guard let floatData = buffer.floatChannelData?[0], buffer.frameLength > 0 else {
-            return 0
-        }
-        let count = Int(buffer.frameLength)
-        var sumSq: Float = 0
-        let stride = max(1, count / 256)
-        var samples = 0
-        var i = 0
-        while i < count {
-            let s = floatData[i]
-            sumSq += s * s
-            samples += 1
-            i += stride
-        }
-        let rms = sqrt(sumSq / Float(max(1, samples)))
-        let db = 20 * log10(max(rms, 1e-6))
-        let clamped = max(-55.0, min(0.0, db))
-        return (clamped + 55.0) / 55.0
     }
 }

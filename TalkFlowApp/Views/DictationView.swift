@@ -74,6 +74,9 @@ struct DictationView: View {
             .sheet(isPresented: $viewModel.showOnboardingSheet) {
                 OnboardingView(viewModel: viewModel)
             }
+            .task {
+                viewModel.activateBackgroundBridge()
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     viewModel.refreshSetupStatus()

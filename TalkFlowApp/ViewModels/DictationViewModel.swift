@@ -83,7 +83,6 @@ final class DictationViewModel {
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         evaluateInitialOnboarding()
-        activateBackgroundBridge()
     }
 
     func activateBackgroundBridge() {
