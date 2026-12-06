@@ -57,6 +57,18 @@ private final class SpellCheckerEngine {
         let (prefix, stem) = KeyboardLayoutEngine.splitFrenchElision(word) ?? ("", word)
         let nsRange = NSRange(location: 0, length: stem.utf16.count)
 
+        // Always collect Apple's completions FIRST for partial words (e.g. "bonj" -> "bonjour")
+        // so spelling guesses never crowd out word completions!
+        for lang in languages {
+            if let completions = checker.completions(forPartialWordRange: nsRange, in: stem, language: lang) {
+                for completion in completions.prefix(3) {
+                    alternatives.append(prefix + Self.matchCasing(of: completion, to: stem))
+                }
+            }
+            if alternatives.count >= 4 { break }
+        }
+
+        // Also include spelling guesses across both FR & EN for typos
         for lang in languages {
             let misspelled = checker.rangeOfMisspelledWord(
                 in: stem,
@@ -67,22 +79,11 @@ private final class SpellCheckerEngine {
             )
             if misspelled.location != NSNotFound,
                let guesses = checker.guesses(forWordRange: misspelled, in: stem, language: lang) {
-                for guess in guesses.prefix(4) {
+                for guess in guesses.prefix(3) {
                     alternatives.append(prefix + Self.matchCasing(of: guess, to: stem))
                 }
             }
-            if alternatives.count >= 4 { break }
-        }
-
-        if alternatives.count < 4 {
-            for lang in languages {
-                if let completions = checker.completions(forPartialWordRange: nsRange, in: stem, language: lang) {
-                    for completion in completions.prefix(4) {
-                        alternatives.append(prefix + Self.matchCasing(of: completion, to: stem))
-                    }
-                }
-                if alternatives.count >= 4 { break }
-            }
+            if alternatives.count >= 7 { break }
         }
 
         let bar = KeyboardLayoutEngine.buildSuggestionBar(
@@ -175,6 +176,9 @@ private final class SpellCheckerEngine {
     }
 
     private func isWordValidInAnyLanguage(_ word: String, languages: [String], checker: UITextChecker) -> Bool {
+        if UITextChecker.hasLearnedWord(word) {
+            return true
+        }
         let nsRange = NSRange(location: 0, length: word.utf16.count)
         for lang in languages {
             let misspelled = checker.rangeOfMisspelledWord(
@@ -191,9 +195,15 @@ private final class SpellCheckerEngine {
         return false
     }
 
+    /// Ranks Apple `UITextChecker` guesses across both FR & EN dictionaries using Damerau-Levenshtein
+    /// edit distance (diacritic/apostrophe-aware), so English typos on AZERTY (e.g. "tomorow" -> "tomorrow")
+    /// beat unrelated French guesses while preserving primary-language preference on exact ties.
     private func bestGuess(for word: String, languages: [String], checker: UITextChecker) -> String? {
         let nsRange = NSRange(location: 0, length: word.utf16.count)
-        for lang in languages {
+        var bestCandidate: String?
+        var bestScore = Int.max
+
+        for (langIndex, lang) in languages.enumerated() {
             let misspelled = checker.rangeOfMisspelledWord(
                 in: word,
                 range: nsRange,
@@ -201,12 +211,23 @@ private final class SpellCheckerEngine {
                 wrap: false,
                 language: lang
             )
-            if misspelled.location != NSNotFound,
-               let guess = checker.guesses(forWordRange: misspelled, in: word, language: lang)?.first {
-                return guess
+            guard misspelled.location != NSNotFound,
+                  let guesses = checker.guesses(forWordRange: misspelled, in: word, language: lang) else {
+                continue
+            }
+            // Small +1 tie-breaker for secondary languages so primary language wins exact ties
+            let langPenalty = langIndex == 0 ? 0 : 1
+            for (rankIndex, guess) in guesses.prefix(4).enumerated() {
+                let dist = KeyboardLayoutEngine.correctionDistanceScore(typed: word, candidate: guess)
+                // Prefer top Apple-ranked guesses slightly when edit distance is equal
+                let totalScore = dist * 4 + langPenalty + (rankIndex == 0 ? 0 : 1)
+                if totalScore < bestScore {
+                    bestScore = totalScore
+                    bestCandidate = guess
+                }
             }
         }
-        return nil
+        return bestCandidate
     }
 
     private static func matchCasing(of suggestion: String, to typed: String) -> String {
@@ -246,10 +267,11 @@ final class KeyboardViewController: UIInputViewController {
     private var hasRemoteFlowSession = false
     private static let maxKeyboardRecordingSeconds = 180 // 3 min (~5.7 MB PCM, safe under Jetsam & 10 MB API cap)
 
-    // Native iPhone UILexicon (Contacts + Text Replacements) + TalkFlow personal dictionary
+    // Native iPhone UILexicon (Contacts + Text Replacements) + TalkFlow personal dictionary + learned words
     private var lexiconReplacements: [String: String] = [:]
     private var knownVocabulary: [String: String] = [:]
-    private var didRequestLexicon = false
+    private var lastLexiconLoadTime: CFTimeInterval = 0
+    private var learnedWordsList: [String] = []
 
     // Keyboard state
     private var layoutMode: KeyboardLayoutMode = .azerty
@@ -278,6 +300,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private static let showKeysStorageKey = "talkflow.keyboard.showLetterKeys.v1"
     private static let cachedConfigStorageKey = "talkflow.keyboard.cachedConfig.v1"
+    private static let learnedWordsStorageKey = "talkflow.keyboard.learnedWords.v1"
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -330,6 +353,7 @@ final class KeyboardViewController: UIInputViewController {
             gridView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
+        loadPersistedLearnedWords()
         loadSupplementaryLexiconIfNeeded()
         syncAutoCapitalization()
         syncViewsState()
@@ -339,6 +363,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         reloadSharedPreferences()
         cachedCheckerLanguages = resolveCheckerLanguages()
+        loadSupplementaryLexiconIfNeeded()
         impactGenerator.prepare()
         syncAutoCapitalization()
         syncViewsState()
@@ -476,22 +501,55 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Config Sync (App Group + Loopback + Local Cache)
 
+    private func loadPersistedLearnedWords() {
+        guard let saved = UserDefaults.standard.stringArray(forKey: Self.learnedWordsStorageKey) else { return }
+        learnedWordsList = saved
+        for word in saved {
+            let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            knownVocabulary[trimmed.lowercased()] = trimmed
+            ignoredWords.insert(trimmed.lowercased())
+        }
+    }
+
+    private func rememberUserWord(_ word: String) {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return }
+        let lower = trimmed.lowercased()
+        ignoredWords.insert(lower)
+        // Don't permanently suppress explicit iOS Text Replacement shortcuts across sessions
+        guard lexiconReplacements[lower] == nil else { return }
+        knownVocabulary[lower] = trimmed
+        UITextChecker.learnWord(trimmed)
+
+        learnedWordsList.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        learnedWordsList.append(trimmed)
+        if learnedWordsList.count > 500 {
+            learnedWordsList.removeFirst(learnedWordsList.count - 500)
+        }
+        UserDefaults.standard.set(learnedWordsList, forKey: Self.learnedWordsStorageKey)
+        spellChecker.releaseMemory()
+    }
+
     private func loadSupplementaryLexiconIfNeeded() {
-        guard !didRequestLexicon else { return }
-        didRequestLexicon = true
+        let now = CACurrentMediaTime()
+        guard lastLexiconLoadTime == 0 || (now - lastLexiconLoadTime) >= 60.0 else { return }
+        lastLexiconLoadTime = now
         Task { @MainActor [weak self] in
             guard let self else { return }
             let lexicon = await self.requestSupplementaryLexicon()
+            var refreshedReplacements: [String: String] = [:]
             for entry in lexicon.entries {
                 let input = entry.userInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 let doc = entry.documentText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !input.isEmpty else { continue }
                 if !doc.isEmpty && input.caseInsensitiveCompare(doc) != .orderedSame {
-                    self.lexiconReplacements[input.lowercased()] = doc
+                    refreshedReplacements[input.lowercased()] = doc
                 } else {
                     self.knownVocabulary[input.lowercased()] = doc.isEmpty ? input : doc
                 }
             }
+            self.lexiconReplacements = refreshedReplacements
             self.spellChecker.releaseMemory()
         }
     }
@@ -794,6 +852,22 @@ final class KeyboardViewController: UIInputViewController {
             }
             guard !Task.isCancelled, let self else { return }
             let context = self.textDocumentProxy.documentContextBeforeInput
+
+            // Check raw token first so Apple Text Replacements with symbols (e.g. "@@", ";;", "r/") work too
+            if let rawToken = KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: context),
+               let shortcutExpansion = self.lexiconReplacements[rawToken.lowercased()],
+               !ignored.contains(rawToken.lowercased()) {
+                let bar = KeyboardLayoutEngine.buildSuggestionBar(
+                    typedWord: rawToken,
+                    autoCorrection: shortcutExpansion,
+                    alternatives: [],
+                    ignoredWords: ignored
+                )
+                self.cachedAutoCorrectCheck = (word: rawToken, corrected: shortcutExpansion)
+                self.topBarView.setSuggestions(bar)
+                return
+            }
+
             guard let currentWord = KeyboardLayoutEngine.currentWordBeforeCursor(
                 contextBeforeInput: context
             ), currentWord.count >= 2 else {
@@ -818,6 +892,20 @@ final class KeyboardViewController: UIInputViewController {
     @discardableResult
     private func applyAutoCorrectionIfNeeded(suffix: String, context: String? = nil) -> Bool {
         let resolvedContext = context ?? textDocumentProxy.documentContextBeforeInput
+
+        // Priority 0: Apple Text Replacement shortcut on raw token (handles "@@", ";;", etc.)
+        if let rawToken = KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: resolvedContext),
+           let shortcutExpansion = lexiconReplacements[rawToken.lowercased()],
+           !ignoredWords.contains(rawToken.lowercased()) {
+            for _ in 0..<rawToken.count {
+                textDocumentProxy.deleteBackward()
+            }
+            textDocumentProxy.insertText(shortcutExpansion)
+            cachedAutoCorrectCheck = nil
+            lastAutoCorrection = (original: rawToken, corrected: shortcutExpansion, suffix: suffix)
+            return true
+        }
+
         guard let currentWord = KeyboardLayoutEngine.currentWordBeforeCursor(
             contextBeforeInput: resolvedContext
         ) else {
@@ -865,13 +953,19 @@ final class KeyboardViewController: UIInputViewController {
     private func applySuggestion(_ suggestion: KeyboardSuggestion) {
         lastLocalEditTime = CACurrentMediaTime()
         if suggestion.isKeepOriginal {
-            ignoredWords.insert(suggestion.replacementText.lowercased())
+            rememberUserWord(suggestion.replacementText)
             textDocumentProxy.insertText(" ")
         } else {
-            if let currentWord = KeyboardLayoutEngine.currentWordBeforeCursor(
-                contextBeforeInput: textDocumentProxy.documentContextBeforeInput
-            ) {
-                for _ in 0..<currentWord.count {
+            let context = textDocumentProxy.documentContextBeforeInput
+            let tokenToReplace: String?
+            if let raw = KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: context),
+               lexiconReplacements[raw.lowercased()] != nil {
+                tokenToReplace = raw
+            } else {
+                tokenToReplace = KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: context)
+            }
+            if let tokenToReplace {
+                for _ in 0..<tokenToReplace.count {
                     textDocumentProxy.deleteBackward()
                 }
             }
@@ -994,7 +1088,7 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.deleteBackward()
             }
             textDocumentProxy.insertText(pendingRevert.original)
-            ignoredWords.insert(pendingRevert.original.lowercased())
+            rememberUserWord(pendingRevert.original)
             lastAutoCorrection = nil
             syncAutoCapitalization()
             scheduleSuggestionUpdate(delayMs: 40)

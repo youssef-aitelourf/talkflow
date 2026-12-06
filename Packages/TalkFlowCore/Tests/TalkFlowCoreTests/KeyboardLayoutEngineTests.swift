@@ -114,6 +114,23 @@ struct KeyboardLayoutEngineTests {
         #expect(KeyboardLayoutEngine.frenchFastCorrection(for: "bonjour") == nil)
     }
 
+    @Test("Raw token extractor supports symbol Text Replacement shortcuts and bilingual distance ranks FR/EN accurately")
+    func rawTokensAndCorrectionDistance() {
+        #expect(KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: "Mon mail @@") == "@@")
+        #expect(KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: "Hello ") == nil)
+        #expect(KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: "r/") == "r/")
+
+        // Accent-only difference ("desole" -> "désolé") scores closer than a full substitution
+        let accentScore = KeyboardLayoutEngine.correctionDistanceScore(typed: "desole", candidate: "désolé")
+        let subScore = KeyboardLayoutEngine.correctionDistanceScore(typed: "desole", candidate: "devoir")
+        #expect(accentScore < subScore)
+
+        // English typo ("tomorow" -> "tomorrow") & transposition ("recieve" -> "receive") score 2
+        #expect(KeyboardLayoutEngine.correctionDistanceScore(typed: "tomorow", candidate: "tomorrow") == 2)
+        #expect(KeyboardLayoutEngine.correctionDistanceScore(typed: "recieve", candidate: "receive") == 2)
+        #expect(KeyboardLayoutEngine.correctionDistanceScore(typed: "cest", candidate: "c'est") == 1)
+    }
+
     @Test("Voice snippets and stats work cleanly")
     func snippetsAndStats() {
         let snippet = VoiceSnippet(trigger: "mon mail", expansion: "youssef@example.com")

@@ -363,6 +363,78 @@ public enum KeyboardLayoutEngine {
         return slots
     }
 
+    /// Extracts the contiguous non-whitespace token immediately before the cursor
+    /// (used for iOS `UILexicon` Text Replacement shortcuts that may contain symbols like `@@`, `;;`, `e/`).
+    public static func currentRawTokenBeforeCursor(contextBeforeInput: String?) -> String? {
+        guard let context = contextBeforeInput, !context.isEmpty else { return nil }
+        var chars: [Character] = []
+        for ch in context.reversed() {
+            if ch.isWhitespace || ch.isNewline {
+                break
+            }
+            chars.append(ch)
+            if chars.count >= 32 { break }
+        }
+        guard !chars.isEmpty else { return nil }
+        return String(chars.reversed())
+    }
+
+    /// Diacritic- and transposition-aware Damerau-Levenshtein distance score for ranking
+    /// bilingual FR/EN `UITextChecker` candidates (lower is closer):
+    /// - Identical letter: 0
+    /// - Accent-only difference (`e` vs `é`, `c` vs `ç`) or apostrophe insertion: 1
+    /// - Substitution / insertion / deletion / adjacent transposition: 2
+    public static func correctionDistanceScore(typed: String, candidate: String) -> Int {
+        let a = Array(typed.lowercased())
+        let b = Array(candidate.lowercased())
+        let m = a.count
+        let n = b.count
+        if m == 0 { return n * 2 }
+        if n == 0 { return m * 2 }
+
+        let aBase = a.map(baseLetter)
+        let bBase = b.map(baseLetter)
+
+        let stride = n + 1
+        var dp = [Int](repeating: 0, count: (m + 1) * stride)
+        for i in 1...m { dp[i * stride] = i * 2 }
+        for j in 1...n {
+            let insCost = (b[j - 1] == "'" || b[j - 1] == "\u{2019}") ? 1 : 2
+            dp[j] = dp[j - 1] + insCost
+        }
+
+        for i in 1...m {
+            for j in 1...n {
+                let subCost: Int
+                if a[i - 1] == b[j - 1] {
+                    subCost = 0
+                } else if aBase[i - 1] == bBase[j - 1] {
+                    subCost = 1
+                } else {
+                    subCost = 2
+                }
+                let delCost = 2
+                let insCost = (b[j - 1] == "'" || b[j - 1] == "\u{2019}") ? 1 : 2
+
+                var best = min(
+                    dp[(i - 1) * stride + j] + delCost,
+                    dp[i * stride + (j - 1)] + insCost,
+                    dp[(i - 1) * stride + (j - 1)] + subCost
+                )
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    best = min(best, dp[(i - 2) * stride + (j - 2)] + 2)
+                }
+                dp[i * stride + j] = best
+            }
+        }
+        return dp[m * stride + n]
+    }
+
+    private static func baseLetter(_ ch: Character) -> Character {
+        let folded = String(ch).folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        return folded.first ?? ch
+    }
+
     public static func dictationURL(style: DictationStyle) -> URL {
         URL(string: "talkflow://dictate?source=keyboard&style=\(style.rawValue)")!
     }

@@ -44,6 +44,8 @@ final class NativeKeyboardGridView: UIView {
     private var rowKeys: [[KeyCapView]] = []
     private var allKeys: [KeyCapView] = []
     private var activeTouches: [ObjectIdentifier: KeyCapView] = [:]
+    private var activePopups: [ObjectIdentifier: KeyPressPopupView] = [:]
+    private var popupPool: [KeyPressPopupView] = []
     private var longPressTimers: [ObjectIdentifier: Timer] = [:]
     private var backspaceLongPressActive = false
 
@@ -61,6 +63,7 @@ final class NativeKeyboardGridView: UIView {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         isExclusiveTouch = false
+        clipsToBounds = false
         // Near-zero alpha (visually invisible, guarantees remote UIInputView compositor hit-testing in gaps)
         backgroundColor = UIColor.black.withAlphaComponent(0.004)
 
@@ -373,6 +376,13 @@ final class NativeKeyboardGridView: UIView {
             let tid = ObjectIdentifier(touch)
             activeTouches[tid] = key
             key.setHighlighted(true)
+            // Show Apple-style magnified keycap preview BEFORE firing action (which may clear one-shot Shift)
+            if case .character(let base) = key.action {
+                let displayChar = page == .letters
+                    ? KeyboardLayoutEngine.displayCharacter(base, shift: shift)
+                    : base
+                showKeyPopup(for: key, character: displayChar, touchID: tid)
+            }
             fireKeyAction(key.action)
             scheduleLongPressIfNeeded(for: key, touchID: tid)
         }
@@ -393,6 +403,7 @@ final class NativeKeyboardGridView: UIView {
     private func finishTouch(_ tid: ObjectIdentifier) {
         longPressTimers[tid]?.invalidate()
         longPressTimers[tid] = nil
+        dismissKeyPopup(for: tid, immediate: false)
         if let key = activeTouches.removeValue(forKey: tid) {
             if !activeTouches.values.contains(where: { $0 === key }) {
                 key.setHighlighted(false)
@@ -409,6 +420,9 @@ final class NativeKeyboardGridView: UIView {
             timer.invalidate()
         }
         longPressTimers.removeAll()
+        for tid in Array(activePopups.keys) {
+            dismissKeyPopup(for: tid, immediate: true)
+        }
         for key in activeTouches.values {
             key.setHighlighted(false)
         }
@@ -416,6 +430,41 @@ final class NativeKeyboardGridView: UIView {
         if backspaceLongPressActive {
             backspaceLongPressActive = false
             onBackspaceHoldEnd?()
+        }
+    }
+
+    private func showKeyPopup(for key: KeyCapView, character: String, touchID: ObjectIdentifier) {
+        dismissKeyPopup(for: touchID, immediate: true)
+        let popup: KeyPressPopupView
+        if let recycled = popupPool.popLast() {
+            popup = recycled
+        } else {
+            popup = KeyPressPopupView()
+            addSubview(popup)
+        }
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let isBold = traitCollection.legibilityWeight == .bold
+        popup.present(
+            character: character,
+            over: key.frame,
+            containerWidth: bounds.width,
+            horizontalInset: contentInsets.left,
+            isDark: isDark,
+            isBold: isBold
+        )
+        bringSubviewToFront(popup)
+        activePopups[touchID] = popup
+    }
+
+    private func dismissKeyPopup(for touchID: ObjectIdentifier, immediate: Bool) {
+        guard let popup = activePopups.removeValue(forKey: touchID) else { return }
+        popup.dismiss(immediate: immediate) { [weak self, weak popup] in
+            guard let self, let popup else { return }
+            if self.popupPool.count < 3 {
+                self.popupPool.append(popup)
+            } else {
+                popup.removeFromSuperview()
+            }
         }
     }
 
@@ -489,6 +538,7 @@ final class NativeKeyboardGridView: UIView {
             let timer = Timer.scheduledTimer(withTimeInterval: 0.36, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeTouches[touchID]?.action == action else { return }
+                    self.dismissKeyPopup(for: touchID, immediate: true)
                     self.onAccentLongPress?(accents)
                 }
             }
@@ -705,5 +755,162 @@ final class KeyCapView: UIView {
         if imageView.isHidden { imageView.isHidden = false }
         imageView.image = UIImage(systemName: name, withConfiguration: config)
         imageView.tintColor = fgColor
+    }
+}
+
+/// Apple-style magnified keycap preview callout floating above pressed character keys.
+/// Pure UIKit (`CAShapeLayer` + `UILabel`), pooled by `NativeKeyboardGridView` for zero-allocation 120 Hz typing.
+private final class KeyPressPopupView: UIView {
+    private let shapeLayer = CAShapeLayer()
+    private let label = UILabel()
+    private var presentedAt: CFTimeInterval = 0
+    private var dismissTask: Task<Void, Never>?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        backgroundColor = .clear
+        isHidden = true
+
+        layer.addSublayer(shapeLayer)
+
+        label.textAlignment = .center
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.65
+        label.isUserInteractionEnabled = false
+        addSubview(label)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func present(
+        character: String,
+        over keyFrame: CGRect,
+        containerWidth: CGFloat,
+        horizontalInset: CGFloat,
+        isDark: Bool,
+        isBold: Bool
+    ) {
+        dismissTask?.cancel()
+        dismissTask = nil
+        presentedAt = CACurrentMediaTime()
+
+        let bulbW = max(keyFrame.width * 1.56, 52.0)
+        let bulbH: CGFloat = 44.0
+        let neckH: CGFloat = 11.0
+        let aboveH = bulbH + neckH
+
+        let bulbMinX: CGFloat
+        if keyFrame.minX <= horizontalInset + 8.0 {
+            bulbMinX = keyFrame.minX
+        } else if keyFrame.maxX >= containerWidth - horizontalInset - 8.0 {
+            bulbMinX = keyFrame.maxX - bulbW
+        } else {
+            bulbMinX = min(max(3.0, keyFrame.midX - bulbW / 2.0), max(3.0, containerWidth - bulbW - 3.0))
+        }
+
+        let minX = min(bulbMinX, keyFrame.minX)
+        let maxX = max(bulbMinX + bulbW, keyFrame.maxX)
+        let minY = keyFrame.minY - aboveH
+        let totalW = maxX - minX
+        let totalH = keyFrame.maxY - minY
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        frame = CGRect(x: minX, y: minY, width: totalW, height: totalH)
+        shapeLayer.frame = bounds
+
+        let bL = bulbMinX - minX
+        let bR = bL + bulbW
+        let bT: CGFloat = 0
+        let bB = bulbH
+        let sL = keyFrame.minX - minX
+        let sR = sL + keyFrame.width
+        let sT = aboveH
+        let sB = totalH
+        let rTop: CGFloat = 10.0
+        let rBot: CGFloat = 8.5
+
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: bL + rTop, y: bT))
+        path.addLine(to: CGPoint(x: bR - rTop, y: bT))
+        path.addQuadCurve(to: CGPoint(x: bR, y: bT + rTop), controlPoint: CGPoint(x: bR, y: bT))
+        path.addLine(to: CGPoint(x: bR, y: bB - 4))
+        path.addCurve(
+            to: CGPoint(x: sR, y: sT + 4),
+            controlPoint1: CGPoint(x: bR, y: bB + neckH * 0.48),
+            controlPoint2: CGPoint(x: sR, y: sT - neckH * 0.48)
+        )
+        path.addLine(to: CGPoint(x: sR, y: sB - rBot))
+        path.addQuadCurve(to: CGPoint(x: sR - rBot, y: sB), controlPoint: CGPoint(x: sR, y: sB))
+        path.addLine(to: CGPoint(x: sL + rBot, y: sB))
+        path.addQuadCurve(to: CGPoint(x: sL, y: sB - rBot), controlPoint: CGPoint(x: sL, y: sB))
+        path.addLine(to: CGPoint(x: sL, y: sT + 4))
+        path.addCurve(
+            to: CGPoint(x: bL, y: bB - 4),
+            controlPoint1: CGPoint(x: sL, y: sT - neckH * 0.48),
+            controlPoint2: CGPoint(x: bL, y: bB + neckH * 0.48)
+        )
+        path.addLine(to: CGPoint(x: bL, y: bT + rTop))
+        path.addQuadCurve(to: CGPoint(x: bL + rTop, y: bT), controlPoint: CGPoint(x: bL, y: bT))
+        path.close()
+
+        let cgPath = path.cgPath
+        shapeLayer.path = cgPath
+        shapeLayer.fillColor = isDark
+            ? UIColor(red: 0.34, green: 0.34, blue: 0.36, alpha: 1.0).cgColor
+            : UIColor.white.cgColor
+        shapeLayer.strokeColor = isDark
+            ? UIColor(white: 1.0, alpha: 0.14).cgColor
+            : UIColor(white: 0.0, alpha: 0.09).cgColor
+        shapeLayer.lineWidth = 0.5
+        shapeLayer.shadowPath = cgPath
+        shapeLayer.shadowColor = UIColor.black.cgColor
+        shapeLayer.shadowOpacity = isDark ? 0.38 : 0.22
+        shapeLayer.shadowRadius = isDark ? 6.0 : 4.5
+        shapeLayer.shadowOffset = CGSize(width: 0, height: isDark ? 3 : 2)
+
+        label.frame = CGRect(x: bL + 2, y: 1, width: bulbW - 4, height: bulbH + 2)
+        label.text = character
+        label.font = UIFont.systemFont(ofSize: 34, weight: isBold ? .medium : .light)
+        label.textColor = isDark ? .white : .black
+
+        isHidden = false
+        CATransaction.commit()
+    }
+
+    func dismiss(immediate: Bool, completion: @escaping @MainActor () -> Void) {
+        dismissTask?.cancel()
+        dismissTask = nil
+
+        if immediate {
+            hideAndComplete(completion)
+            return
+        }
+
+        let elapsed = CACurrentMediaTime() - presentedAt
+        let remainingMs = Int(max(0, 0.065 - elapsed) * 1000)
+        if remainingMs >= 6 {
+            dismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(remainingMs))
+                guard !Task.isCancelled, let self else { return }
+                self.hideAndComplete(completion)
+            }
+        } else {
+            hideAndComplete(completion)
+        }
+    }
+
+    private func hideAndComplete(_ completion: @MainActor () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        isHidden = true
+        CATransaction.commit()
+        completion()
     }
 }
