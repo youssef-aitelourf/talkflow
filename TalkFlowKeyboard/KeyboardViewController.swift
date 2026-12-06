@@ -6,26 +6,23 @@ final class KeyboardViewController: UIInputViewController {
     private var hostingController: UIHostingController<KeyboardView>?
     private let state = KeyboardState()
     private let bridge = SharedTranscriptionBridge()
+    private let textChecker = UITextChecker()
+    private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
+    private let specialImpactGenerator = UIImpactFeedbackGenerator(style: .medium)
+
     private var lastSpaceTapDate: Date = .distantPast
     private var lastShiftTapDate: Date = .distantPast
     private var backspaceRepeatTask: Task<Void, Never>?
+    private var hapticsEnabled: Bool = true
 
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        if let savedStyle = bridge.readPreferredStyle() {
-            state.selectedStyle = savedStyle
-        }
-        if let savedLayout = bridge.readPreferredLayout() {
-            state.layoutMode = savedLayout
-        } else if let localRaw = UserDefaults.standard.string(forKey: "talkflow.keyboard.layout"),
-                  let localLayout = KeyboardLayoutMode(rawValue: localRaw) {
-            state.layoutMode = localLayout
-        }
-
+        reloadSharedPreferences()
         state.hasFullAccess = hasFullAccess
         state.needsInputModeSwitchKey = needsInputModeSwitchKey
         syncAutoCapitalization()
+        updateSuggestions()
 
         let rootView = KeyboardView(
             state: state,
@@ -37,19 +34,8 @@ final class KeyboardViewController: UIInputViewController {
             onBackspaceHoldEnd: { [weak self] in self?.stopBackspaceRepeat() },
             onReturnTap: { [weak self] in self?.handleReturnTap() },
             onNextKeyboard: { [weak self] in self?.advanceToNextInputMode() },
-            onInsertDictatedText: { [weak self] text in self?.insertDictatedText(text) },
-            onSelectStyle: { [weak self] style in
-                self?.state.selectedStyle = style
-                self?.bridge.savePreferredStyle(style)
-            },
-            onToggleLayout: { [weak self] in
-                guard let self else { return }
-                let next: KeyboardLayoutMode = self.state.layoutMode == .azerty ? .qwerty : .azerty
-                self.state.layoutMode = next
-                self.bridge.savePreferredLayout(next)
-                UserDefaults.standard.set(next.rawValue, forKey: "talkflow.keyboard.layout")
-                self.triggerLightHaptic()
-            }
+            onSuggestionTap: { [weak self] suggestion in self?.applySuggestion(suggestion) },
+            onInsertDictatedText: { [weak self] text in self?.insertDictatedText(text) }
         )
 
         let hosting = UIHostingController(rootView: rootView)
@@ -73,9 +59,13 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        reloadSharedPreferences()
         state.hasFullAccess = hasFullAccess
         state.needsInputModeSwitchKey = needsInputModeSwitchKey
+        impactGenerator.prepare()
+        specialImpactGenerator.prepare()
         syncAutoCapitalization()
+        updateSuggestions()
         refreshAvailableText(autoInsertIfFreshFromAppGroup: true)
     }
 
@@ -88,6 +78,117 @@ final class KeyboardViewController: UIInputViewController {
         super.textDidChange(textInput)
         state.hasFullAccess = hasFullAccess
         syncAutoCapitalization()
+        updateSuggestions()
+    }
+
+    private func reloadSharedPreferences() {
+        if let savedStyle = bridge.readPreferredStyle() {
+            state.selectedStyle = savedStyle
+        }
+        if let savedLayout = bridge.readPreferredLayout() {
+            state.layoutMode = savedLayout
+        } else if let localRaw = UserDefaults.standard.string(forKey: "talkflow.keyboard.layout"),
+                  let localLayout = KeyboardLayoutMode(rawValue: localRaw) {
+            state.layoutMode = localLayout
+        }
+        if let savedHaptics = bridge.readKeyboardHapticsEnabled() {
+            hapticsEnabled = savedHaptics
+        } else {
+            hapticsEnabled = true
+        }
+    }
+
+    // MARK: - Native iOS QuickType Suggestions (UITextChecker FR + EN)
+
+    private func updateSuggestions() {
+        guard let currentWord = KeyboardLayoutEngine.currentWordBeforeCursor(
+            contextBeforeInput: textDocumentProxy.documentContextBeforeInput
+        ), currentWord.count >= 2 else {
+            state.suggestions = []
+            return
+        }
+
+        let nsRange = NSRange(location: 0, length: currentWord.utf16.count)
+        let languages = preferredCheckerLanguages()
+        var results: [String] = []
+        var seen = Set<String>()
+
+        func appendCandidate(_ candidate: String) {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            guard !seen.contains(key) else { return }
+            seen.insert(key)
+            results.append(matchCasing(of: trimmed, to: currentWord))
+        }
+
+        // 1. Check spelling corrections first if misspelled
+        for lang in languages {
+            let misspelled = textChecker.rangeOfMisspelledWord(
+                in: currentWord,
+                range: nsRange,
+                startingAt: 0,
+                wrap: false,
+                language: lang
+            )
+            if misspelled.location != NSNotFound,
+               let guesses = textChecker.guesses(forWordRange: misspelled, in: currentWord, language: lang) {
+                for guess in guesses.prefix(3) {
+                    appendCandidate(guess)
+                    if results.count >= 3 { break }
+                }
+            }
+            if results.count >= 3 { break }
+        }
+
+        // 2. Fill remaining slots with word completions
+        if results.count < 3 {
+            for lang in languages {
+                if let completions = textChecker.completions(forPartialWordRange: nsRange, in: currentWord, language: lang) {
+                    for completion in completions.prefix(4) {
+                        appendCandidate(completion)
+                        if results.count >= 3 { break }
+                    }
+                }
+                if results.count >= 3 { break }
+            }
+        }
+
+        state.suggestions = Array(results.prefix(3))
+    }
+
+    private func preferredCheckerLanguages() -> [String] {
+        let available = Set(UITextChecker.availableLanguages)
+        let candidates = state.layoutMode == .azerty
+            ? ["fr_FR", "fr", "en_US", "en_GB", "en"]
+            : ["en_US", "en_GB", "en", "fr_FR", "fr"]
+        let matched = candidates.filter { available.contains($0) }
+        return matched.isEmpty ? (UITextChecker.availableLanguages.first.map { [$0] } ?? ["fr_FR"]) : matched
+    }
+
+    private func matchCasing(of suggestion: String, to typed: String) -> String {
+        guard let first = typed.first else { return suggestion }
+        if typed == typed.uppercased() && typed.count > 1 {
+            return suggestion.uppercased()
+        }
+        if first.isUppercase {
+            return suggestion.prefix(1).uppercased() + suggestion.dropFirst()
+        }
+        return suggestion
+    }
+
+    private func applySuggestion(_ suggestion: String) {
+        if let currentWord = KeyboardLayoutEngine.currentWordBeforeCursor(
+            contextBeforeInput: textDocumentProxy.documentContextBeforeInput
+        ) {
+            for _ in 0..<currentWord.count {
+                textDocumentProxy.deleteBackward()
+            }
+        }
+        textDocumentProxy.insertText(suggestion + " ")
+        state.suggestions = []
+        syncAutoCapitalization()
+        triggerKeyHaptic(special: false)
     }
 
     // MARK: - Typing & Editing
@@ -95,14 +196,12 @@ final class KeyboardViewController: UIInputViewController {
     private func handleCharacterTap(_ char: String) {
         state.activeAccents = []
         textDocumentProxy.insertText(char)
-        triggerLightHaptic()
+        triggerKeyHaptic(special: false)
 
         if state.shift == .once {
             state.shift = .off
         }
-        if char == "." || char == "!" || char == "?" {
-            // Wait for space before auto-cap
-        }
+        updateSuggestions()
     }
 
     private func handleShiftTap() {
@@ -120,7 +219,7 @@ final class KeyboardViewController: UIInputViewController {
                 state.shift = .off
             }
         }
-        triggerLightHaptic()
+        triggerKeyHaptic(special: true)
     }
 
     private func handleSpaceTap() {
@@ -140,14 +239,16 @@ final class KeyboardViewController: UIInputViewController {
             state.page = .letters
         }
         syncAutoCapitalization()
-        triggerLightHaptic()
+        updateSuggestions()
+        triggerKeyHaptic(special: false)
     }
 
     private func handleBackspace() {
         state.activeAccents = []
         textDocumentProxy.deleteBackward()
         syncAutoCapitalization()
-        triggerLightHaptic()
+        updateSuggestions()
+        triggerKeyHaptic(special: true)
     }
 
     private func startBackspaceRepeat() {
@@ -164,13 +265,16 @@ final class KeyboardViewController: UIInputViewController {
                     for _ in 0..<count {
                         self.textDocumentProxy.deleteBackward()
                     }
+                    self.triggerKeyHaptic(special: false)
                     try? await Task.sleep(for: .milliseconds(160))
                 } else {
                     self.textDocumentProxy.deleteBackward()
+                    self.triggerKeyHaptic(special: false)
                     try? await Task.sleep(for: .milliseconds(80))
                 }
                 steps += 1
                 self.syncAutoCapitalization()
+                self.updateSuggestions()
             }
         }
     }
@@ -185,19 +289,18 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText("\n")
         state.page = .letters
         syncAutoCapitalization()
-        triggerLightHaptic()
+        updateSuggestions()
+        triggerKeyHaptic(special: true)
     }
 
     private func syncAutoCapitalization() {
         guard state.shift != .capsLock else { return }
         if KeyboardLayoutEngine.shouldAutoCapitalize(contextBeforeInput: textDocumentProxy.documentContextBeforeInput) {
             state.shift = .once
-        } else if state.shift == .once {
-            // Only keep .once if user explicitly tapped shift; textDidChange handles sentence transitions
         }
     }
 
-    // MARK: - Dictation Bridge
+    // MARK: - Dictation Bridge (App Group only — never reads UIPasteboard automatically)
 
     private func refreshAvailableText(autoInsertIfFreshFromAppGroup: Bool) {
         if let pending = bridge.readPendingPayload() {
@@ -213,7 +316,6 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
 
-        // Never read UIPasteboard.general automatically — avoids iOS Universal Clipboard paste prompts.
         state.availableText = nil
     }
 
@@ -234,13 +336,23 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         syncAutoCapitalization()
+        updateSuggestions()
         state.flashStatus("Inséré ✓")
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.success)
+        if hapticsEnabled {
+            let generator = UINotificationFeedbackGenerator()
+            generator.notificationOccurred(.success)
+        }
     }
 
-    private func triggerLightHaptic() {
-        let generator = UIImpactFeedbackGenerator(style: .light)
-        generator.impactOccurred(intensity: 0.5)
+    private func triggerKeyHaptic(special: Bool) {
+        UIDevice.current.playInputClick()
+        guard hapticsEnabled else { return }
+        if special {
+            specialImpactGenerator.impactOccurred(intensity: 0.65)
+            specialImpactGenerator.prepare()
+        } else {
+            impactGenerator.impactOccurred(intensity: 0.72)
+            impactGenerator.prepare()
+        }
     }
 }

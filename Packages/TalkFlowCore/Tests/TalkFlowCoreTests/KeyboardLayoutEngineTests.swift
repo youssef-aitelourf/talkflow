@@ -47,6 +47,15 @@ struct KeyboardLayoutEngineTests {
         #expect(KeyboardLayoutEngine.shouldInsertPeriodOnDoubleSpace(contextBeforeInput: " ") == false)
     }
 
+    @Test("Current word extraction before cursor handles French apostrophes and boundaries")
+    func currentWordExtraction() {
+        #expect(KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: "Bonjour clvaier") == "clvaier")
+        #expect(KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: "d'accord") == "d'accord")
+        #expect(KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: "Bonjour ") == nil)
+        #expect(KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: "Salut.") == nil)
+        #expect(KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: nil) == nil)
+    }
+
     @Test("Dictation URL encodes keyboard source and style cleanly")
     func dictationURL() {
         let url = KeyboardLayoutEngine.dictationURL(style: .professional)

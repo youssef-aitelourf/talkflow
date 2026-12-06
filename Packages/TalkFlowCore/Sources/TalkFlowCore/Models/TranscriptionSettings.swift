@@ -13,6 +13,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public var customInstructions: String
     public var autoCopyToClipboard: Bool
     public var autoInsertFromKeyboard: Bool
+    public var keyboardHapticsEnabled: Bool
     public var maxRecordingSeconds: Int
 
     public init(
@@ -25,6 +26,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         customInstructions: String = "",
         autoCopyToClipboard: Bool = true,
         autoInsertFromKeyboard: Bool = true,
+        keyboardHapticsEnabled: Bool = true,
         maxRecordingSeconds: Int = TranscriptionSettings.defaultMaxRecordingSeconds
     ) {
         self.provider = provider
@@ -36,6 +38,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.customInstructions = customInstructions
         self.autoCopyToClipboard = autoCopyToClipboard
         self.autoInsertFromKeyboard = autoInsertFromKeyboard
+        self.keyboardHapticsEnabled = keyboardHapticsEnabled
         self.maxRecordingSeconds = maxRecordingSeconds
     }
 
@@ -49,6 +52,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         case customInstructions
         case autoCopyToClipboard
         case autoInsertFromKeyboard
+        case keyboardHapticsEnabled
         case maxRecordingSeconds
     }
 
@@ -63,6 +67,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.customInstructions = try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? ""
         self.autoCopyToClipboard = try container.decodeIfPresent(Bool.self, forKey: .autoCopyToClipboard) ?? true
         self.autoInsertFromKeyboard = try container.decodeIfPresent(Bool.self, forKey: .autoInsertFromKeyboard) ?? true
+        self.keyboardHapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .keyboardHapticsEnabled) ?? true
         self.maxRecordingSeconds = try container.decodeIfPresent(Int.self, forKey: .maxRecordingSeconds) ?? Self.defaultMaxRecordingSeconds
     }
 

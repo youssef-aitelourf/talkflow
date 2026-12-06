@@ -35,6 +35,7 @@ public final class SharedTranscriptionBridge {
     private static let lastInsertedIDKey = "talkflow.bridge.lastInsertedID.v1"
     private static let preferredStyleKey = "talkflow.bridge.preferredStyle.v1"
     private static let preferredLayoutKey = "talkflow.bridge.preferredLayout.v1"
+    private static let keyboardHapticsKey = "talkflow.bridge.keyboardHaptics.v1"
 
     public let appGroupID: String?
     private let defaults: UserDefaults?
@@ -112,6 +113,17 @@ public final class SharedTranscriptionBridge {
             return nil
         }
         return KeyboardLayoutMode(rawValue: raw)
+    }
+
+    public func saveKeyboardHapticsEnabled(_ enabled: Bool) {
+        defaults?.set(enabled, forKey: Self.keyboardHapticsKey)
+    }
+
+    public func readKeyboardHapticsEnabled() -> Bool? {
+        guard let defaults, defaults.object(forKey: Self.keyboardHapticsKey) != nil else {
+            return nil
+        }
+        return defaults.bool(forKey: Self.keyboardHapticsKey)
     }
 
     public static func discoverAppGroupID(bundle: Bundle = .main) -> String? {

@@ -27,6 +27,7 @@ final class DictationViewModel {
             settingsStore.save(settings)
             sharedBridge.savePreferredStyle(settings.style)
             sharedBridge.savePreferredLayout(settings.keyboardLayout)
+            sharedBridge.saveKeyboardHapticsEnabled(settings.keyboardHapticsEnabled)
             if oldValue.provider != settings.provider {
                 refreshSetupStatus()
             }

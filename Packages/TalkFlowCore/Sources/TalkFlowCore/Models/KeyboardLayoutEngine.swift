@@ -138,6 +138,27 @@ public enum KeyboardLayoutEngine {
         return max(1, count)
     }
 
+    public static func currentWordBeforeCursor(contextBeforeInput: String?) -> String? {
+        guard let before = contextBeforeInput, !before.isEmpty else {
+            return nil
+        }
+        guard let last = before.last, last.isLetter || last == "'" || last == "’" || last == "-" else {
+            return nil
+        }
+        var start = before.endIndex
+        while start > before.startIndex {
+            let prev = before.index(before: start)
+            let ch = before[prev]
+            if ch.isLetter || ch == "'" || ch == "’" || ch == "-" {
+                start = prev
+            } else {
+                break
+            }
+        }
+        let word = String(before[start..<before.endIndex])
+        return word.isEmpty ? nil : word
+    }
+
     public static func dictationURL(style: DictationStyle) -> URL {
         URL(string: "talkflow://dictate?source=keyboard&style=\(style.rawValue)")!
     }

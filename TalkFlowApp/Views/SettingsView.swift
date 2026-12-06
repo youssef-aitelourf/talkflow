@@ -54,6 +54,8 @@ struct SettingsView: View {
             }
             .pickerStyle(.segmented)
 
+            Toggle("Vibrations du clavier", isOn: $viewModel.settings.keyboardHapticsEnabled)
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("1. Ouvre Réglages iOS → Général → Clavier → Claviers → Ajouter un clavier → TalkFlow.")
                 Text("2. Appuie sur TalkFlow puis active « Autoriser l'accès complet » (indispensable pour lancer la dictée et insérer le texte).")

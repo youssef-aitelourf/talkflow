@@ -11,6 +11,7 @@ final class KeyboardState {
     var selectedStyle: DictationStyle = .natural
     var hasFullAccess: Bool = false
     var needsInputModeSwitchKey: Bool = true
+    var suggestions: [String] = []
     var availableText: String?
     var statusMessage: String?
     var activeAccents: [String] = []
@@ -21,18 +22,10 @@ final class KeyboardState {
         statusMessage = message
         statusTask?.cancel()
         statusTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
             self?.statusMessage = nil
         }
-    }
-
-    func cycleStyle() -> DictationStyle {
-        let all = DictationStyle.allCases
-        guard let idx = all.firstIndex(of: selectedStyle) else { return .natural }
-        let next = all[(idx + 1) % all.count]
-        selectedStyle = next
-        return next
     }
 }
 
@@ -46,15 +39,14 @@ struct KeyboardView: View {
     let onBackspaceHoldEnd: () -> Void
     let onReturnTap: () -> Void
     let onNextKeyboard: () -> Void
+    let onSuggestionTap: (String) -> Void
     let onInsertDictatedText: (String) -> Void
-    let onSelectStyle: (DictationStyle) -> Void
-    let onToggleLayout: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.legibilityWeight) private var legibilityWeight
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    // Respects iOS Dynamic Type ("Taille du texte") while staying clean on 10-key rows
+    // Follows iPhone Dynamic Type ("Taille du texte") + Bold Text ("Texte en gras")
     @ScaledMetric(relativeTo: .title2) private var rawLetterFontSize: CGFloat = 22
     @ScaledMetric(relativeTo: .body) private var rawSpecialFontSize: CGFloat = 15
     @ScaledMetric(relativeTo: .body) private var rawKeyHeight: CGFloat = 44
@@ -88,7 +80,7 @@ struct KeyboardView: View {
             if !state.activeAccents.isEmpty {
                 accentPickerBar
             } else {
-                wisprTopBar
+                nativeTopBar
             }
 
             keyboardGrid
@@ -99,110 +91,88 @@ struct KeyboardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Wispr Flow Top Bar (Apple HIG accessible, respects Bold Text & Dynamic Type)
+    // MARK: - Minimal Apple-Native QuickType Bar + Icon-Only Mic Button
 
-    private var wisprTopBar: some View {
+    private var nativeTopBar: some View {
         HStack(spacing: 6) {
-            // Native SwiftUI Link — PAC-safe on arm64e (iPhone 17 Pro / iOS 18–27), zero unsafeBitCast
-            if state.hasFullAccess {
-                Link(destination: KeyboardLayoutEngine.dictationURL(style: state.selectedStyle)) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "mic.fill")
-                            .font(.system(size: specialFontSize, weight: .bold))
-                        Text("Dicter")
-                            .font(.system(size: specialFontSize, weight: .bold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .frame(height: 40)
-                    .background(
-                        LinearGradient(
-                            colors: [Color(red: 0.36, green: 0.35, blue: 0.92), Color(red: 0.25, green: 0.21, blue: 0.78)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        in: Capsule()
-                    )
-                }
-                .accessibilityLabel("Dicter en mode \(state.selectedStyle.displayName)")
-            } else {
-                HStack(spacing: 5) {
-                    Image(systemName: "lock.open.fill")
-                        .font(.caption.weight(.bold))
-                    Text("Accès complet requis")
-                        .font(.caption.weight(specialFontWeight))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 10)
-                .frame(height: 40)
-                .background(Color.orange.opacity(0.14), in: Capsule())
-                .accessibilityLabel("Active Autoriser l'accès complet dans Réglages Clavier TalkFlow")
-            }
-
-            // Style cycler pill
-            Button {
-                let next = state.cycleStyle()
-                onSelectStyle(next)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: state.selectedStyle.systemImage)
-                        .font(.caption2.weight(specialFontWeight))
-                    Text(state.selectedStyle.displayName)
-                        .font(.caption.weight(specialFontWeight))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 40)
-                .background(specialKeyFill, in: Capsule())
-                .foregroundStyle(.primary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Style de dictée : \(state.selectedStyle.displayName). Appuie pour changer.")
-
-            // Insert / status pill (when dictation or clipboard text is ready)
+            // Left/Center: QuickType suggestions (or subtle App Group insert pill if available)
             if let status = state.statusMessage {
                 Text(status)
-                    .font(.caption.weight(.bold))
+                    .font(.system(size: specialFontSize, weight: .semibold))
                     .foregroundStyle(.green)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.trailing, 4)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else if !state.suggestions.isEmpty {
+                suggestionsStrip
             } else if let text = state.availableText, !text.isEmpty {
                 Button {
                     onInsertDictatedText(text)
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         Image(systemName: "text.insert")
                             .font(.caption.weight(.bold))
                         Text(text)
-                            .font(.caption.weight(specialFontWeight))
+                            .font(.system(size: specialFontSize - 1, weight: letterFontWeight))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: 40)
-                    .background(Color.green.opacity(0.9), in: Capsule())
+                    .frame(height: 36)
+                    .background(specialKeyFill.opacity(0.65), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Insérer le texte dicté : \(text)")
+                .accessibilityLabel("Insérer : \(text)")
+            } else if !state.hasFullAccess {
+                Text("Active « Accès complet » dans Réglages")
+                    .font(.caption.weight(specialFontWeight))
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 6)
             } else {
-                Spacer(minLength: 4)
+                Spacer(minLength: 0)
             }
 
-            // AZERTY / QWERTY quick toggle
-            Button(action: onToggleLayout) {
-                Text(state.layoutMode == .azerty ? "AZ" : "QW")
-                    .font(.caption2.weight(.bold))
-                    .frame(width: 34, height: 40)
-                    .background(specialKeyFill, in: Capsule())
-                    .foregroundStyle(.secondary)
+            // Right: Single icon-only dictation button (no text), PAC-safe SwiftUI Link
+            if state.hasFullAccess {
+                Link(destination: KeyboardLayoutEngine.dictationURL(style: state.selectedStyle)) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: specialFontSize + 2, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 36)
+                        .background(Color.accentColor, in: Circle())
+                }
+                .accessibilityLabel("Dicter")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Disposition clavier \(state.layoutMode.displayName). Appuie pour basculer.")
         }
-        .frame(height: 44)
-        .padding(.horizontal, 2)
+        .frame(height: 40)
+        .padding(.horizontal, 4)
+    }
+
+    private var suggestionsStrip: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(state.suggestions.enumerated()), id: \.offset) { index, word in
+                if index > 0 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.14))
+                        .frame(width: 1, height: 20)
+                }
+                Button {
+                    onSuggestionTap(word)
+                } label: {
+                    Text(word)
+                        .font(.system(size: specialFontSize + 1, weight: letterFontWeight))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Suggestion \(word)")
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - French Accent Picker Bar (on long-press vowel/c)
@@ -217,9 +187,9 @@ struct KeyboardView: View {
                         .font(.system(size: letterFontSize, weight: letterFontWeight))
                         .minimumScaleFactor(0.75)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 42)
-                        .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(keyBorder(cornerRadius: 7))
+                        .frame(height: 38)
+                        .background(letterKeyFill, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(keyBorder(cornerRadius: 6))
                         .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
@@ -232,31 +202,29 @@ struct KeyboardView: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: specialFontSize, weight: specialFontWeight))
-                    .frame(width: 40, height: 42)
-                    .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 7))
+                    .frame(width: 38, height: 38)
+                    .background(specialKeyFill, in: RoundedRectangle(cornerRadius: 6))
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Fermer les accents")
         }
-        .frame(height: 44)
-        .padding(.horizontal, 2)
+        .frame(height: 40)
+        .padding(.horizontal, 4)
     }
 
-    // MARK: - Full Native-Styled AZERTY / QWERTY Keyboard Grid
+    // MARK: - Native-Styled AZERTY / QWERTY Keyboard Grid
 
     private var keyboardGrid: some View {
         let rows = KeyboardLayoutEngine.rows(for: state.page, layout: state.layoutMode)
 
         return VStack(spacing: 8) {
-            // Row 1
             HStack(spacing: 5) {
                 ForEach(rows[0], id: \.self) { key in
                     characterKey(key)
                 }
             }
 
-            // Row 2
             HStack(spacing: 5) {
                 if state.page == .letters && state.layoutMode == .qwerty {
                     Spacer(minLength: 10)
@@ -269,7 +237,6 @@ struct KeyboardView: View {
                 }
             }
 
-            // Row 3 (Shift / Symbols + keys + Backspace)
             HStack(spacing: 5) {
                 if state.page == .letters {
                     shiftKey
@@ -284,7 +251,6 @@ struct KeyboardView: View {
                 backspaceKey
             }
 
-            // Row 4 (123/ABC + Globe + Space + Return)
             HStack(spacing: 5) {
                 pageToggleKey
 
