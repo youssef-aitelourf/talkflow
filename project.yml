@@ -1,4 +1,4 @@
-name: WhisprFlow
+name: TalkFlow
 
 options:
   bundleIdPrefix: com.youssef
@@ -8,28 +8,28 @@ options:
   createIntermediateGroups: true
 
 packages:
-  WhisprCore:
-    path: Packages/WhisprCore
+  TalkFlowCore:
+    path: Packages/TalkFlowCore
 
 targets:
-  WhisprFlow:
+  TalkFlow:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
     sources:
-      - path: WhisprFlowApp
+      - path: TalkFlowApp
     dependencies:
-      - package: WhisprCore
-      - target: WhisprFlowKeyboard
+      - package: TalkFlowCore
+      - target: TalkFlowKeyboard
         embed: true
     info:
-      path: WhisprFlowApp/Resources/Info.plist
+      path: TalkFlowApp/Resources/Info.plist
       properties:
-        CFBundleDisplayName: WhisprFlow
+        CFBundleDisplayName: TalkFlow
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
-        NSMicrophoneUsageDescription: WhisprFlow utilise le microphone pour enregistrer ta dictée vocale et la transcrire en texte nettoyé.
+        NSMicrophoneUsageDescription: TalkFlow utilise le microphone pour enregistrer ta dictée vocale et la transcrire en texte nettoyé.
         UILaunchScreen: {}
         UIRequiredDeviceCapabilities:
           - arm64
@@ -37,13 +37,13 @@ targets:
           - UIInterfaceOrientationPortrait
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
-            CFBundleURLName: com.youssef.whisprflow
+            CFBundleURLName: com.youssef.talkflow
             CFBundleURLSchemes:
-              - whisprflow
+              - talkflow
     settings:
       base:
-        PRODUCT_NAME: WhisprFlow
-        PRODUCT_BUNDLE_IDENTIFIER: com.youssef.whisprflow
+        PRODUCT_NAME: TalkFlow
+        PRODUCT_BUNDLE_IDENTIFIER: com.youssef.talkflow
         MARKETING_VERSION: "0.2.0"
         CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "6.0"
@@ -63,22 +63,22 @@ targets:
         Release:
           SWIFT_COMPILATION_MODE: wholemodule
 
-  WhisprFlowKeyboard:
+  TalkFlowKeyboard:
     type: app-extension
     platform: iOS
     deploymentTarget: "17.0"
     sources:
-      - path: WhisprFlowKeyboard
+      - path: TalkFlowKeyboard
     dependencies:
-      - package: WhisprCore
+      - package: TalkFlowCore
     info:
-      path: WhisprFlowKeyboard/Resources/Info.plist
+      path: TalkFlowKeyboard/Resources/Info.plist
       properties:
-        CFBundleDisplayName: WhisprFlow
+        CFBundleDisplayName: TalkFlow
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationQueriesSchemes:
-          - whisprflow
+          - talkflow
         NSExtension:
           NSExtensionAttributes:
             IsASCIICapable: true
@@ -89,8 +89,8 @@ targets:
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
     settings:
       base:
-        PRODUCT_NAME: WhisprFlowKeyboard
-        PRODUCT_BUNDLE_IDENTIFIER: com.youssef.whisprflow.keyboard
+        PRODUCT_NAME: TalkFlowKeyboard
+        PRODUCT_BUNDLE_IDENTIFIER: com.youssef.talkflow.keyboard
         MARKETING_VERSION: "0.2.0"
         CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "6.0"
@@ -111,11 +111,11 @@ targets:
           SWIFT_COMPILATION_MODE: wholemodule
 
 schemes:
-  WhisprFlow:
+  TalkFlow:
     build:
       targets:
-        WhisprFlow: all
-        WhisprFlowKeyboard: all
+        TalkFlow: all
+        TalkFlowKeyboard: all
     run:
       config: Debug
     archive:

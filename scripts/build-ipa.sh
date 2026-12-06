@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 DERIVED_DATA_DIR="${BUILD_DIR}/DerivedData"
 PAYLOAD_DIR="${BUILD_DIR}/Payload"
-IPA_PATH="${BUILD_DIR}/WhisprFlow.ipa"
+IPA_PATH="${BUILD_DIR}/TalkFlow.ipa"
 
 cd "${ROOT_DIR}"
 
@@ -16,11 +16,11 @@ fi
 
 if ! command -v xcodebuild >/dev/null 2>&1 || ! xcodebuild -version >/dev/null 2>&1; then
   echo "Erreur : Xcode.app complet est requis pour compiler l'IPA en local." >&2
-  echo "Astuce : pousse le repo sur GitHub pour générer WhisprFlow.ipa automatiquement via GitHub Actions." >&2
+  echo "Astuce : pousse le repo sur GitHub pour générer TalkFlow.ipa automatiquement via GitHub Actions." >&2
   exit 1
 fi
 
-echo "==> Génération de WhisprFlow.xcodeproj via XcodeGen..."
+echo "==> Génération de TalkFlow.xcodeproj via XcodeGen..."
 xcodegen generate --spec project.yml
 
 echo "==> Nettoyage du dossier build/..."
@@ -29,8 +29,8 @@ mkdir -p "${PAYLOAD_DIR}"
 
 echo "==> Compilation Release pour iOS (non signé pour SideStore)..."
 xcodebuild \
-  -project WhisprFlow.xcodeproj \
-  -scheme WhisprFlow \
+  -project TalkFlow.xcodeproj \
+  -scheme TalkFlow \
   -configuration Release \
   -destination "generic/platform=iOS" \
   -derivedDataPath "${DERIVED_DATA_DIR}" \
@@ -40,21 +40,21 @@ xcodebuild \
   AD_HOC_CODE_SIGNING_ALLOWED=YES \
   build
 
-APP_PATH="${DERIVED_DATA_DIR}/Build/Products/Release-iphoneos/WhisprFlow.app"
+APP_PATH="${DERIVED_DATA_DIR}/Build/Products/Release-iphoneos/TalkFlow.app"
 if [[ ! -d "${APP_PATH}" ]]; then
   echo "Erreur : bundle introuvable à ${APP_PATH}" >&2
   exit 1
 fi
 
 echo "==> Packaging de ${IPA_PATH}..."
-cp -R "${APP_PATH}" "${PAYLOAD_DIR}/WhisprFlow.app"
+cp -R "${APP_PATH}" "${PAYLOAD_DIR}/TalkFlow.app"
 
 echo "==> Ad-hoc fakesign inside-out (PlugIns puis App pour compatibilité SideStore/iLoader)..."
-if [[ -d "${PAYLOAD_DIR}/WhisprFlow.app/PlugIns" ]]; then
-  find "${PAYLOAD_DIR}/WhisprFlow.app/PlugIns" -maxdepth 1 -name "*.appex" -exec \
+if [[ -d "${PAYLOAD_DIR}/TalkFlow.app/PlugIns" ]]; then
+  find "${PAYLOAD_DIR}/TalkFlow.app/PlugIns" -maxdepth 1 -name "*.appex" -exec \
     codesign --force --sign "-" --timestamp=none {} +
 fi
-codesign --force --sign "-" --timestamp=none "${PAYLOAD_DIR}/WhisprFlow.app"
+codesign --force --sign "-" --timestamp=none "${PAYLOAD_DIR}/TalkFlow.app"
 
 (
   cd "${BUILD_DIR}"

@@ -26,8 +26,8 @@ jobs:
           sudo xcode-select -s "${XCODE_APP}"
           xcodebuild -version
 
-      - name: Run WhisprCore unit tests
-        run: swift test --package-path Packages/WhisprCore
+      - name: Run TalkFlowCore unit tests
+        run: swift test --package-path Packages/TalkFlowCore
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -37,16 +37,16 @@ jobs:
           chmod +x scripts/build-ipa.sh
           ./scripts/build-ipa.sh
 
-      - name: Upload WhisprFlow.ipa artifact
+      - name: Upload TalkFlow.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WhisprFlow-IPA
-          path: build/WhisprFlow.ipa
+          name: TalkFlow-IPA
+          path: build/TalkFlow.ipa
           retention-days: 30
 
       - name: Publish GitHub Release on version tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/WhisprFlow.ipa
+          files: build/TalkFlow.ipa
           generate_release_notes: true

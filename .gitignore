@@ -1,5 +1,5 @@
 # Xcode & generated project
-WhisprFlow.xcodeproj/
+TalkFlow.xcodeproj/
 *.xcworkspace/
 !*.xcworkspace/contents.xcworkspacedata
 xcuserdata/
@@ -15,8 +15,8 @@ build/
 # Swift Package Manager
 .build/
 .swiftpm/
-Packages/WhisprCore/.build/
-Packages/WhisprCore/.swiftpm/
+Packages/TalkFlowCore/.build/
+Packages/TalkFlowCore/.swiftpm/
 
 # Secrets & local env
 .env

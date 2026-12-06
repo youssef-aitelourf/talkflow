@@ -1,0 +1,318 @@
+import Foundation
+import Testing
+@testable import TalkFlowCore
+
+private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    static func setHandler(_ newHandler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data)) {
+        lock.lock()
+        defer { lock.unlock() }
+        handler = newHandler
+    }
+
+    static func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        handler = nil
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let currentHandler = Self.handler
+        Self.lock.unlock()
+
+        guard let currentHandler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+
+        do {
+            let (response, data) = try currentHandler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite(.serialized)
+struct TranscriptionClientTests {
+    private func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    private func requestBodyData(from request: URLRequest) -> Data? {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        let bufferSize = 4096
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+        while stream.hasBytesAvailable {
+            let read = stream.read(buffer, maxLength: bufferSize)
+            if read > 0 {
+                data.append(buffer, count: read)
+            } else {
+                break
+            }
+        }
+        return data
+    }
+
+    @Test("OpenRouter request payload & headers match input_audio schema")
+    func openRouterPayloadAndHeaders() async throws {
+        defer { MockURLProtocol.reset() }
+
+        let sampleAudio = Data([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04])
+        let expectedBase64 = sampleAudio.base64EncodedString()
+
+        MockURLProtocol.setHandler { request in
+            #expect(request.url == TranscriptionProvider.openRouter.endpointURL)
+            #expect(request.httpMethod == "POST")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-or-test")
+            #expect(request.value(forHTTPHeaderField: "X-Title") == "TalkFlow")
+            #expect(request.value(forHTTPHeaderField: "HTTP-Referer") != nil)
+
+            let bodyData = try #require(requestBodyData(from: request))
+            let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(json["model"] as? String == "google/gemini-3.8-flash")
+
+            let messages = try #require(json["messages"] as? [[String: Any]])
+            #expect(messages.count == 2)
+            #expect(messages[0]["role"] as? String == "system")
+            #expect(messages[1]["role"] as? String == "user")
+
+            let parts = try #require(messages[1]["content"] as? [[String: Any]])
+            #expect(parts.count == 2)
+            #expect(parts[1]["type"] as? String == "input_audio")
+            let inputAudio = try #require(parts[1]["input_audio"] as? [String: Any])
+            #expect(inputAudio["format"] as? String == "wav")
+            #expect(inputAudio["data"] as? String == expectedBase64)
+
+            let responseJSON = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": "  On va shipper la feature demain, let's go!  "
+                  }
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (response, responseJSON)
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        let result = try await client.transcribe(
+            audioData: sampleAudio,
+            provider: .openRouter,
+            model: "google/gemini-3.8-flash",
+            apiKey: "sk-or-test",
+            systemPrompt: TranscriptionSettings.defaultSystemPrompt
+        )
+
+        #expect(result == "On va shipper la feature demain, let's go!")
+    }
+
+    @Test("Google AI Studio endpoint routing and array content response parsing")
+    func googleAIStudioRouting() async throws {
+        defer { MockURLProtocol.reset() }
+
+        let sampleAudio = Data([0x00, 0x01, 0x02])
+
+        MockURLProtocol.setHandler { request in
+            #expect(request.url == TranscriptionProvider.googleAIStudio.endpointURL)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer AIza-test")
+            #expect(request.value(forHTTPHeaderField: "X-Title") == nil)
+
+            let responseJSON = """
+            {
+              "choices": [
+                {
+                  "message": {
+                    "content": [{"type": "text", "text": "Bonjour world."}]
+                  }
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, responseJSON)
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        let result = try await client.transcribe(
+            audioData: sampleAudio,
+            provider: .googleAIStudio,
+            model: "",
+            apiKey: "AIza-test",
+            systemPrompt: TranscriptionSettings.defaultSystemPrompt
+        )
+
+        #expect(result == "Bonjour world.")
+    }
+
+    @Test("Missing API key fails before network call")
+    func missingAPIKey() async {
+        let client = TranscriptionClient(session: makeSession())
+        await #expect(throws: TranscriptionError.missingAPIKey(.openRouter)) {
+            try await client.transcribe(
+                audioData: Data([0x01]),
+                provider: .openRouter,
+                model: "google/gemini-2.5-flash",
+                apiKey: "   ",
+                systemPrompt: "Prompt"
+            )
+        }
+    }
+
+    @Test("Empty audio fails before network call")
+    func emptyAudio() async {
+        let client = TranscriptionClient(session: makeSession())
+        await #expect(throws: TranscriptionError.emptyRecording) {
+            try await client.transcribe(
+                audioData: Data(),
+                provider: .googleAIStudio,
+                model: "gemini-2.5-flash",
+                apiKey: "AIza-test",
+                systemPrompt: "Prompt"
+            )
+        }
+    }
+
+    @Test("Oversized audio fails before network call")
+    func oversizedAudio() async {
+        let client = TranscriptionClient(session: makeSession(), maxAudioBytes: 1024)
+        let oversized = Data(repeating: 0x01, count: 2048)
+
+        do {
+            _ = try await client.transcribe(
+                audioData: oversized,
+                provider: .openRouter,
+                model: "google/gemini-2.5-flash",
+                apiKey: "sk-or-test",
+                systemPrompt: "Prompt"
+            )
+            Issue.record("Expected audioTooLarge error")
+        } catch let error as TranscriptionError {
+            if case .audioTooLarge = error {
+                // Expected
+            } else {
+                Issue.record("Unexpected TranscriptionError: \(error)")
+            }
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    @Test("HTTP 401 maps to invalidAPIKey")
+    func http401Mapping() async {
+        defer { MockURLProtocol.reset() }
+
+        MockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+            let body = #"{"error":{"message":"Invalid auth"}}"#.data(using: .utf8)!
+            return (response, body)
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        await #expect(throws: TranscriptionError.invalidAPIKey(.openRouter)) {
+            try await client.transcribe(
+                audioData: Data([0x01, 0x02]),
+                provider: .openRouter,
+                model: "google/gemini-2.5-flash",
+                apiKey: "bad-key",
+                systemPrompt: "Prompt"
+            )
+        }
+    }
+
+    @Test("HTTP 429 maps to quotaExceeded")
+    func http429Mapping() async {
+        defer { MockURLProtocol.reset() }
+
+        MockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!
+            let body = #"[{"error":{"message":"Rate limit"}}]"#.data(using: .utf8)!
+            return (response, body)
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        await #expect(throws: TranscriptionError.quotaExceeded(.googleAIStudio)) {
+            try await client.transcribe(
+                audioData: Data([0x01, 0x02]),
+                provider: .googleAIStudio,
+                model: "gemini-2.5-flash",
+                apiKey: "AIza-test",
+                systemPrompt: "Prompt"
+            )
+        }
+    }
+
+    @Test("Offline URLError maps to networkUnavailable")
+    func offlineURLErrorMapping() async {
+        defer { MockURLProtocol.reset() }
+
+        MockURLProtocol.setHandler { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        await #expect(throws: TranscriptionError.networkUnavailable) {
+            try await client.transcribe(
+                audioData: Data([0x01, 0x02]),
+                provider: .googleAIStudio,
+                model: "gemini-2.5-flash",
+                apiKey: "AIza-test",
+                systemPrompt: "Prompt"
+            )
+        }
+    }
+
+    @Test("Connection check succeeds on HTTP 200")
+    func connectionCheckSucceeds() async throws {
+        defer { MockURLProtocol.reset() }
+
+        MockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let body = #"{"choices":[{"message":{"content":"OK"}}]}"#.data(using: .utf8)!
+            return (response, body)
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        try await client.testConnection(
+            provider: .googleAIStudio,
+            model: "gemini-2.5-flash",
+            apiKey: "AIza-test"
+        )
+    }
+}
