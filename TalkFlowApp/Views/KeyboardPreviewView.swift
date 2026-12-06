@@ -36,7 +36,7 @@ struct KeyboardPreviewView: View {
 
                 Text(text.isEmpty ? "Tape un mot ici…" : text)
                     .font(.title3)
-                    .foregroundStyle(text.isEmpty ? .secondary : .white)
+                    .foregroundStyle(text.isEmpty ? Color.white.opacity(0.45) : Color.white)
                     .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
                     .padding(14)
                     .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
