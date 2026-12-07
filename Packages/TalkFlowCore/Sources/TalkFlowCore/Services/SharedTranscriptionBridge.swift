@@ -2,6 +2,7 @@ import Foundation
 
 public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     public let provider: TranscriptionProvider
+    public let hostedAPIBaseURL: String
     public let model: String
     public let apiKey: String
     public let systemPrompt: String
@@ -11,7 +12,8 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     public let updatedAt: Date
 
     public init(
-        provider: TranscriptionProvider,
+        provider: TranscriptionProvider = .hostedAPI,
+        hostedAPIBaseURL: String = TranscriptionSettings.defaultHostedAPIBaseURL,
         model: String,
         apiKey: String,
         systemPrompt: String,
@@ -21,6 +23,7 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
         updatedAt: Date = Date()
     ) {
         self.provider = provider
+        self.hostedAPIBaseURL = hostedAPIBaseURL
         self.model = model
         self.apiKey = apiKey
         self.systemPrompt = systemPrompt
@@ -31,12 +34,15 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case provider, model, apiKey, systemPrompt, customDictionary, snippets, customInstructions, updatedAt
+        case provider, hostedAPIBaseURL, model, apiKey, systemPrompt, customDictionary, snippets, customInstructions, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.provider = try c.decode(TranscriptionProvider.self, forKey: .provider)
+        let decodedURL = try c.decodeIfPresent(String.self, forKey: .hostedAPIBaseURL)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.hostedAPIBaseURL = decodedURL.isEmpty ? TranscriptionSettings.defaultHostedAPIBaseURL : decodedURL
         self.model = try c.decode(String.self, forKey: .model)
         self.apiKey = try c.decode(String.self, forKey: .apiKey)
         self.systemPrompt = try c.decode(String.self, forKey: .systemPrompt)
@@ -47,7 +53,11 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     }
 
     public var isUsable: Bool {
-        !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if provider == .hostedAPI {
+            return hasKey && !hostedAPIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return hasKey
     }
 
     /// Rebuilds the prompt dynamically when the user switches tone/style right inside the keyboard menu.

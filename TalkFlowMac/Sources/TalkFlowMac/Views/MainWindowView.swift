@@ -103,8 +103,8 @@ private struct MacHomeTabView: View {
                         .frame(width: 8, height: 8)
                     Text(
                         viewModel.hasActiveAPIKey
-                            ? "\(viewModel.settings.provider.displayName) · \(viewModel.settings.activeModel)"
-                            : "Clé API non configurée"
+                            ? "TalkFlow API · \(viewModel.settings.activeModel)"
+                            : "Token TalkFlow API non configuré"
                     )
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -581,30 +581,29 @@ private struct MacSettingsTabView: View {
                 .padding(.vertical, 4)
             }
 
-            Section("Fournisseur IA & Clé API (Keychain macOS)") {
-                Picker("Fournisseur", selection: $viewModel.settings.provider) {
-                    ForEach(TranscriptionProvider.allCases) { provider in
-                        Text(provider.displayName).tag(provider)
-                    }
-                }
+            Section("Serveur TalkFlow API (VPS Contabo · Keychain macOS)") {
+                TextField(
+                    "URL du serveur",
+                    text: $viewModel.settings.hostedAPIBaseURL
+                )
 
                 TextField(
                     "Modèle",
                     text: Binding(
                         get: { viewModel.settings.activeModel },
-                        set: { viewModel.settings.activeModel = $0 }
+                        set: { viewModel.settings.setModel($0, for: .hostedAPI) }
                     )
                 )
 
                 HStack {
                     SecureField(
                         viewModel.hasActiveAPIKey
-                            ? "Clé enregistrée (\(viewModel.maskedAPIKey(for: viewModel.settings.provider)))"
-                            : "Colle ta clé API",
+                            ? "Token enregistré (\(viewModel.maskedAPIKey(for: .hostedAPI)))"
+                            : "Colle ton token Bearer TalkFlow API",
                         text: $apiKeyInput
                     )
                     Button("Enregistrer") {
-                        viewModel.saveAPIKey(apiKeyInput, for: viewModel.settings.provider)
+                        viewModel.saveAPIKey(apiKeyInput, for: .hostedAPI)
                         apiKeyInput = ""
                     }
                     .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

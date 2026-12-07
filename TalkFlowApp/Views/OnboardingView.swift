@@ -172,25 +172,26 @@ struct OnboardingView: View {
     private var apiKeyStepView: some View {
         VStack(spacing: 16) {
             stepHero(
-                icon: "key.fill",
+                icon: "server.rack",
                 color: .orange,
-                title: "Connecter ta clé API",
-                subtitle: "Ta clé est chiffrée dans le Keychain iOS. Recommandé : Google AI Studio avec gemini-3.8-flash (~0,0013 $/paragraphe)."
+                title: "Connecter ton serveur TalkFlow",
+                subtitle: "Entre l'URL de ton API VPS Contabo et ton token Bearer (chiffré dans le Keychain iOS)."
             )
 
-            Picker("Provider", selection: $viewModel.settings.provider) {
-                ForEach(TranscriptionProvider.allCases) { provider in
-                    Text(provider.displayName).tag(provider)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            if viewModel.setupStatus.hasAPIKey, let masked = viewModel.maskedAPIKey(for: viewModel.settings.provider) {
-                doneBadge("Clé enregistrée (\(masked))")
+            if viewModel.setupStatus.hasAPIKey, let masked = viewModel.maskedAPIKey(for: .hostedAPI) {
+                doneBadge("Token enregistré (\(masked))")
             }
 
             VStack(spacing: 12) {
-                SecureField(viewModel.settings.provider.apiKeyPlaceholder, text: $apiKeyDraft)
+                TextField(TranscriptionSettings.defaultHostedAPIBaseURL, text: $viewModel.settings.hostedAPIBaseURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .font(.footnote.monospaced())
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+
+                SecureField(TranscriptionProvider.hostedAPI.apiKeyPlaceholder, text: $apiKeyDraft)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.body.monospaced())
@@ -400,7 +401,8 @@ struct OnboardingView: View {
         isTestingKey = true
 
         do {
-            try viewModel.saveAPIKey(draft, for: viewModel.settings.provider)
+            viewModel.settings.provider = .hostedAPI
+            try viewModel.saveAPIKey(draft, for: .hostedAPI)
             apiKeyDraft = ""
         } catch {
             isTestingKey = false

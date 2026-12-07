@@ -5,6 +5,7 @@ struct SettingsView: View {
     @Bindable var viewModel: DictationViewModel
     @Environment(\.dismiss) private var dismiss
 
+    @State private var serverURLDraft: String = ""
     @State private var apiKeyDraft: String = ""
     @State private var modelDraft: String = ""
     @State private var newWordDraft: String = ""
@@ -16,7 +17,6 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 keyboardSetupSection
-                providerSection
                 apiKeySection
                 modelSection
                 styleSection
@@ -98,28 +98,28 @@ struct SettingsView: View {
         }
     }
 
-    private var providerSection: some View {
-        Section {
-            Picker("Provider", selection: $viewModel.settings.provider) {
-                ForEach(TranscriptionProvider.allCases) { provider in
-                    Text(provider.displayName).tag(provider)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            Text(viewModel.settings.provider.helperDescription)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        } header: {
-            Text("Service de transcription")
-        }
-    }
-
     private var apiKeySection: some View {
         Section {
-            if let masked = viewModel.maskedAPIKey(for: viewModel.settings.provider) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("URL du serveur VPS")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField(TranscriptionSettings.defaultHostedAPIBaseURL, text: $serverURLDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .font(.body.monospaced())
+                    .onSubmit {
+                        commitDrafts()
+                    }
+                    .onChange(of: serverURLDraft) { _, newValue in
+                        viewModel.settings.hostedAPIBaseURL = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+            }
+
+            if let masked = viewModel.maskedAPIKey(for: .hostedAPI) {
                 HStack {
-                    Label("Clé stockée dans le Keychain", systemImage: "lock.shield.fill")
+                    Label("Token stocké dans le Keychain", systemImage: "lock.shield.fill")
                         .font(.footnote)
                         .foregroundStyle(.green)
                     Spacer()
@@ -128,12 +128,12 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Label("Aucune clé enregistrée pour \(viewModel.settings.provider.shortName)", systemImage: "exclamationmark.circle")
+                Label("Aucun token TalkFlow API enregistré", systemImage: "exclamationmark.circle")
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
 
-            SecureField(viewModel.settings.provider.apiKeyPlaceholder, text: $apiKeyDraft)
+            SecureField(TranscriptionProvider.hostedAPI.apiKeyPlaceholder, text: $apiKeyDraft)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.body.monospaced())
@@ -146,7 +146,7 @@ struct SettingsView: View {
 
                 Spacer()
 
-                if viewModel.hasAPIKey(for: viewModel.settings.provider) {
+                if viewModel.hasAPIKey(for: .hostedAPI) {
                     Button("Supprimer", role: .destructive) {
                         deleteKey()
                     }
@@ -182,9 +182,9 @@ struct SettingsView: View {
                     .foregroundStyle(.red)
             }
         } header: {
-            Text("Clé API (\(viewModel.settings.provider.displayName))")
+            Text("Serveur TalkFlow API (VPS)")
         } footer: {
-            Text("La clé est chiffrée dans le Keychain iOS et n'est jamais enregistrée en clair ni dans le code.")
+            Text("Tes clés Google/OpenRouter restent uniquement sur ton VPS Contabo. Le token Bearer est chiffré dans le Keychain iOS.")
         }
     }
 
@@ -375,12 +375,18 @@ struct SettingsView: View {
     }
 
     private func syncDraftsForCurrentProvider() {
+        serverURLDraft = viewModel.settings.hostedAPIBaseURL
         apiKeyDraft = ""
         modelDraft = viewModel.settings.activeModel
     }
 
     private func commitDrafts() {
-        viewModel.settings.setModel(modelDraft, for: viewModel.settings.provider)
+        let trimmedURL = serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        viewModel.settings.hostedAPIBaseURL = trimmedURL.isEmpty
+            ? TranscriptionSettings.defaultHostedAPIBaseURL
+            : trimmedURL
+        viewModel.settings.provider = .hostedAPI
+        viewModel.settings.setModel(modelDraft, for: .hostedAPI)
     }
 
     private func addWord() {
@@ -395,10 +401,11 @@ struct SettingsView: View {
     }
 
     private func saveKey() {
+        commitDrafts()
         do {
-            try viewModel.saveAPIKey(apiKeyDraft, for: viewModel.settings.provider)
+            try viewModel.saveAPIKey(apiKeyDraft, for: .hostedAPI)
             apiKeyDraft = ""
-            keychainFeedback = "Clé enregistrée dans le Keychain."
+            keychainFeedback = "Token enregistré dans le Keychain."
         } catch {
             keychainFeedback = error.localizedDescription
         }
@@ -406,9 +413,9 @@ struct SettingsView: View {
 
     private func deleteKey() {
         do {
-            try viewModel.deleteAPIKey(for: viewModel.settings.provider)
+            try viewModel.deleteAPIKey(for: .hostedAPI)
             apiKeyDraft = ""
-            keychainFeedback = "Clé supprimée du Keychain."
+            keychainFeedback = "Token supprimé du Keychain."
         } catch {
             keychainFeedback = error.localizedDescription
         }

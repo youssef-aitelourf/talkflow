@@ -114,8 +114,14 @@ final class MacDictationViewModel {
             self.autoStopOnSilenceInHandsFree = true
         }
 
-        // First-launch convenience: bootstrap API key from local .env into macOS Keychain if Keychain is empty
-        MacLocalBootstrap.bootstrapAPIKeysFromLocalEnvIfNeeded(secretStore: secretStore)
+        // First-launch convenience: bootstrap TalkFlow API URL & Bearer token from local .env into macOS Keychain ONCE
+        var loadedSettings = self.settings
+        MacLocalBootstrap.bootstrapHostedAPIFromLocalEnvIfNeeded(secretStore: secretStore, settings: &loadedSettings)
+        loadedSettings.provider = .hostedAPI
+        if loadedSettings != self.settings {
+            self.settings = loadedSettings
+            settingsStore.save(loadedSettings)
+        }
         refreshAPIKeyStatuses()
         refreshPermissions()
         configureHotkeys()
@@ -333,10 +339,14 @@ final class MacDictationViewModel {
         state = .transcribing
         syncHUDVisibility()
 
-        let provider = settings.provider
+        let provider = TranscriptionProvider.hostedAPI
         let model = settings.activeModel
         let style = settings.style
         let prompt = settings.effectiveSystemPrompt
+        let baseURL = settings.hostedAPIBaseURL
+        let dictionary = settings.customDictionary
+        let snippets = settings.snippets
+        let instructions = settings.customInstructions
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -348,7 +358,14 @@ final class MacDictationViewModel {
                     provider: provider,
                     model: model,
                     apiKey: apiKey,
-                    systemPrompt: prompt
+                    systemPrompt: prompt,
+                    baseURL: baseURL,
+                    style: style,
+                    customDictionary: dictionary,
+                    snippets: snippets,
+                    customInstructions: instructions,
+                    device: "macos",
+                    durationSeconds: audio.durationSeconds
                 )
                 self.currentText = text
                 let record = TranscriptionRecord(
@@ -443,11 +460,16 @@ final class MacDictationViewModel {
 
     func testConnection() async {
         connectionTestState = .testing
-        let provider = settings.provider
+        let provider = TranscriptionProvider.hostedAPI
         let model = settings.activeModel
         let key = cachedAPIKey(for: provider)
         do {
-            try await client.testConnection(provider: provider, model: model, apiKey: key)
+            try await client.testConnection(
+                provider: provider,
+                model: model,
+                apiKey: key,
+                baseURL: settings.hostedAPIBaseURL
+            )
             connectionTestState = .success
         } catch {
             connectionTestState = .failure(error.localizedDescription)
@@ -520,7 +542,7 @@ final class MacDictationViewModel {
         retryingPendingID = pending.id
         defer { retryingPendingID = nil }
 
-        let provider = settings.provider
+        let provider = TranscriptionProvider.hostedAPI
         let model = settings.activeModel
         let prompt = pending.style.buildSystemPrompt(
             customDictionary: settings.customDictionary,
@@ -536,7 +558,14 @@ final class MacDictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt
+                systemPrompt: prompt,
+                baseURL: settings.hostedAPIBaseURL,
+                style: pending.style,
+                customDictionary: settings.customDictionary,
+                snippets: settings.snippets,
+                customInstructions: settings.customInstructions,
+                device: "macos",
+                durationSeconds: pending.durationSeconds
             )
             currentText = text
             let record = TranscriptionRecord(
