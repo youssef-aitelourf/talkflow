@@ -287,7 +287,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private let bridge = SharedTranscriptionBridge()
     private let pendingAudioStore = PendingAudioStore()
-    private let flowClient = FlowSessionClient()
+    private lazy var flowClient = FlowSessionClient(authToken: bridge.loadOrCreateFlowBridgeToken())
     private let transcriptionClient = TranscriptionClient()
     private let secretStore = KeychainSecretStore(service: "com.youssef.talkflow.keyboard.cache")
     private let spellChecker = SpellCheckerEngine()

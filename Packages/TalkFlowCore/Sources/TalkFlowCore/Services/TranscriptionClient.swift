@@ -576,9 +576,13 @@ public struct TranscriptionClient: Sendable {
         guard !trimmed.isEmpty,
               let url = URL(string: "\(trimmed)\(path)"),
               let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              url.host != nil else {
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
             throw TranscriptionError.serverError(statusCode: 0, message: "URL du serveur TalkFlow API invalide.")
+        }
+        let isLocalLoopback = (host == "127.0.0.1" || host == "localhost")
+        guard scheme == "https" || (scheme == "http" && isLocalLoopback) else {
+            throw TranscriptionError.serverError(statusCode: 0, message: "Connexion HTTPS obligatoire pour TalkFlow API.")
         }
         return url
     }

@@ -171,7 +171,7 @@ final class WebAudioCapture: NSObject {
     }
 
     private static let captureHTML = """
-    <!doctype html><html><body><script>
+    <!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'"></head><body><script>
     const targetRate = 16000;
     const post = msg => window.webkit.messageHandlers.capture.postMessage(msg);
     const encodeInt16 = samples => {
@@ -285,7 +285,23 @@ extension WebAudioCapture: WKUIDelegate, WKNavigationDelegate {
         type: WKMediaCaptureType,
         decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
     ) {
-        decisionHandler(type == .microphone ? .grant : .deny)
+        let isTrustedOrigin = origin.protocol == "https" && origin.host == "talkflow-dictation.invalid"
+        decisionHandler((type == .microphone && isTrustedOrigin) ? .grant : .deny)
+    }
+
+    @objc
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        let allowed = url.absoluteString == "about:blank"
+            || (url.scheme == "https" && url.host == "talkflow-dictation.invalid")
+        decisionHandler(allowed ? .allow : .cancel)
     }
 
     @objc

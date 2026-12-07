@@ -51,6 +51,22 @@ public final class PendingAudioStore {
         self.directoryURL = resolvedDir
         self.indexURL = resolvedDir.appendingPathComponent("pending_audio_index.json")
         try? fileManager.createDirectory(at: resolvedDir, withIntermediateDirectories: true)
+        Self.excludeFromBackup(resolvedDir)
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+    }
+
+    private static var secureWriteOptions: Data.WritingOptions {
+        #if os(iOS)
+        return [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        #else
+        return [.atomic]
+        #endif
     }
 
     public static func defaultDirectoryURL(fileManager: FileManager = .default) -> URL {
@@ -95,7 +111,8 @@ public final class PendingAudioStore {
         let fileURL = directoryURL.appendingPathComponent(fileName)
 
         do {
-            try audioData.write(to: fileURL, options: .atomic)
+            try audioData.write(to: fileURL, options: Self.secureWriteOptions)
+            Self.excludeFromBackup(fileURL)
         } catch {
             return nil
         }
@@ -160,7 +177,8 @@ public final class PendingAudioStore {
 
     private func writeIndex(_ records: [PendingAudioRecord]) {
         if let data = try? JSONEncoder().encode(records) {
-            try? data.write(to: indexURL, options: .atomic)
+            try? data.write(to: indexURL, options: Self.secureWriteOptions)
+            Self.excludeFromBackup(indexURL)
         }
     }
 }

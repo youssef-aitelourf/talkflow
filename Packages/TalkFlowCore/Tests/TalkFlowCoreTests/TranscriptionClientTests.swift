@@ -517,6 +517,13 @@ struct TranscriptionClientTests {
         #expect(history.count == 1)
         #expect(history[0].id == sampleRecordID)
         #expect(history[0].deviceDisplayName == "Clavier iOS")
+
+        // Enforce HTTPS for non-loopback remote hosts
+        #expect(throws: TranscriptionError.self) {
+            _ = try TranscriptionClient.hostedEndpointURL(baseURL: "http://evil.example.com", path: "/v1/health")
+        }
+        let localURL = try TranscriptionClient.hostedEndpointURL(baseURL: "http://127.0.0.1:8000", path: "/v1/health")
+        #expect(localURL.absoluteString == "http://127.0.0.1:8000/v1/health")
     }
 
     @Test("Output sanitizer strips double spaces, em/en-dashes, trailing line spaces, and excess blank lines")

@@ -164,7 +164,8 @@ final class DictationViewModel {
         syncKeyboardHistory()
         if flowServer == nil {
             let handler = FlowSessionBridgeHandler(viewModel: self)
-            let server = FlowSessionServer(handler: handler)
+            let token = sharedBridge.loadOrCreateFlowBridgeToken()
+            let server = FlowSessionServer(authToken: token, handler: handler)
             try? server.start()
             flowServer = server
         }

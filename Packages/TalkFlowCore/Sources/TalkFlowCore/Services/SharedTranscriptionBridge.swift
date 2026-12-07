@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import Security
 
 public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     public let provider: TranscriptionProvider
@@ -108,16 +110,24 @@ public final class SharedTranscriptionBridge {
     private static let keyboardHapticsKey = "talkflow.bridge.keyboardHaptics.v1"
     private static let keyboardConfigKey = "talkflow.bridge.keyboardConfig.v1"
     private static let keyboardHistoryQueueKey = "talkflow.bridge.keyboardHistoryQueue.v1"
+    private static let encryptedConfigFileName = "kb_config.enc"
+    private static let bridgeKeyFileName = "bridge.key"
+    private static let bridgeAuthTokenFileName = "flow_bridge.tok"
 
     public let appGroupID: String?
     private let defaults: UserDefaults?
+    private let secureContainerDir: URL?
 
     public init(appGroupID: String? = SharedTranscriptionBridge.discoverAppGroupID()) {
         self.appGroupID = appGroupID
         if let appGroupID, let shared = UserDefaults(suiteName: appGroupID) {
             self.defaults = shared
+            self.secureContainerDir = FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: appGroupID)?
+                .appendingPathComponent("SecureBridge", isDirectory: true)
         } else {
             self.defaults = nil
+            self.secureContainerDir = nil
         }
     }
 
@@ -125,6 +135,7 @@ public final class SharedTranscriptionBridge {
     public init(defaults: UserDefaults, appGroupID: String? = "group.talkflow.test") {
         self.appGroupID = appGroupID
         self.defaults = defaults
+        self.secureContainerDir = nil
     }
 
     public var isAppGroupAvailable: Bool {
@@ -199,24 +210,127 @@ public final class SharedTranscriptionBridge {
     }
 
     public func saveKeyboardConfig(_ config: SharedKeyboardTranscriptionConfig) {
-        guard let defaults, let data = try? JSONEncoder().encode(config) else {
+        guard let data = try? JSONEncoder().encode(config) else {
             return
         }
-        defaults.set(data, forKey: Self.keyboardConfigKey)
+        // Always scrub any legacy plaintext copy from UserDefaults
+        defaults?.removeObject(forKey: Self.keyboardConfigKey)
+
+        if let dir = ensureSecureContainerDir(),
+           let key = loadOrCreateBridgeKey(in: dir),
+           let sealed = try? AES.GCM.seal(data, using: key).combined {
+            let fileURL = dir.appendingPathComponent(Self.encryptedConfigFileName)
+            try? sealed.write(to: fileURL, options: Self.secureWriteOptions)
+            Self.excludeFromBackup(fileURL)
+            return
+        }
+        // Fallback for unit-test UserDefaults suites without an App Group filesystem container
+        defaults?.set(data, forKey: Self.keyboardConfigKey)
     }
 
     public func clearKeyboardConfig() {
         defaults?.removeObject(forKey: Self.keyboardConfigKey)
+        if let dir = secureContainerDir {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(Self.encryptedConfigFileName))
+        }
     }
 
     public func readKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
+        if let dir = secureContainerDir {
+            let fileURL = dir.appendingPathComponent(Self.encryptedConfigFileName)
+            if let sealedData = try? Data(contentsOf: fileURL),
+               let key = loadBridgeKey(in: dir),
+               let box = try? AES.GCM.SealedBox(combined: sealedData),
+               let plaintext = try? AES.GCM.open(box, using: key),
+               let config = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: plaintext) {
+                return config
+            }
+        }
+        // Seamless one-time migration from legacy UserDefaults cache (and unit-test fallback)
         guard let defaults,
               let data = defaults.data(forKey: Self.keyboardConfigKey),
               let config = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: data)
         else {
             return nil
         }
+        if secureContainerDir != nil {
+            saveKeyboardConfig(config)
+        }
         return config
+    }
+
+    /// Per-install random 256-bit secret shared strictly between TalkFlowApp and TalkFlowKeyboard
+    /// to authenticate local loopback FlowSessionServer calls.
+    public func loadOrCreateFlowBridgeToken() -> String {
+        if let dir = ensureSecureContainerDir() {
+            let tokenURL = dir.appendingPathComponent(Self.bridgeAuthTokenFileName)
+            if let existing = try? String(contentsOf: tokenURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               existing.count >= 32 {
+                return existing
+            }
+            let generated = Self.randomHexToken(byteCount: 32)
+            try? Data(generated.utf8).write(to: tokenURL, options: Self.secureWriteOptions)
+            Self.excludeFromBackup(tokenURL)
+            return generated
+        }
+        let fallbackKey = "talkflow.bridge.flowToken.v1"
+        if let existing = defaults?.string(forKey: fallbackKey), existing.count >= 32 {
+            return existing
+        }
+        let generated = Self.randomHexToken(byteCount: 32)
+        defaults?.set(generated, forKey: fallbackKey)
+        return generated
+    }
+
+    private func ensureSecureContainerDir() -> URL? {
+        guard let dir = secureContainerDir else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.excludeFromBackup(dir)
+        return dir
+    }
+
+    private func loadBridgeKey(in dir: URL) -> SymmetricKey? {
+        let keyURL = dir.appendingPathComponent(Self.bridgeKeyFileName)
+        guard let raw = try? Data(contentsOf: keyURL), raw.count == 32 else { return nil }
+        return SymmetricKey(data: raw)
+    }
+
+    private func loadOrCreateBridgeKey(in dir: URL) -> SymmetricKey? {
+        if let existing = loadBridgeKey(in: dir) {
+            return existing
+        }
+        let key = SymmetricKey(size: .bits256)
+        let keyData = key.withUnsafeBytes { Data($0) }
+        let keyURL = dir.appendingPathComponent(Self.bridgeKeyFileName)
+        do {
+            try keyData.write(to: keyURL, options: Self.secureWriteOptions)
+            Self.excludeFromBackup(keyURL)
+            return key
+        } catch {
+            return nil
+        }
+    }
+
+    private static var secureWriteOptions: Data.WritingOptions {
+        #if os(iOS)
+        return [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        #else
+        return [.atomic]
+        #endif
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutable.setResourceValues(values)
+    }
+
+    private static func randomHexToken(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
     /// Queues a dictation completed inside the keyboard extension so the host app imports it into History & Stats.

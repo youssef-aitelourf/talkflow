@@ -54,16 +54,23 @@ public extension FlowSessionRequestHandling {
 /// to trigger in-place recording and receive cleaned text without leaving the host app.
 public final class FlowSessionServer: @unchecked Sendable {
     public static let defaultPort: UInt16 = 48921
+    public static let authHeaderName = "X-TalkFlow-Bridge-Token"
 
     private let port: UInt16
+    private let authToken: String
     private let handler: any FlowSessionRequestHandling
     private let queue = DispatchQueue(label: "com.youssef.talkflow.flowserver")
     private let lock = NSLock()
     private var listener: NWListener?
     private var boundPort: UInt16?
 
-    public init(port: UInt16 = FlowSessionServer.defaultPort, handler: any FlowSessionRequestHandling) {
+    public init(
+        port: UInt16 = FlowSessionServer.defaultPort,
+        authToken: String,
+        handler: any FlowSessionRequestHandling
+    ) {
         self.port = port
+        self.authToken = authToken
         self.handler = handler
     }
 
@@ -126,13 +133,24 @@ public final class FlowSessionServer: @unchecked Sendable {
                 return
             }
 
-            let firstLine = raw.split(separator: "\r\n", maxSplits: 1).first.map(String.init) ?? ""
+            let lines = raw.components(separatedBy: "\r\n")
+            let firstLine = lines.first ?? ""
             let parts = firstLine.split(separator: " ")
             let method = parts.first.map(String.init) ?? "GET"
             let target = parts.count > 1 ? String(parts[1]) : "/"
 
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if line.isEmpty { break }
+                if let sep = line.firstIndex(of: ":") {
+                    let name = String(line[..<sep]).trimmingCharacters(in: .whitespaces).lowercased()
+                    let val = String(line[line.index(after: sep)...]).trimmingCharacters(in: .whitespaces)
+                    headers[name] = val
+                }
+            }
+
             Task {
-                let (statusCode, bodyData) = await self.route(method: method, target: target)
+                let (statusCode, bodyData) = await self.route(method: method, target: target, headers: headers)
                 let response = Self.buildHTTPResponse(statusCode: statusCode, jsonBody: bodyData)
                 connection.send(content: response, completion: .contentProcessed { _ in
                     connection.cancel()
@@ -141,10 +159,24 @@ public final class FlowSessionServer: @unchecked Sendable {
         }
     }
 
-    private func route(method: String, target: String) async -> (Int, Data) {
+    private func route(method: String, target: String, headers: [String: String]) async -> (Int, Data) {
+        let encoder = JSONEncoder()
+
+        // Block any cross-origin browser / WebView CSRF attempts against 127.0.0.1
+        if headers["origin"] != nil {
+            let err = FlowActionResponse(ok: false, error: "Forbidden origin")
+            return (403, (try? encoder.encode(err)) ?? Data("{}".utf8))
+        }
+
+        // Require per-install shared bridge token on every loopback request
+        let provided = headers[Self.authHeaderName.lowercased()] ?? ""
+        guard !authToken.isEmpty, Self.constantTimeEqual(provided, authToken) else {
+            let err = FlowActionResponse(ok: false, error: "Unauthorized")
+            return (401, (try? encoder.encode(err)) ?? Data("{}".utf8))
+        }
+
         let components = URLComponents(string: "http://127.0.0.1\(target)")
         let path = components?.path ?? "/"
-        let encoder = JSONEncoder()
 
         switch (method.uppercased(), path) {
         case ("GET", "/health"):
@@ -178,11 +210,24 @@ public final class FlowSessionServer: @unchecked Sendable {
         }
     }
 
+    private static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
     private static func buildHTTPResponse(statusCode: Int, jsonBody: Data) -> Data {
         let reason: String
         switch statusCode {
         case 200: reason = "OK"
         case 400: reason = "Bad Request"
+        case 401: reason = "Unauthorized"
+        case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         default: reason = "Internal Server Error"
         }
@@ -200,18 +245,30 @@ public final class FlowSessionServer: @unchecked Sendable {
 
 public struct FlowSessionClient: Sendable {
     private let port: UInt16
+    private let authToken: String
     private let session: URLSession
 
-    public init(port: UInt16 = FlowSessionServer.defaultPort, session: URLSession = .shared) {
+    public init(
+        port: UInt16 = FlowSessionServer.defaultPort,
+        authToken: String,
+        session: URLSession = .shared
+    ) {
         self.port = port
+        self.authToken = authToken
         self.session = session
+    }
+
+    private func authorizedRequest(url: URL, method: String, timeout: TimeInterval) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        req.setValue(authToken, forHTTPHeaderField: FlowSessionServer.authHeaderName)
+        return req
     }
 
     public func checkHealth(timeout: TimeInterval = 0.35) async -> FlowHealthResponse? {
         guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = timeout
+        let req = authorizedRequest(url: url, method: "GET", timeout: timeout)
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               http.statusCode == 200,
@@ -224,9 +281,7 @@ public struct FlowSessionClient: Sendable {
 
     public func fetchConfig(timeout: TimeInterval = 0.5) async -> SharedKeyboardTranscriptionConfig? {
         guard let url = URL(string: "http://127.0.0.1:\(port)/config") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = timeout
+        let req = authorizedRequest(url: url, method: "GET", timeout: timeout)
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               http.statusCode == 200,
@@ -239,9 +294,7 @@ public struct FlowSessionClient: Sendable {
 
     public func startRecording(style: DictationStyle, timeout: TimeInterval = 2.0) async -> FlowActionResponse? {
         guard let url = URL(string: "http://127.0.0.1:\(port)/start?style=\(style.rawValue)") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = timeout
+        let req = authorizedRequest(url: url, method: "POST", timeout: timeout)
         guard let (data, _) = try? await session.data(for: req),
               let decoded = try? JSONDecoder().decode(FlowActionResponse.self, from: data)
         else {
@@ -252,9 +305,7 @@ public struct FlowSessionClient: Sendable {
 
     public func stopAndTranscribe(timeout: TimeInterval = 65.0) async -> FlowActionResponse? {
         guard let url = URL(string: "http://127.0.0.1:\(port)/stop") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = timeout
+        let req = authorizedRequest(url: url, method: "POST", timeout: timeout)
         guard let (data, _) = try? await session.data(for: req),
               let decoded = try? JSONDecoder().decode(FlowActionResponse.self, from: data)
         else {
@@ -265,9 +316,7 @@ public struct FlowSessionClient: Sendable {
 
     public func cancelRecording(timeout: TimeInterval = 2.0) async -> FlowActionResponse? {
         guard let url = URL(string: "http://127.0.0.1:\(port)/cancel") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = timeout
+        let req = authorizedRequest(url: url, method: "POST", timeout: timeout)
         guard let (data, _) = try? await session.data(for: req),
               let decoded = try? JSONDecoder().decode(FlowActionResponse.self, from: data)
         else {

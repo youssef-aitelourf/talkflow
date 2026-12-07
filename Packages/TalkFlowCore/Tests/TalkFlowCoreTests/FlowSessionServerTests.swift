@@ -42,10 +42,11 @@ private actor MockFlowHandler: FlowSessionRequestHandling {
 
 @Suite(.serialized)
 struct FlowSessionServerTests {
-    @Test("Loopback FlowSessionServer handles health, start, stop, and cancel end-to-end")
+    @Test("Loopback FlowSessionServer enforces auth token, rejects Origin CSRF, and handles flow end-to-end")
     func endToEndLoopbackFlow() async throws {
         let handler = MockFlowHandler()
-        let server = FlowSessionServer(port: 0, handler: handler)
+        let bridgeToken = "test-bridge-secret-token-1234567890"
+        let server = FlowSessionServer(port: 0, authToken: bridgeToken, handler: handler)
         try server.start()
         defer { server.stop() }
 
@@ -59,7 +60,19 @@ struct FlowSessionServerTests {
         }
         let port = try #require(boundPort)
 
-        let client = FlowSessionClient(port: port)
+        // Unauthorized caller must be rejected (401)
+        let unauthClient = FlowSessionClient(port: port, authToken: "wrong-token")
+        #expect(await unauthClient.checkHealth(timeout: 1.0) == nil)
+        #expect(await unauthClient.fetchConfig(timeout: 1.0) == nil)
+
+        // Cross-origin browser request must be rejected (403) even with valid token
+        var csrfReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/config")!)
+        csrfReq.setValue("https://evil.example", forHTTPHeaderField: "Origin")
+        csrfReq.setValue(bridgeToken, forHTTPHeaderField: FlowSessionServer.authHeaderName)
+        let (_, csrfResp) = try await URLSession.shared.data(for: csrfReq)
+        #expect((csrfResp as? HTTPURLResponse)?.statusCode == 403)
+
+        let client = FlowSessionClient(port: port, authToken: bridgeToken)
 
         let health1 = try #require(await client.checkHealth(timeout: 2.0))
         #expect(health1.active)
