@@ -475,14 +475,7 @@ final class KeyboardViewController: UIInputViewController {
                             provider: config.provider,
                             model: config.model,
                             apiKey: config.apiKey,
-                            systemPrompt: config.effectiveSystemPrompt(for: style),
-                            baseURL: config.hostedAPIBaseURL,
-                            style: style,
-                            customDictionary: config.customDictionary,
-                            snippets: config.snippets,
-                            customInstructions: config.customInstructions,
-                            device: "ios-keyboard",
-                            durationSeconds: TimeInterval(elapsed)
+                            systemPrompt: config.effectiveSystemPrompt(for: style)
                         )
                         let record = TranscriptionRecord(
                             text: text,
@@ -971,7 +964,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         guard let config = dictationSession.activeConfig ?? cachedConfig, config.isUsable else {
             setDictationMode(.idle)
-            flashStatus("Connecte-toi dans TalkFlow")
+            flashStatus("Clé API manquante")
             return
         }
 
@@ -991,14 +984,7 @@ final class KeyboardViewController: UIInputViewController {
                     provider: config.provider,
                     model: config.model,
                     apiKey: config.apiKey,
-                    systemPrompt: effectivePrompt,
-                    baseURL: config.hostedAPIBaseURL,
-                    style: style,
-                    customDictionary: config.customDictionary,
-                    snippets: config.snippets,
-                    customInstructions: config.customInstructions,
-                    device: "ios-keyboard",
-                    durationSeconds: durationSeconds
+                    systemPrompt: effectivePrompt
                 )
 
                 // Always persist into shared History & Bridge so nothing is ever lost (even across rotation/dismissal)

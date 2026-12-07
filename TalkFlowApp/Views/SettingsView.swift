@@ -5,22 +5,18 @@ struct SettingsView: View {
     @Bindable var viewModel: DictationViewModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var serverURLDraft: String = ""
-    @State private var authMode: Int = 0 // 0 = Connexion, 1 = Inscription
-    @State private var emailDraft: String = ""
-    @State private var passwordDraft: String = ""
-    @State private var displayNameDraft: String = ""
-    @State private var inviteCodeDraft: String = ""
-    @State private var showServerURLField: Bool = false
+    @State private var apiKeyDraft: String = ""
     @State private var modelDraft: String = ""
     @State private var newWordDraft: String = ""
     @State private var newSnippetTrigger: String = ""
     @State private var newSnippetExpansion: String = ""
+    @State private var keychainFeedback: String?
 
     var body: some View {
         NavigationStack {
             Form {
                 keyboardSetupSection
+                providerSection
                 apiKeySection
                 modelSection
                 styleSection
@@ -44,6 +40,7 @@ struct SettingsView: View {
             .onChange(of: viewModel.settings.provider) { _, _ in
                 syncDraftsForCurrentProvider()
                 viewModel.connectionTestState = .idle
+                keychainFeedback = nil
             }
         }
     }
@@ -101,144 +98,111 @@ struct SettingsView: View {
         }
     }
 
+    private var providerSection: some View {
+        Section {
+            Picker("Provider", selection: $viewModel.settings.provider) {
+                ForEach(TranscriptionProvider.allCases) { provider in
+                    Text(provider.displayName).tag(provider)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(viewModel.settings.provider.helperDescription)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("Service de transcription")
+        }
+    }
+
     private var apiKeySection: some View {
         Section {
-            if let user = viewModel.currentUser, viewModel.hasActiveAPIKey {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.accentColor.opacity(0.16))
-                            .frame(width: 42, height: 42)
-                        Text(user.initials)
-                            .font(.subheadline.bold())
-                            .foregroundStyle(Color.accentColor)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(user.displayName)
-                            .font(.headline)
-                        Text(user.email)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer()
-
-                    Image(systemName: "checkmark.seal.fill")
+            if let masked = viewModel.maskedAPIKey(for: viewModel.settings.provider) {
+                HStack {
+                    Label("Clé stockée dans le Keychain", systemImage: "lock.shield.fill")
+                        .font(.footnote)
                         .foregroundStyle(.green)
-                }
-                .padding(.vertical, 2)
-
-                Button {
-                    Task { await viewModel.syncFromCloud() }
-                } label: {
-                    HStack {
-                        Label("Synchroniser historique & réglages", systemImage: "arrow.triangle.2.circlepath")
-                        Spacer()
-                        if viewModel.isSyncingCloud {
-                            ProgressView()
-                        }
-                    }
-                }
-                .disabled(viewModel.isSyncingCloud)
-
-                Button(role: .destructive) {
-                    Task { await viewModel.logout() }
-                } label: {
-                    Label("Se déconnecter", systemImage: "rectangle.portrait.and.arrow.right")
+                    Spacer()
+                    Text(masked)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
                 }
             } else {
-                Picker("Mode", selection: $authMode) {
-                    Text("Connexion").tag(0)
-                    Text("Créer un compte").tag(1)
+                Label("Aucune clé enregistrée pour \(viewModel.settings.provider.shortName)", systemImage: "exclamationmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+
+            SecureField(viewModel.settings.provider.apiKeyPlaceholder, text: $apiKeyDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.body.monospaced())
+
+            HStack {
+                Button("Enregistrer dans le Keychain") {
+                    saveKey()
                 }
-                .pickerStyle(.segmented)
+                .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                if authMode == 1 {
-                    TextField("Prénom / Nom", text: $displayNameDraft)
-                        .textContentType(.name)
-                }
+                Spacer()
 
-                TextField("Email", text: $emailDraft)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.emailAddress)
-                    .textContentType(.emailAddress)
-
-                SecureField("Mot de passe (8 caractères min.)", text: $passwordDraft)
-                    .textContentType(authMode == 1 ? .newPassword : .password)
-
-                if authMode == 1 {
-                    TextField("Code d'invitation (ex. TF-XXXX-XXXX)", text: $inviteCodeDraft)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .font(.body.monospaced())
-                }
-
-                Button {
-                    commitDrafts()
-                    Task {
-                        let ok: Bool
-                        if authMode == 0 {
-                            ok = await viewModel.login(email: emailDraft, password: passwordDraft)
-                        } else {
-                            ok = await viewModel.register(
-                                email: emailDraft,
-                                password: passwordDraft,
-                                displayName: displayNameDraft,
-                                inviteCode: inviteCodeDraft
-                            )
-                        }
-                        if ok {
-                            passwordDraft = ""
-                            inviteCodeDraft = ""
-                            syncDraftsForCurrentProvider()
-                        }
+                if viewModel.hasAPIKey(for: viewModel.settings.provider) {
+                    Button("Supprimer", role: .destructive) {
+                        deleteKey()
                     }
-                } label: {
-                    HStack {
-                        Spacer()
-                        if viewModel.isAuthenticating {
-                            ProgressView()
-                        } else {
-                            Text(authMode == 0 ? "Se connecter" : "Créer mon compte")
-                                .fontWeight(.semibold)
-                        }
-                        Spacer()
-                    }
-                }
-                .disabled(
-                    viewModel.isAuthenticating
-                        || emailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || passwordDraft.count < 8
-                        || (authMode == 1 && inviteCodeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                )
-
-                if let authError = viewModel.authErrorMessage {
-                    Text(authError)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
                 }
             }
 
-            DisclosureGroup("Serveur VPS", isExpanded: $showServerURLField) {
-                TextField(TranscriptionSettings.defaultHostedAPIBaseURL, text: $serverURLDraft)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .font(.footnote.monospaced())
-                    .onSubmit {
-                        commitDrafts()
-                    }
-                    .onChange(of: serverURLDraft) { _, newValue in
-                        viewModel.settings.hostedAPIBaseURL = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
+            Button {
+                commitDrafts()
+                Task {
+                    await viewModel.testActiveConnection(overrideKey: apiKeyDraft.isEmpty ? nil : apiKeyDraft)
+                }
+            } label: {
+                HStack {
+                    Text("Tester la connexion")
+                    Spacer()
+                    connectionTestBadge
+                }
             }
-            .font(.footnote)
+            .disabled(
+                viewModel.connectionTestState == .testing
+                    || (apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !viewModel.hasActiveAPIKey)
+            )
+
+            if let keychainFeedback {
+                Text(keychainFeedback)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            if case .failure(let message) = viewModel.connectionTestState {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
         } header: {
-            Text("Compte TalkFlow & Synchro Cloud")
+            Text("Clé API (\(viewModel.settings.provider.displayName))")
         } footer: {
-            Text("Ton historique, ton dictionnaire personnel, tes snippets et ton style sont synchronisés automatiquement entre ton iPhone et ton Mac.")
+            Text("La clé est chiffrée dans le Keychain iOS et n'est jamais enregistrée en clair ni dans le code.")
+        }
+    }
+
+    @ViewBuilder
+    private var connectionTestBadge: some View {
+        switch viewModel.connectionTestState {
+        case .idle:
+            Image(systemName: "bolt.horizontal.circle")
+                .foregroundStyle(.secondary)
+        case .testing:
+            ProgressView()
+        case .success:
+            Label("OK", systemImage: "checkmark.circle.fill")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.green)
+        case .failure:
+            Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.red)
         }
     }
 
@@ -398,7 +362,7 @@ struct SettingsView: View {
 
             Stepper(
                 value: $viewModel.settings.maxRecordingSeconds,
-                in: 60...300,
+                in: 60...1500,
                 step: 60
             ) {
                 Text("Durée max : \(viewModel.settings.maxRecordingSeconds / 60) min")
@@ -406,22 +370,17 @@ struct SettingsView: View {
         } header: {
             Text("Comportement")
         } footer: {
-            Text("WAV 16 kHz mono (~1,9 Mo/min). 5 minutes ≈ 9,6 Mo.")
+            Text("WAV 16 kHz mono (~1,9 Mo/min). Bascule auto sur Gemini Files API au-delà de 10 Mo (jusqu'à 25 min / 50 Mo).")
         }
     }
 
     private func syncDraftsForCurrentProvider() {
-        serverURLDraft = viewModel.settings.hostedAPIBaseURL
+        apiKeyDraft = ""
         modelDraft = viewModel.settings.activeModel
     }
 
     private func commitDrafts() {
-        let trimmedURL = serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        viewModel.settings.hostedAPIBaseURL = trimmedURL.isEmpty
-            ? TranscriptionSettings.defaultHostedAPIBaseURL
-            : trimmedURL
-        viewModel.settings.provider = .hostedAPI
-        viewModel.settings.setModel(modelDraft, for: .hostedAPI)
+        viewModel.settings.setModel(modelDraft, for: viewModel.settings.provider)
     }
 
     private func addWord() {
@@ -433,5 +392,25 @@ struct SettingsView: View {
         viewModel.addSnippet(trigger: newSnippetTrigger, expansion: newSnippetExpansion)
         newSnippetTrigger = ""
         newSnippetExpansion = ""
+    }
+
+    private func saveKey() {
+        do {
+            try viewModel.saveAPIKey(apiKeyDraft, for: viewModel.settings.provider)
+            apiKeyDraft = ""
+            keychainFeedback = "Clé enregistrée dans le Keychain."
+        } catch {
+            keychainFeedback = error.localizedDescription
+        }
+    }
+
+    private func deleteKey() {
+        do {
+            try viewModel.deleteAPIKey(for: viewModel.settings.provider)
+            apiKeyDraft = ""
+            keychainFeedback = "Clé supprimée du Keychain."
+        } catch {
+            keychainFeedback = error.localizedDescription
+        }
     }
 }

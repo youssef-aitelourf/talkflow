@@ -70,10 +70,10 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
             - Never emit double spaces, stray spaces before commas/periods, or trailing whitespace.
             """,
             """
-            OUTPUT CONSTRAINTS (STRICT):
-            - Return ONLY the polished text ready to paste into another app.
-            - No preamble, no quotes around the output, no markdown code fences, no commentary.
-            - If the audio contains only silence, background noise, or no intelligible speech, output an empty string.
+            OUTPUT FORMAT (STRICT JSON):
+            - Return a JSON object with a single string field "transcript" containing ONLY the final polished text ready to paste into another app.
+            - NEVER include notes, bullet-point analyses, reasoning, explanations, quotes around the output, or markdown code fences inside "transcript".
+            - If the audio contains only silence, background noise, or no intelligible speech, return {"transcript": ""}.
             """,
         ]
 

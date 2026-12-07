@@ -1,37 +1,34 @@
 import Foundation
 
 public struct TranscriptionClient: Sendable {
-    public static let defaultMaxAudioBytes = 50 * 1024 * 1024 // 50 MB (~26 min of 16 kHz mono WAV; server switches to Gemini Files API > 10 MB)
+    public static let defaultMaxAudioBytes = 50 * 1024 * 1024 // 50 MB (~26 min of 16 kHz mono WAV; auto-uses Gemini Files API > 10 MB)
+    public static let defaultInlineAudioThresholdBytes = 10 * 1024 * 1024 // Stay safely under Gemini's 20 MB inline request cap
     public static let defaultTimeoutSeconds: TimeInterval = 90
 
     private let session: URLSession
     private let maxAudioBytes: Int
+    private let inlineAudioThresholdBytes: Int
     private let timeoutSeconds: TimeInterval
 
     public init(
         session: URLSession = .shared,
         maxAudioBytes: Int = TranscriptionClient.defaultMaxAudioBytes,
+        inlineAudioThresholdBytes: Int = TranscriptionClient.defaultInlineAudioThresholdBytes,
         timeoutSeconds: TimeInterval = TranscriptionClient.defaultTimeoutSeconds
     ) {
         self.session = session
         self.maxAudioBytes = maxAudioBytes
+        self.inlineAudioThresholdBytes = inlineAudioThresholdBytes
         self.timeoutSeconds = timeoutSeconds
     }
 
     public func transcribe(
         audioData: Data,
         audioFormat: String = "wav",
-        provider: TranscriptionProvider = .hostedAPI,
+        provider: TranscriptionProvider,
         model: String,
         apiKey: String,
-        systemPrompt: String = "",
-        baseURL: String = TranscriptionSettings.defaultHostedAPIBaseURL,
-        style: DictationStyle = .natural,
-        customDictionary: [String] = [],
-        snippets: [VoiceSnippet] = [],
-        customInstructions: String = "",
-        device: String = "unknown",
-        durationSeconds: TimeInterval = 0
+        systemPrompt: String
     ) async throws -> String {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -52,45 +49,33 @@ public struct TranscriptionClient: Sendable {
             ? provider.defaultModel
             : model.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let text: String
+        let rawText: String
         switch provider {
-        case .hostedAPI:
-            text = try await sendHostedAPITranscribe(
-                baseURL: baseURL,
-                token: trimmedKey,
-                audioData: audioData,
-                audioFormat: audioFormat,
-                style: style,
-                model: resolvedModel,
-                customDictionary: customDictionary,
-                snippets: snippets,
-                customInstructions: customInstructions,
-                device: device,
-                durationSeconds: durationSeconds
-            )
         case .googleAIStudio:
-            text = try await sendNativeGeminiGenerateContent(
+            rawText = try await sendNativeGeminiGenerateContent(
                 model: resolvedModel,
                 apiKey: trimmedKey,
                 systemPrompt: systemPrompt,
-                userText: "Transcribe and clean this audio dictation.",
+                userText: "Transcribe and clean this audio dictation into the JSON transcript field.",
                 audioData: audioData,
                 audioFormat: audioFormat,
-                temperature: 0.1,
-                maxOutputTokens: nil
+                temperature: 0.15,
+                maxOutputTokens: nil,
+                structuredJSON: true
             )
         case .openRouter:
             let reasoningEffort = Self.defaultReasoningEffort(for: resolvedModel, provider: provider)
             let payload = ChatCompletionRequest(
                 model: resolvedModel,
-                temperature: 0.1,
+                temperature: 0.15,
                 reasoningEffort: reasoningEffort,
+                responseFormat: ChatResponseFormat(type: "json_object"),
                 messages: [
                     .text(role: "system", text: systemPrompt),
                     .multimodal(
                         role: "user",
                         parts: [
-                            .text("Transcribe and clean this audio dictation."),
+                            .text("Transcribe and clean this audio dictation into a JSON object with key 'transcript'."),
                             .inputAudio(
                                 data: audioData.base64EncodedString(),
                                 format: audioFormat
@@ -99,10 +84,11 @@ public struct TranscriptionClient: Sendable {
                     ),
                 ]
             )
-            text = try await sendOpenAICompat(payload: payload, provider: provider, apiKey: trimmedKey)
+            rawText = try await sendOpenAICompat(payload: payload, provider: provider, apiKey: trimmedKey)
         }
 
-        let cleaned = Self.sanitizeOutput(text)
+        let extracted = Self.extractTranscriptFromJSON(rawText)
+        let cleaned = Self.sanitizeOutput(extracted)
         guard !cleaned.isEmpty else {
             throw TranscriptionError.emptyResponse
         }
@@ -110,10 +96,9 @@ public struct TranscriptionClient: Sendable {
     }
 
     public func testConnection(
-        provider: TranscriptionProvider = .hostedAPI,
-        model: String = "",
-        apiKey: String,
-        baseURL: String = TranscriptionSettings.defaultHostedAPIBaseURL
+        provider: TranscriptionProvider,
+        model: String,
+        apiKey: String
     ) async throws {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -126,9 +111,6 @@ public struct TranscriptionClient: Sendable {
 
         let responseText: String
         switch provider {
-        case .hostedAPI:
-            try await sendHostedAPIHealth(baseURL: baseURL, token: trimmedKey)
-            return
         case .googleAIStudio:
             responseText = try await sendNativeGeminiGenerateContent(
                 model: resolvedModel,
@@ -138,7 +120,8 @@ public struct TranscriptionClient: Sendable {
                 audioData: nil,
                 audioFormat: "wav",
                 temperature: 0,
-                maxOutputTokens: 16
+                maxOutputTokens: 16,
+                structuredJSON: false
             )
         case .openRouter:
             let payload = ChatCompletionRequest(
@@ -157,238 +140,6 @@ public struct TranscriptionClient: Sendable {
         }
     }
 
-    // MARK: - Cloud Accounts, Profile Sync & Unified History (TalkFlow API v2)
-
-    public func register(
-        baseURL: String,
-        email: String,
-        password: String,
-        displayName: String,
-        inviteCode: String,
-        deviceName: String
-    ) async throws -> CloudAuthSession {
-        struct Body: Encodable {
-            let email: String
-            let password: String
-            let display_name: String
-            let invite_code: String
-            let device_name: String
-        }
-        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/auth/register")
-        let data = try await sendJSON(
-            url: endpoint,
-            method: "POST",
-            token: nil,
-            body: Body(
-                email: email.trimmingCharacters(in: .whitespacesAndNewlines),
-                password: password,
-                display_name: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
-                invite_code: inviteCode.trimmingCharacters(in: .whitespacesAndNewlines),
-                device_name: deviceName
-            )
-        )
-        do {
-            return try JSONDecoder().decode(CloudAuthSession.self, from: data)
-        } catch {
-            throw TranscriptionError.invalidResponse
-        }
-    }
-
-    public func login(
-        baseURL: String,
-        email: String,
-        password: String,
-        deviceName: String
-    ) async throws -> CloudAuthSession {
-        struct Body: Encodable {
-            let email: String
-            let password: String
-            let device_name: String
-        }
-        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/auth/login")
-        let data = try await sendJSON(
-            url: endpoint,
-            method: "POST",
-            token: nil,
-            body: Body(
-                email: email.trimmingCharacters(in: .whitespacesAndNewlines),
-                password: password,
-                device_name: deviceName
-            )
-        )
-        do {
-            return try JSONDecoder().decode(CloudAuthSession.self, from: data)
-        } catch {
-            throw TranscriptionError.invalidResponse
-        }
-    }
-
-    public func logout(baseURL: String, token: String) async throws {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/auth/logout")
-        _ = try await sendRequest(url: endpoint, method: "POST", token: trimmed, bodyData: nil, contentType: nil)
-    }
-
-    public func fetchMe(baseURL: String, token: String) async throws -> CloudMeResponse {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw TranscriptionError.missingAPIKey(.hostedAPI) }
-        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/auth/me")
-        let data = try await sendRequest(url: endpoint, method: "GET", token: trimmed, bodyData: nil, contentType: nil)
-        do {
-            return try JSONDecoder().decode(CloudMeResponse.self, from: data)
-        } catch {
-            throw TranscriptionError.invalidResponse
-        }
-    }
-
-    public func updateProfile(
-        baseURL: String,
-        token: String,
-        profile: CloudUserProfile
-    ) async throws -> CloudUserProfile {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw TranscriptionError.missingAPIKey(.hostedAPI) }
-        struct Body: Encodable {
-            let style: String
-            let model: String
-            let custom_dictionary: [String]
-            let snippets: [CloudSnippetWire]
-            let custom_instructions: String
-        }
-        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/profile")
-        let data = try await sendJSON(
-            url: endpoint,
-            method: "PUT",
-            token: trimmed,
-            body: Body(
-                style: profile.style.rawValue,
-                model: profile.model,
-                custom_dictionary: profile.customDictionary,
-                snippets: profile.snippets,
-                custom_instructions: profile.customInstructions
-            )
-        )
-        do {
-            return try JSONDecoder().decode(CloudUserProfile.self, from: data)
-        } catch {
-            throw TranscriptionError.invalidResponse
-        }
-    }
-
-    public func fetchHistory(
-        baseURL: String,
-        token: String,
-        limit: Int = 200,
-        offset: Int = 0,
-        query: String = ""
-    ) async throws -> [TranscriptionRecord] {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw TranscriptionError.missingAPIKey(.hostedAPI) }
-        var components = URLComponents(
-            url: try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/history"),
-            resolvingAgainstBaseURL: false
-        )
-        var queryItems = [
-            URLQueryItem(name: "limit", value: String(limit)),
-            URLQueryItem(name: "offset", value: String(offset)),
-        ]
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            queryItems.append(URLQueryItem(name: "q", value: query))
-        }
-        components?.queryItems = queryItems
-        guard let url = components?.url else {
-            throw TranscriptionError.invalidResponse
-        }
-
-        let data = try await sendRequest(url: url, method: "GET", token: trimmed, bodyData: nil, contentType: nil)
-        let decoded: HostedHistoryListWire
-        do {
-            decoded = try JSONDecoder().decode(HostedHistoryListWire.self, from: data)
-        } catch {
-            throw TranscriptionError.invalidResponse
-        }
-
-        return decoded.items.map { $0.toRecord() }
-    }
-
-    public func deleteHistoryRecord(baseURL: String, token: String, recordID: UUID) async throws {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let endpoint = try Self.hostedEndpointURL(
-            baseURL: baseURL,
-            path: "/v1/history/\(recordID.uuidString.lowercased())"
-        )
-        _ = try await sendRequest(url: endpoint, method: "DELETE", token: trimmed, bodyData: nil, contentType: nil)
-    }
-
-    public func clearHistory(baseURL: String, token: String) async throws {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/history")
-        _ = try await sendRequest(url: endpoint, method: "DELETE", token: trimmed, bodyData: nil, contentType: nil)
-    }
-
-    private func sendJSON<T: Encodable>(
-        url: URL,
-        method: String,
-        token: String?,
-        body: T
-    ) async throws -> Data {
-        let encoded = try JSONEncoder().encode(body)
-        return try await sendRequest(
-            url: url,
-            method: method,
-            token: token,
-            bodyData: encoded,
-            contentType: "application/json"
-        )
-    }
-
-    private func sendRequest(
-        url: URL,
-        method: String,
-        token: String?,
-        bodyData: Data?,
-        contentType: String?
-    ) async throws -> Data {
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        request.timeoutInterval = min(timeoutSeconds, 30)
-        if let token, !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        if let contentType {
-            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        }
-        request.httpBody = bodyData
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let urlError as URLError {
-            throw mapURLError(urlError)
-        } catch {
-            throw TranscriptionError.networkUnavailable
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw TranscriptionError.invalidResponse
-        }
-        guard (200...299).contains(httpResponse.statusCode) else {
-            let message = extractAPIErrorMessage(from: data)
-            if httpResponse.statusCode == 401 && token != nil {
-                throw TranscriptionError.invalidAPIKey(.hostedAPI)
-            }
-            if !message.isEmpty {
-                throw TranscriptionError.serverError(statusCode: httpResponse.statusCode, message: message)
-            }
-            throw mapHTTPError(statusCode: httpResponse.statusCode, data: data, provider: .hostedAPI)
-        }
-        return data
-    }
-
     private static func defaultReasoningEffort(
         for model: String,
         provider: TranscriptionProvider
@@ -398,6 +149,56 @@ public struct TranscriptionClient: Sendable {
             return "none"
         }
         return nil
+    }
+
+    /// Parses structured JSON output `{"transcript": "..."}`, handling optional markdown fences and safe plain-text fallback.
+    static func extractTranscriptFromJSON(_ rawText: String) -> String {
+        var cleaned = stripInlineThoughtTags(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+
+        if cleaned.hasPrefix("```") {
+            cleaned = cleaned.replacingOccurrences(
+                of: #"^```(?:json)?\s*"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            cleaned = cleaned.replacingOccurrences(
+                of: #"\s*```$"#,
+                with: "",
+                options: .regularExpression
+            )
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func decodeTranscript(from jsonString: String) -> String? {
+            guard let data = jsonString.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data)
+            else {
+                return nil
+            }
+            if let dict = obj as? [String: Any], let transcript = dict["transcript"] as? String {
+                return transcript
+            }
+            if let str = obj as? String {
+                return str
+            }
+            return nil
+        }
+
+        if let direct = decodeTranscript(from: cleaned) {
+            return direct
+        }
+
+        if let start = cleaned.firstIndex(of: "{"),
+           let end = cleaned.lastIndex(of: "}"),
+           start < end {
+            let candidate = String(cleaned[start...end])
+            if let extracted = decodeTranscript(from: candidate) {
+                return extracted
+            }
+        }
+
+        return cleaned
     }
 
     static func sanitizeOutput(_ text: String) -> String {
@@ -449,147 +250,8 @@ public struct TranscriptionClient: Sendable {
         }
     }
 
-    /// Hosted TalkFlow API (`POST /v1/transcribe`, binary `multipart/form-data`, 33% lighter than base64).
-    private func sendHostedAPITranscribe(
-        baseURL: String,
-        token: String,
-        audioData: Data,
-        audioFormat: String,
-        style: DictationStyle,
-        model: String,
-        customDictionary: [String],
-        snippets: [VoiceSnippet],
-        customInstructions: String,
-        device: String,
-        durationSeconds: TimeInterval
-    ) async throws -> String {
-        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/transcribe")
-        let boundary = "Boundary-\(UUID().uuidString)"
-        let cleanFormat = audioFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let fileExt = cleanFormat.isEmpty ? "wav" : cleanFormat
+    // MARK: - Native Google AI Studio (Structured JSON Output + Gemini Files API > 10 MB)
 
-        var body = Data()
-        func appendField(name: String, value: String) {
-            body.append(Data("--\(boundary)\r\n".utf8))
-            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
-            body.append(Data("\(value)\r\n".utf8))
-        }
-
-        appendField(name: "style", value: style.rawValue)
-        if !model.isEmpty {
-            appendField(name: "model", value: model)
-        }
-        if !customDictionary.isEmpty,
-           let dictData = try? JSONEncoder().encode(customDictionary),
-           let dictJSON = String(data: dictData, encoding: .utf8) {
-            appendField(name: "custom_dictionary", value: dictJSON)
-        }
-        if !snippets.isEmpty {
-            let wireSnippets = snippets.map { ["trigger": $0.trigger, "expansion": $0.expansion] }
-            if let snippetData = try? JSONEncoder().encode(wireSnippets),
-               let snippetJSON = String(data: snippetData, encoding: .utf8) {
-                appendField(name: "snippets", value: snippetJSON)
-            }
-        }
-        let trimmedInstructions = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedInstructions.isEmpty {
-            appendField(name: "custom_instructions", value: trimmedInstructions)
-        }
-        appendField(name: "device", value: device)
-        appendField(name: "duration_seconds", value: String(format: "%.2f", max(0, durationSeconds)))
-
-        body.append(Data("--\(boundary)\r\n".utf8))
-        body.append(Data("Content-Disposition: form-data; name=\"audio\"; filename=\"dictation.\(fileExt)\"\r\n".utf8))
-        body.append(Data("Content-Type: \(Self.audioMimeType(for: fileExt))\r\n\r\n".utf8))
-        body.append(audioData)
-        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
-
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = timeoutSeconds
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.httpBody = body
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let urlError as URLError {
-            throw mapURLError(urlError)
-        } catch {
-            throw TranscriptionError.networkUnavailable
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw TranscriptionError.invalidResponse
-        }
-        guard (200...299).contains(httpResponse.statusCode) else {
-            throw mapHTTPError(statusCode: httpResponse.statusCode, data: data, provider: .hostedAPI)
-        }
-
-        let decoded: HostedTranscribeResponse
-        do {
-            decoded = try JSONDecoder().decode(HostedTranscribeResponse.self, from: data)
-        } catch {
-            throw TranscriptionError.invalidResponse
-        }
-
-        return decoded.text
-    }
-
-    private func sendHostedAPIHealth(baseURL: String, token: String) async throws {
-        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/health")
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "GET"
-        request.timeoutInterval = min(timeoutSeconds, 15)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let urlError as URLError {
-            throw mapURLError(urlError)
-        } catch {
-            throw TranscriptionError.networkUnavailable
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw TranscriptionError.invalidResponse
-        }
-        guard (200...299).contains(httpResponse.statusCode) else {
-            throw mapHTTPError(statusCode: httpResponse.statusCode, data: data, provider: .hostedAPI)
-        }
-
-        guard let decoded = try? JSONDecoder().decode(HostedHealthResponse.self, from: data),
-              decoded.status.lowercased() == "ok" else {
-            throw TranscriptionError.invalidResponse
-        }
-    }
-
-    static func hostedEndpointURL(baseURL: String, path: String) throws -> URL {
-        var trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        guard !trimmed.isEmpty,
-              let url = URL(string: "\(trimmed)\(path)"),
-              let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(),
-              !host.isEmpty else {
-            throw TranscriptionError.serverError(statusCode: 0, message: "URL du serveur TalkFlow API invalide.")
-        }
-        let isLocalLoopback = (host == "127.0.0.1" || host == "localhost")
-        guard scheme == "https" || (scheme == "http" && isLocalLoopback) else {
-            throw TranscriptionError.serverError(statusCode: 0, message: "Connexion HTTPS obligatoire pour TalkFlow API.")
-        }
-        return url
-    }
-
-    /// Native Google AI Studio `generateContent` endpoint — guarantees `thinkingBudget: 0`,
-    /// `includeThoughts: false`, and strict `part.thought != true` filtering so internal reasoning
-    /// can NEVER be concatenated into the dictation output (unlike the OpenAI-compat shim).
     private func sendNativeGeminiGenerateContent(
         model: String,
         apiKey: String,
@@ -598,7 +260,8 @@ public struct TranscriptionClient: Sendable {
         audioData: Data?,
         audioFormat: String,
         temperature: Double,
-        maxOutputTokens: Int?
+        maxOutputTokens: Int?,
+        structuredJSON: Bool
     ) async throws -> String {
         let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst("models/".count)) : model
         let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanModel
@@ -606,14 +269,27 @@ public struct TranscriptionClient: Sendable {
             throw TranscriptionError.invalidResponse
         }
 
+        let mimeType = Self.audioMimeType(for: audioFormat)
         var userParts: [GeminiRequestPart] = [.text(userText)]
+        var uploadedFileName: String?
+
         if let audioData {
-            userParts.append(
-                .inlineData(
-                    mimeType: Self.audioMimeType(for: audioFormat),
-                    data: audioData.base64EncodedString()
+            if audioData.count > inlineAudioThresholdBytes {
+                let uploaded = try await uploadViaGeminiFilesAPI(
+                    audioData: audioData,
+                    mimeType: mimeType,
+                    apiKey: apiKey
                 )
-            )
+                uploadedFileName = uploaded.name
+                userParts.append(.fileData(mimeType: mimeType, fileUri: uploaded.uri))
+            } else {
+                userParts.append(
+                    .inlineData(
+                        mimeType: mimeType,
+                        data: audioData.base64EncodedString()
+                    )
+                )
+            }
         }
 
         let thinkingConfig: GeminiThinkingConfig? = Self.supportsThinkingConfig(model: cleanModel)
@@ -626,6 +302,8 @@ public struct TranscriptionClient: Sendable {
             generationConfig: GeminiGenerationConfig(
                 temperature: temperature,
                 maxOutputTokens: maxOutputTokens,
+                responseMimeType: structuredJSON ? "application/json" : nil,
+                responseSchema: structuredJSON ? .transcriptObject : nil,
                 thinkingConfig: thinkingConfig
             )
         )
@@ -642,9 +320,19 @@ public struct TranscriptionClient: Sendable {
         do {
             (data, response) = try await session.data(for: request)
         } catch let urlError as URLError {
+            if let uploadedFileName {
+                await deleteGeminiUploadedFile(name: uploadedFileName, apiKey: apiKey)
+            }
             throw mapURLError(urlError)
         } catch {
+            if let uploadedFileName {
+                await deleteGeminiUploadedFile(name: uploadedFileName, apiKey: apiKey)
+            }
             throw TranscriptionError.networkUnavailable
+        }
+
+        if let uploadedFileName {
+            await deleteGeminiUploadedFile(name: uploadedFileName, apiKey: apiKey)
         }
 
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -674,6 +362,96 @@ public struct TranscriptionClient: Sendable {
         }
         return nonThoughtText
     }
+
+    private func uploadViaGeminiFilesAPI(
+        audioData: Data,
+        mimeType: String,
+        apiKey: String
+    ) async throws -> (uri: String, name: String) {
+        guard let initURL = URL(string: "https://generativelanguage.googleapis.com/upload/v1beta/files") else {
+            throw TranscriptionError.invalidResponse
+        }
+
+        var initReq = URLRequest(url: initURL)
+        initReq.httpMethod = "POST"
+        initReq.timeoutInterval = timeoutSeconds
+        initReq.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        initReq.setValue("resumable", forHTTPHeaderField: "X-Goog-Upload-Protocol")
+        initReq.setValue("start", forHTTPHeaderField: "X-Goog-Upload-Command")
+        initReq.setValue(String(audioData.count), forHTTPHeaderField: "X-Goog-Upload-Header-Content-Length")
+        initReq.setValue(mimeType, forHTTPHeaderField: "X-Goog-Upload-Header-Content-Type")
+        initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        initReq.httpBody = Data(#"{"file":{"display_name":"talkflow-dictation"}}"#.utf8)
+
+        let initData: Data
+        let initResp: URLResponse
+        do {
+            (initData, initResp) = try await session.data(for: initReq)
+        } catch let urlError as URLError {
+            throw mapURLError(urlError)
+        } catch {
+            throw TranscriptionError.networkUnavailable
+        }
+
+        guard let initHTTP = initResp as? HTTPURLResponse else {
+            throw TranscriptionError.invalidResponse
+        }
+        guard (200...299).contains(initHTTP.statusCode) else {
+            throw mapHTTPError(statusCode: initHTTP.statusCode, data: initData, provider: .googleAIStudio)
+        }
+
+        guard let uploadURLStr = initHTTP.value(forHTTPHeaderField: "X-Goog-Upload-URL"),
+              let uploadURL = URL(string: uploadURLStr) else {
+            throw TranscriptionError.invalidResponse
+        }
+
+        var uploadReq = URLRequest(url: uploadURL)
+        uploadReq.httpMethod = "POST"
+        uploadReq.timeoutInterval = max(timeoutSeconds, 120)
+        uploadReq.setValue("0", forHTTPHeaderField: "X-Goog-Upload-Offset")
+        uploadReq.setValue("upload, finalize", forHTTPHeaderField: "X-Goog-Upload-Command")
+        uploadReq.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+        uploadReq.httpBody = audioData
+
+        let uploadData: Data
+        let uploadResp: URLResponse
+        do {
+            (uploadData, uploadResp) = try await session.data(for: uploadReq)
+        } catch let urlError as URLError {
+            throw mapURLError(urlError)
+        } catch {
+            throw TranscriptionError.networkUnavailable
+        }
+
+        guard let uploadHTTP = uploadResp as? HTTPURLResponse else {
+            throw TranscriptionError.invalidResponse
+        }
+        guard (200...299).contains(uploadHTTP.statusCode) else {
+            throw mapHTTPError(statusCode: uploadHTTP.statusCode, data: uploadData, provider: .googleAIStudio)
+        }
+
+        guard let decoded = try? JSONDecoder().decode(GeminiFileUploadResponse.self, from: uploadData),
+              let uri = decoded.file?.uri ?? decoded.uri,
+              !uri.isEmpty else {
+            throw TranscriptionError.invalidResponse
+        }
+        let name = decoded.file?.name ?? decoded.name ?? ""
+        return (uri: uri, name: name)
+    }
+
+    private func deleteGeminiUploadedFile(name: String, apiKey: String) async {
+        let trimmed = name.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return }
+        let path = trimmed.hasPrefix("files/") ? trimmed : "files/\(trimmed)"
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/\(path)") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = 10
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        _ = try? await session.data(for: req)
+    }
+
+    // MARK: - OpenRouter (OpenAI-compatible)
 
     private func sendOpenAICompat(
         payload: ChatCompletionRequest,
@@ -758,12 +536,6 @@ public struct TranscriptionClient: Sendable {
     }
 
     private func extractAPIErrorMessage(from data: Data) -> String {
-        if let fastAPI = try? JSONDecoder().decode(FastAPIErrorEnvelope.self, from: data),
-           let detail = fastAPI.detail,
-           !detail.isEmpty {
-            return detail
-        }
-
         if let envelope = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data),
            let message = envelope.error?.message,
            !message.isEmpty {
@@ -787,11 +559,16 @@ public struct TranscriptionClient: Sendable {
 
 // MARK: - OpenAI-compatible wire models
 
+private struct ChatResponseFormat: Encodable {
+    let type: String
+}
+
 private struct ChatCompletionRequest: Encodable {
     let model: String
     let temperature: Double
     let maxTokens: Int?
     let reasoningEffort: String?
+    let responseFormat: ChatResponseFormat?
     let messages: [ChatMessage]
 
     init(
@@ -799,12 +576,14 @@ private struct ChatCompletionRequest: Encodable {
         temperature: Double,
         maxTokens: Int? = nil,
         reasoningEffort: String? = nil,
+        responseFormat: ChatResponseFormat? = nil,
         messages: [ChatMessage]
     ) {
         self.model = model
         self.temperature = temperature
         self.maxTokens = maxTokens
         self.reasoningEffort = reasoningEffort
+        self.responseFormat = responseFormat
         self.messages = messages
     }
 
@@ -813,6 +592,7 @@ private struct ChatCompletionRequest: Encodable {
         case temperature
         case maxTokens = "max_tokens"
         case reasoningEffort = "reasoning_effort"
+        case responseFormat = "response_format"
         case messages
     }
 }
@@ -926,57 +706,6 @@ private enum ResponseContent: Decodable {
     }
 }
 
-private struct FastAPIErrorEnvelope: Decodable {
-    let detail: String?
-}
-
-private struct HostedTranscribeResponse: Decodable {
-    let text: String
-}
-
-private struct HostedHistoryItemWire: Decodable {
-    let id: String
-    let text: String
-    let style: String
-    let model: String
-    let device: String?
-    let duration_seconds: Double
-    let created_at: String
-
-    func toRecord() -> TranscriptionRecord {
-        let parsedID = UUID(uuidString: id) ?? UUID()
-        let parsedDate = Self.parseISO8601(created_at) ?? Date()
-        let parsedStyle = DictationStyle(rawValue: style) ?? .natural
-        return TranscriptionRecord(
-            id: parsedID,
-            createdAt: parsedDate,
-            text: text,
-            durationSeconds: duration_seconds,
-            provider: .hostedAPI,
-            model: model,
-            style: parsedStyle,
-            device: device
-        )
-    }
-
-    private static func parseISO8601(_ value: String) -> Date? {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFrac.date(from: value) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: value)
-    }
-}
-
-private struct HostedHistoryListWire: Decodable {
-    let items: [HostedHistoryItemWire]
-}
-
-private struct HostedHealthResponse: Decodable {
-    let status: String
-}
-
 private struct APIErrorEnvelope: Decodable {
     struct APIErrorBody: Decodable {
         let message: String?
@@ -985,7 +714,7 @@ private struct APIErrorEnvelope: Decodable {
     let error: APIErrorBody?
 }
 
-// MARK: - Native Google AI Studio (Gemini generateContent) wire models
+// MARK: - Native Google AI Studio (Gemini generateContent + Structured JSON + Files API) wire models
 
 private struct GeminiGenerateContentRequest: Encodable {
     let systemInstruction: GeminiContent?
@@ -1001,15 +730,22 @@ private struct GeminiContent: Encodable {
 private enum GeminiRequestPart: Encodable {
     case text(String)
     case inlineData(mimeType: String, data: String)
+    case fileData(mimeType: String, fileUri: String)
 
     enum CodingKeys: String, CodingKey {
         case text
         case inlineData
+        case fileData
     }
 
     struct InlineDataPayload: Encodable {
         let mimeType: String
         let data: String
+    }
+
+    struct FileDataPayload: Encodable {
+        let mimeType: String
+        let fileUri: String
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1019,13 +755,33 @@ private enum GeminiRequestPart: Encodable {
             try container.encode(value, forKey: .text)
         case .inlineData(let mimeType, let data):
             try container.encode(InlineDataPayload(mimeType: mimeType, data: data), forKey: .inlineData)
+        case .fileData(let mimeType, let fileUri):
+            try container.encode(FileDataPayload(mimeType: mimeType, fileUri: fileUri), forKey: .fileData)
         }
     }
+}
+
+private struct GeminiResponseSchema: Encodable {
+    struct Property: Encodable {
+        let type: String
+    }
+
+    let type: String
+    let properties: [String: Property]
+    let required: [String]
+
+    static let transcriptObject = GeminiResponseSchema(
+        type: "OBJECT",
+        properties: ["transcript": Property(type: "STRING")],
+        required: ["transcript"]
+    )
 }
 
 private struct GeminiGenerationConfig: Encodable {
     let temperature: Double
     let maxOutputTokens: Int?
+    let responseMimeType: String?
+    let responseSchema: GeminiResponseSchema?
     let thinkingConfig: GeminiThinkingConfig?
 }
 
@@ -1049,4 +805,15 @@ private struct GeminiGenerateContentResponse: Decodable {
     }
 
     let candidates: [Candidate]?
+}
+
+private struct GeminiFileUploadResponse: Decodable {
+    struct FileMeta: Decodable {
+        let name: String?
+        let uri: String?
+    }
+
+    let file: FileMeta?
+    let name: String?
+    let uri: String?
 }

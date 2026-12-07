@@ -9,12 +9,9 @@ struct OnboardingView: View {
 
     @State private var steps: [OnboardingStep] = []
     @State private var currentIndex: Int = 0
-    @State private var authMode: Int = 0
-    @State private var emailDraft: String = ""
-    @State private var passwordDraft: String = ""
-    @State private var displayNameDraft: String = ""
-    @State private var inviteCodeDraft: String = ""
+    @State private var apiKeyDraft: String = ""
     @State private var keyFeedback: String?
+    @State private var isTestingKey: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -76,7 +73,7 @@ struct OnboardingView: View {
                 active: currentStep == .microphone
             )
             statusPill(
-                label: "Compte",
+                label: "Clé API",
                 done: viewModel.setupStatus.hasAPIKey,
                 active: currentStep == .apiKey
             )
@@ -175,79 +172,53 @@ struct OnboardingView: View {
     private var apiKeyStepView: some View {
         VStack(spacing: 16) {
             stepHero(
-                icon: "person.crop.circle.badge.checkmark",
+                icon: "key.fill",
                 color: .orange,
-                title: "Connecte ton compte TalkFlow",
-                subtitle: "Synchronise ton historique, ton dictionnaire et tes snippets entre ton iPhone et ton Mac."
+                title: "Connecter ta clé API",
+                subtitle: "Ta clé est chiffrée dans le Keychain iOS. Recommandé : Google AI Studio avec gemini-3.8-flash (~0,0013 $/paragraphe)."
             )
 
-            if let user = viewModel.currentUser, viewModel.setupStatus.hasAPIKey {
-                doneBadge("Connecté en tant que \(user.email)")
-            } else {
-                Picker("Mode", selection: $authMode) {
-                    Text("Connexion").tag(0)
-                    Text("Créer un compte").tag(1)
+            Picker("Provider", selection: $viewModel.settings.provider) {
+                ForEach(TranscriptionProvider.allCases) { provider in
+                    Text(provider.displayName).tag(provider)
                 }
-                .pickerStyle(.segmented)
+            }
+            .pickerStyle(.segmented)
 
-                VStack(spacing: 10) {
-                    if authMode == 1 {
-                        TextField("Prénom / Nom", text: $displayNameDraft)
-                            .textContentType(.name)
-                            .padding(12)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                    }
+            if viewModel.setupStatus.hasAPIKey, let masked = viewModel.maskedAPIKey(for: viewModel.settings.provider) {
+                doneBadge("Clé enregistrée (\(masked))")
+            }
 
-                    TextField("Email", text: $emailDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.emailAddress)
-                        .textContentType(.emailAddress)
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            VStack(spacing: 12) {
+                SecureField(viewModel.settings.provider.apiKeyPlaceholder, text: $apiKeyDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.body.monospaced())
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
-                    SecureField("Mot de passe (8 car. min.)", text: $passwordDraft)
-                        .textContentType(authMode == 1 ? .newPassword : .password)
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-
-                    if authMode == 1 {
-                        TextField("Code d'invitation (ex. TF-XXXX-XXXX)", text: $inviteCodeDraft)
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                            .font(.body.monospaced())
-                            .padding(12)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    Button {
-                        submitAccount()
-                    } label: {
-                        HStack(spacing: 8) {
-                            if viewModel.isAuthenticating {
-                                ProgressView()
-                                    .tint(.white)
-                            }
-                            Text(authMode == 0 ? "Se connecter" : "Créer mon compte")
-                                .font(.headline)
+                Button {
+                    saveAndTestKey()
+                } label: {
+                    HStack(spacing: 8) {
+                        if isTestingKey {
+                            ProgressView()
+                                .tint(.white)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        Text(isTestingKey ? "Vérification en cours…" : "Enregistrer et tester")
+                            .font(.headline)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(
-                        viewModel.isAuthenticating
-                            || emailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || passwordDraft.count < 8
-                            || (authMode == 1 && inviteCodeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTestingKey)
 
-                    if let keyFeedback {
-                        Text(keyFeedback)
-                            .font(.footnote)
-                            .foregroundStyle(viewModel.isSignedIn ? .green : .red)
-                            .multilineTextAlignment(.center)
-                    }
+                if let keyFeedback {
+                    Text(keyFeedback)
+                        .font(.footnote)
+                        .foregroundStyle(viewModel.connectionTestState == .success ? .green : .red)
+                        .multilineTextAlignment(.center)
                 }
             }
         }
@@ -324,7 +295,7 @@ struct OnboardingView: View {
                 .foregroundStyle(.green)
             Text("TalkFlow est prêt !")
                 .font(.title2.bold())
-            Text("Microphone, compte TalkFlow et clavier sont configurés.")
+            Text("Microphone, clé API et clavier sont configurés.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Button("Commencer à dicter") {
@@ -422,28 +393,34 @@ struct OnboardingView: View {
         }
     }
 
-    private func submitAccount() {
+    private func saveAndTestKey() {
+        let draft = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty else { return }
         keyFeedback = nil
+        isTestingKey = true
+
+        do {
+            try viewModel.saveAPIKey(draft, for: viewModel.settings.provider)
+            apiKeyDraft = ""
+        } catch {
+            isTestingKey = false
+            keyFeedback = error.localizedDescription
+            return
+        }
+
         Task {
-            let ok: Bool
-            if authMode == 0 {
-                ok = await viewModel.login(email: emailDraft, password: passwordDraft)
-            } else {
-                ok = await viewModel.register(
-                    email: emailDraft,
-                    password: passwordDraft,
-                    displayName: displayNameDraft,
-                    inviteCode: inviteCodeDraft
-                )
-            }
-            if ok {
-                passwordDraft = ""
-                inviteCodeDraft = ""
+            await viewModel.testActiveConnection()
+            viewModel.refreshSetupStatus()
+            isTestingKey = false
+            switch viewModel.connectionTestState {
+            case .success:
                 keyFeedback = "Connexion réussie !"
                 try? await Task.sleep(for: .milliseconds(650))
                 advanceStep()
-            } else {
-                keyFeedback = viewModel.authErrorMessage ?? "Erreur de connexion"
+            case .failure(let message):
+                keyFeedback = message
+            case .idle, .testing:
+                break
             }
         }
     }

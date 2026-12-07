@@ -1,20 +1,27 @@
 import Foundation
 import TalkFlowCore
 
-/// Local macOS helper:
-/// 1. Ensures default hosted API URL stays up to date from local `.env` if needed (no static tokens).
+/// First-launch local helper:
+/// 1. Imports API keys from a local developer `.env` file into macOS Keychain ONCE if Keychain is empty
+///    (never logs or embeds secrets in the compiled app).
 /// 2. Reads macOS's user spelling dictionary (`~/Library/Spelling/LocalDictionary`) on demand for 1-click import.
 enum MacLocalBootstrap {
-    static func syncHostedURLFromLocalEnvIfNeeded(settings: inout TranscriptionSettings) {
+    static func bootstrapAPIKeysFromLocalEnvIfNeeded(secretStore: any SecretStoring) {
         let envPaths = candidateEnvPaths()
         for path in envPaths {
             guard let contents = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
             let values = parseDotEnv(contents)
-            if let apiURL = values["TALKFLOW_API_URL"],
-               !apiURL.isEmpty,
-               settings.hostedAPIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                   || settings.hostedAPIBaseURL.contains(".sslip.io") {
-                settings.hostedAPIBaseURL = apiURL
+
+            if let googleKey = values["GOOGLE_AI_STUDIO_API_KEY"],
+               !googleKey.isEmpty,
+               ((try? secretStore.readSecret(for: TranscriptionProvider.googleAIStudio.keychainAccount)) ?? "").isEmpty {
+                try? secretStore.saveSecret(googleKey, for: TranscriptionProvider.googleAIStudio.keychainAccount)
+            }
+
+            if let openRouterKey = values["OPENROUTER_API_KEY"],
+               !openRouterKey.isEmpty,
+               ((try? secretStore.readSecret(for: TranscriptionProvider.openRouter.keychainAccount)) ?? "").isEmpty {
+                try? secretStore.saveSecret(openRouterKey, for: TranscriptionProvider.openRouter.keychainAccount)
             }
             return
         }

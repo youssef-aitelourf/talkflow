@@ -74,10 +74,6 @@ struct HistoryView: View {
                                                 Text("•")
                                                 Text(style.displayName)
                                             }
-                                            if let device = record.deviceDisplayName {
-                                                Text("•")
-                                                Text(device)
-                                            }
                                             Spacer()
                                             Button {
                                                 viewModel.copyText(record.text)
@@ -110,12 +106,8 @@ struct HistoryView: View {
             }
             .navigationTitle("Historique")
             .navigationBarTitleDisplayMode(.inline)
-            .refreshable {
-                await viewModel.syncFromCloud()
-            }
             .onAppear {
                 viewModel.syncKeyboardHistory()
-                Task { await viewModel.syncCloudHistoryOnly() }
             }
             .toolbar {
                 if !viewModel.history.isEmpty {

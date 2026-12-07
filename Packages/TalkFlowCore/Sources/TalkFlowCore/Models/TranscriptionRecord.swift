@@ -8,7 +8,6 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
     public let provider: TranscriptionProvider
     public let model: String
     public let style: DictationStyle?
-    public let device: String?
 
     public init(
         id: UUID = UUID(),
@@ -17,8 +16,7 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         durationSeconds: TimeInterval,
         provider: TranscriptionProvider,
         model: String,
-        style: DictationStyle? = nil,
-        device: String? = nil
+        style: DictationStyle? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -27,23 +25,21 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         self.provider = provider
         self.model = model
         self.style = style
-        self.device = device
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.text = try c.decode(String.self, forKey: .text)
+        self.durationSeconds = try c.decode(TimeInterval.self, forKey: .durationSeconds)
+        self.provider = (try? c.decode(TranscriptionProvider.self, forKey: .provider)) ?? .googleAIStudio
+        self.model = try c.decode(String.self, forKey: .model)
+        self.style = try c.decodeIfPresent(DictationStyle.self, forKey: .style)
     }
 
     public var wordCount: Int {
         text.split(whereSeparator: \.isWhitespace).count
-    }
-
-    public var deviceDisplayName: String? {
-        guard let raw = device?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
-            return nil
-        }
-        switch raw {
-        case "macos", "mac": return "Mac"
-        case "ios", "iphone": return "iPhone"
-        case "ios-keyboard", "keyboard": return "Clavier iOS"
-        default: return raw
-        }
     }
 }
 

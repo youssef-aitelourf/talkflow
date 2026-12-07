@@ -32,16 +32,6 @@ final class DictationViewModel {
             if oldValue.provider != settings.provider {
                 refreshSetupStatus()
             }
-            if !isApplyingCloudProfile && isSignedIn {
-                let profileChanged = oldValue.style != settings.style
-                    || oldValue.activeModel != settings.activeModel
-                    || oldValue.customDictionary != settings.customDictionary
-                    || oldValue.snippets != settings.snippets
-                    || oldValue.customInstructions != settings.customInstructions
-                if profileChanged {
-                    scheduleProfileCloudPush()
-                }
-            }
             if oldValue.backgroundSessionDuration != settings.backgroundSessionDuration {
                 if settings.backgroundSessionDuration.keepsSessionWarm {
                     activateBackgroundBridge()
@@ -65,10 +55,6 @@ final class DictationViewModel {
     var showHistorySheet: Bool = false
     var showOnboardingSheet: Bool = false
     var connectionTestState: ConnectionTestState = .idle
-    private(set) var currentUser: CloudUser?
-    private(set) var isAuthenticating: Bool = false
-    private(set) var isSyncingCloud: Bool = false
-    var authErrorMessage: String?
     private(set) var setupStatus: SetupStatus = SetupStatus()
     private(set) var isBackgroundSessionActive: Bool = false
 
@@ -86,10 +72,7 @@ final class DictationViewModel {
     private let pendingAudioStore: PendingAudioStore
     private let settingsStore: TranscriptionSettingsStore
     private let sharedBridge: SharedTranscriptionBridge
-    private let accountStore: CloudAccountStore
     private var copiedBannerTask: Task<Void, Never>?
-    private var profilePushTask: Task<Void, Never>?
-    private var isApplyingCloudProfile: Bool = false
 
     init(
         audioRecorder: AudioRecorderService = AudioRecorderService(),
@@ -98,8 +81,7 @@ final class DictationViewModel {
         historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
         pendingAudioStore: PendingAudioStore = PendingAudioStore(),
         settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
-        sharedBridge: SharedTranscriptionBridge = SharedTranscriptionBridge(),
-        accountStore: CloudAccountStore = CloudAccountStore()
+        sharedBridge: SharedTranscriptionBridge = SharedTranscriptionBridge()
     ) {
         self.audioRecorder = audioRecorder
         self.secretStore = secretStore
@@ -108,20 +90,14 @@ final class DictationViewModel {
         self.pendingAudioStore = pendingAudioStore
         self.settingsStore = settingsStore
         self.sharedBridge = sharedBridge
-        self.accountStore = accountStore
         self.settings = settingsStore.load()
         self.history = historyStore.load()
         self.pendingAudios = pendingAudioStore.load()
-        self.currentUser = accountStore.loadUser()
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         evaluateInitialOnboarding()
         syncKeyboardTranscriptionConfig()
         syncKeyboardHistory()
-    }
-
-    var isSignedIn: Bool {
-        hasActiveAPIKey && currentUser != nil
     }
 
     /// Imports dictations completed directly in the keyboard extension into TalkFlow's History & Stats.
@@ -136,14 +112,13 @@ final class DictationViewModel {
     }
 
     func currentKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
-        let provider = TranscriptionProvider.hostedAPI
+        let provider = settings.provider
         let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
         return SharedKeyboardTranscriptionConfig(
             provider: provider,
-            hostedAPIBaseURL: settings.hostedAPIBaseURL,
             model: settings.activeModel,
             apiKey: apiKey,
             systemPrompt: settings.effectiveSystemPrompt,
@@ -212,8 +187,8 @@ final class DictationViewModel {
         guard state == .idle else {
             return FlowActionResponse(ok: false, error: "Dictée déjà en cours")
         }
-        guard isSignedIn else {
-            return FlowActionResponse(ok: false, error: "Compte non connecté", needsForeground: true)
+        guard hasActiveAPIKey else {
+            return FlowActionResponse(ok: false, error: "Clé API manquante", needsForeground: true)
         }
         guard AVAudioApplication.shared.recordPermission == .granted else {
             return FlowActionResponse(ok: false, error: "Permission micro requise", needsForeground: true)
@@ -264,14 +239,10 @@ final class DictationViewModel {
         state = .transcribing
         errorMessage = nil
 
-        let provider = TranscriptionProvider.hostedAPI
+        let provider = settings.provider
         let model = settings.activeModel
         let style = settings.style
         let prompt = settings.effectiveSystemPrompt
-        let baseURL = settings.hostedAPIBaseURL
-        let dictionary = settings.customDictionary
-        let snippets = settings.snippets
-        let instructions = settings.customInstructions
 
         let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
         do {
@@ -281,14 +252,7 @@ final class DictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt,
-                baseURL: baseURL,
-                style: style,
-                customDictionary: dictionary,
-                snippets: snippets,
-                customInstructions: instructions,
-                device: "ios-keyboard",
-                durationSeconds: audio.durationSeconds
+                systemPrompt: prompt
             )
             currentText = text
             lastRecordedAudio = nil
@@ -299,11 +263,9 @@ final class DictationViewModel {
                 durationSeconds: audio.durationSeconds,
                 provider: provider,
                 model: model,
-                style: style,
-                device: "ios-keyboard"
+                style: style
             )
             history = historyStore.append(record)
-            Task { await self.syncCloudHistoryOnly() }
             sharedBridge.publish(
                 SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
             )
@@ -343,7 +305,7 @@ final class DictationViewModel {
         refreshAPIKeyStatuses()
         setupStatus = SetupStatus(
             microphonePermission: AVAudioApplication.shared.recordPermission,
-            hasAPIKey: isSignedIn,
+            hasAPIKey: hasActiveAPIKey,
             isKeyboardEnabled: SetupStatus.detectKeyboardEnabled()
         )
     }
@@ -485,8 +447,8 @@ final class DictationViewModel {
         errorMessage = nil
         showKeyboardReadyBanner = false
 
-        guard isSignedIn else {
-            errorMessage = TranscriptionError.missingAPIKey(.hostedAPI).localizedDescription
+        guard hasActiveAPIKey else {
+            errorMessage = TranscriptionError.missingAPIKey(settings.provider).localizedDescription
             showSettingsSheet = true
             return
         }
@@ -572,14 +534,10 @@ final class DictationViewModel {
         state = .transcribing
         errorMessage = nil
 
-        let provider = TranscriptionProvider.hostedAPI
+        let provider = settings.provider
         let model = settings.activeModel
         let style = settings.style
         let prompt = settings.effectiveSystemPrompt
-        let baseURL = settings.hostedAPIBaseURL
-        let dictionary = settings.customDictionary
-        let snippets = settings.snippets
-        let instructions = settings.customInstructions
         let fromKeyboard = isKeyboardSession
 
         let apiKey: String
@@ -599,14 +557,7 @@ final class DictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt,
-                baseURL: baseURL,
-                style: style,
-                customDictionary: dictionary,
-                snippets: snippets,
-                customInstructions: instructions,
-                device: fromKeyboard ? "ios-keyboard" : "ios",
-                durationSeconds: audio.durationSeconds
+                systemPrompt: prompt
             )
 
             currentText = text
@@ -618,11 +569,9 @@ final class DictationViewModel {
                 durationSeconds: audio.durationSeconds,
                 provider: provider,
                 model: model,
-                style: style,
-                device: fromKeyboard ? "ios-keyboard" : "ios"
+                style: style
             )
             history = historyStore.append(record)
-            Task { await self.syncCloudHistoryOnly() }
 
             // Publish to App Group bridge (if available) + always copy to clipboard when from keyboard or autoCopy enabled
             sharedBridge.publish(
@@ -692,13 +641,6 @@ final class DictationViewModel {
 
     func deleteHistoryRecord(id: UUID) {
         history = historyStore.delete(id: id)
-        if let token = activeSessionToken() {
-            let baseURL = settings.hostedAPIBaseURL
-            let client = self.client
-            Task {
-                try? await client.deleteHistoryRecord(baseURL: baseURL, token: token, recordID: id)
-            }
-        }
     }
 
     func retryPendingAudio(_ pending: PendingAudioRecord) async {
@@ -711,7 +653,7 @@ final class DictationViewModel {
         retryingPendingID = pending.id
         defer { retryingPendingID = nil }
 
-        let provider = TranscriptionProvider.hostedAPI
+        let provider = settings.provider
         let model = settings.activeModel
         let prompt = pending.style.buildSystemPrompt(
             customDictionary: settings.customDictionary,
@@ -727,14 +669,7 @@ final class DictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt,
-                baseURL: settings.hostedAPIBaseURL,
-                style: pending.style,
-                customDictionary: settings.customDictionary,
-                snippets: settings.snippets,
-                customInstructions: settings.customInstructions,
-                device: pending.sourceWasKeyboard ? "ios-keyboard" : "ios",
-                durationSeconds: pending.durationSeconds
+                systemPrompt: prompt
             )
             currentText = text
             let record = TranscriptionRecord(
@@ -775,146 +710,6 @@ final class DictationViewModel {
     func clearHistory() {
         historyStore.clear()
         history = []
-        if let token = activeSessionToken() {
-            let baseURL = settings.hostedAPIBaseURL
-            let client = self.client
-            Task {
-                try? await client.clearHistory(baseURL: baseURL, token: token)
-            }
-        }
-    }
-
-    // MARK: - Cloud Account Auth & Sync
-
-    private func activeSessionToken() -> String? {
-        let token = (try? secretStore.readSecret(for: TranscriptionProvider.hostedAPI.keychainAccount)) ?? ""
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    @discardableResult
-    func login(email: String, password: String) async -> Bool {
-        authErrorMessage = nil
-        isAuthenticating = true
-        defer { isAuthenticating = false }
-
-        do {
-            let session = try await client.login(
-                baseURL: settings.hostedAPIBaseURL,
-                email: email,
-                password: password,
-                deviceName: UIDevice.current.name
-            )
-            try applyAuthenticatedSession(session)
-            await syncCloudHistoryOnly()
-            triggerSuccessHaptic()
-            return true
-        } catch {
-            authErrorMessage = error.localizedDescription
-            triggerErrorHaptic()
-            return false
-        }
-    }
-
-    @discardableResult
-    func register(email: String, password: String, displayName: String, inviteCode: String) async -> Bool {
-        authErrorMessage = nil
-        isAuthenticating = true
-        defer { isAuthenticating = false }
-
-        do {
-            let session = try await client.register(
-                baseURL: settings.hostedAPIBaseURL,
-                email: email,
-                password: password,
-                displayName: displayName,
-                inviteCode: inviteCode,
-                deviceName: UIDevice.current.name
-            )
-            try applyAuthenticatedSession(session)
-            await syncCloudHistoryOnly()
-            triggerSuccessHaptic()
-            return true
-        } catch {
-            authErrorMessage = error.localizedDescription
-            triggerErrorHaptic()
-            return false
-        }
-    }
-
-    func logout() async {
-        if let token = activeSessionToken() {
-            try? await client.logout(baseURL: settings.hostedAPIBaseURL, token: token)
-        }
-        clearLocalSessionState()
-    }
-
-    private func applyAuthenticatedSession(_ session: CloudAuthSession) throws {
-        try secretStore.saveSecret(session.accessToken, for: TranscriptionProvider.hostedAPI.keychainAccount)
-        accountStore.saveUser(session.user)
-        currentUser = session.user
-        isApplyingCloudProfile = true
-        session.profile.apply(to: &settings)
-        isApplyingCloudProfile = false
-        settingsStore.save(settings)
-        refreshSetupStatus()
-        syncKeyboardTranscriptionConfig()
-        connectionTestState = .success
-        errorMessage = nil
-    }
-
-    private func clearLocalSessionState() {
-        profilePushTask?.cancel()
-        profilePushTask = nil
-        try? secretStore.deleteSecret(for: TranscriptionProvider.hostedAPI.keychainAccount)
-        accountStore.clear()
-        currentUser = nil
-        sharedBridge.clearKeyboardConfig()
-        refreshSetupStatus()
-        connectionTestState = .idle
-    }
-
-    func syncFromCloud() async {
-        guard let token = activeSessionToken(), !isSyncingCloud else { return }
-        isSyncingCloud = true
-        defer { isSyncingCloud = false }
-
-        do {
-            let me = try await client.fetchMe(baseURL: settings.hostedAPIBaseURL, token: token)
-            accountStore.saveUser(me.user)
-            currentUser = me.user
-            isApplyingCloudProfile = true
-            me.profile.apply(to: &settings)
-            isApplyingCloudProfile = false
-            settingsStore.save(settings)
-            syncKeyboardTranscriptionConfig()
-            refreshSetupStatus()
-
-            let remoteHistory = try await client.fetchHistory(baseURL: settings.hostedAPIBaseURL, token: token)
-            history = historyStore.replaceAll(remoteHistory)
-        } catch TranscriptionError.invalidAPIKey {
-            clearLocalSessionState()
-        } catch {
-            // Keep cached local data when offline
-        }
-    }
-
-    func syncCloudHistoryOnly() async {
-        guard let token = activeSessionToken() else { return }
-        if let remoteHistory = try? await client.fetchHistory(baseURL: settings.hostedAPIBaseURL, token: token) {
-            history = historyStore.replaceAll(remoteHistory)
-        }
-    }
-
-    private func scheduleProfileCloudPush() {
-        profilePushTask?.cancel()
-        let profile = CloudUserProfile(from: settings)
-        let baseURL = settings.hostedAPIBaseURL
-        profilePushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, let self, let token = self.activeSessionToken() else { return }
-            _ = try? await self.client.updateProfile(baseURL: baseURL, token: token, profile: profile)
-        }
     }
 
     // MARK: - Keychain & Settings
@@ -960,7 +755,7 @@ final class DictationViewModel {
 
     func testActiveConnection(overrideKey: String? = nil) async {
         connectionTestState = .testing
-        let provider = TranscriptionProvider.hostedAPI
+        let provider = settings.provider
         let model = settings.activeModel
 
         let keyToTest: String
@@ -974,8 +769,7 @@ final class DictationViewModel {
             try await client.testConnection(
                 provider: provider,
                 model: model,
-                apiKey: keyToTest,
-                baseURL: settings.hostedAPIBaseURL
+                apiKey: keyToTest
             )
             connectionTestState = .success
             triggerSuccessHaptic()

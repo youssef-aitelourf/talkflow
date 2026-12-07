@@ -40,7 +40,6 @@ final class MacDictationViewModel {
     private let historyStore: TranscriptionHistoryStore
     private let pendingAudioStore: PendingAudioStore
     private let settingsStore: TranscriptionSettingsStore
-    private let accountStore: CloudAccountStore
 
     private static let hotkeyPresetKey = "talkflow.mac.hotkeyPreset.v1"
     private static let autoStopSilenceKey = "talkflow.mac.autoStopSilence.v1"
@@ -50,16 +49,6 @@ final class MacDictationViewModel {
             settingsStore.save(settings)
             if oldValue.provider != settings.provider {
                 refreshAPIKeyStatuses()
-            }
-            if !isApplyingCloudProfile && isSignedIn {
-                let profileChanged = oldValue.style != settings.style
-                    || oldValue.activeModel != settings.activeModel
-                    || oldValue.customDictionary != settings.customDictionary
-                    || oldValue.snippets != settings.snippets
-                    || oldValue.customInstructions != settings.customInstructions
-                if profileChanged {
-                    scheduleProfileCloudPush()
-                }
             }
         }
     }
@@ -90,15 +79,9 @@ final class MacDictationViewModel {
     private(set) var isEventTapActive: Bool = false
     var connectionTestState: MacConnectionTestState = .idle
     var dictionaryImportBanner: String?
-    private(set) var currentUser: CloudUser?
-    private(set) var isAuthenticating: Bool = false
-    private(set) var isSyncingCloud: Bool = false
-    var authErrorMessage: String?
 
     private var toastClearTask: Task<Void, Never>?
     private var permissionPollTask: Task<Void, Never>?
-    private var profilePushTask: Task<Void, Never>?
-    private var isApplyingCloudProfile: Bool = false
     private var hudController: FloatingHUDController?
     private var cachedAPIKeys: [TranscriptionProvider: String] = [:]
 
@@ -107,19 +90,16 @@ final class MacDictationViewModel {
         client: TranscriptionClient = TranscriptionClient(),
         historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
         pendingAudioStore: PendingAudioStore = PendingAudioStore(),
-        settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
-        accountStore: CloudAccountStore = CloudAccountStore()
+        settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore()
     ) {
         self.secretStore = secretStore
         self.client = client
         self.historyStore = historyStore
         self.pendingAudioStore = pendingAudioStore
         self.settingsStore = settingsStore
-        self.accountStore = accountStore
         self.settings = settingsStore.load()
         self.history = historyStore.load()
         self.pendingAudios = pendingAudioStore.load()
-        self.currentUser = accountStore.loadUser()
 
         if let rawPreset = UserDefaults.standard.string(forKey: Self.hotkeyPresetKey),
            let savedPreset = MacHotkeyPreset(rawValue: rawPreset) {
@@ -134,20 +114,11 @@ final class MacDictationViewModel {
             self.autoStopOnSilenceInHandsFree = true
         }
 
-        var loadedSettings = self.settings
-        MacLocalBootstrap.syncHostedURLFromLocalEnvIfNeeded(settings: &loadedSettings)
-        loadedSettings.provider = .hostedAPI
-        if loadedSettings != self.settings {
-            self.settings = loadedSettings
-            settingsStore.save(loadedSettings)
-        }
+        // First-launch convenience: bootstrap API key from local .env into macOS Keychain if Keychain is empty
+        MacLocalBootstrap.bootstrapAPIKeysFromLocalEnvIfNeeded(secretStore: secretStore)
         refreshAPIKeyStatuses()
         refreshPermissions()
         configureHotkeys()
-    }
-
-    var isSignedIn: Bool {
-        hasActiveAPIKey && currentUser != nil
     }
 
     func attachHUD(_ controller: FloatingHUDController) {
@@ -161,9 +132,6 @@ final class MacDictationViewModel {
         hotkeyMonitor.start()
         isEventTapActive = hotkeyMonitor.isUsingEventTap
         startPermissionWatcherIfNeeded()
-        Task { @MainActor [weak self] in
-            await self?.syncFromCloud()
-        }
     }
 
     func stopServices() {
@@ -309,9 +277,9 @@ final class MacDictationViewModel {
         }
         clearToast()
 
-        guard isSignedIn else {
+        guard hasActiveAPIKey else {
             hotkeyMonitor.notifyExternalStop()
-            showToast("Connecte-toi à ton compte dans Réglages", isError: true)
+            showToast("Clé API manquante — configure-la dans Réglages", isError: true)
             return
         }
 
@@ -365,14 +333,10 @@ final class MacDictationViewModel {
         state = .transcribing
         syncHUDVisibility()
 
-        let provider = TranscriptionProvider.hostedAPI
+        let provider = settings.provider
         let model = settings.activeModel
         let style = settings.style
         let prompt = settings.effectiveSystemPrompt
-        let baseURL = settings.hostedAPIBaseURL
-        let dictionary = settings.customDictionary
-        let snippets = settings.snippets
-        let instructions = settings.customInstructions
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -384,14 +348,7 @@ final class MacDictationViewModel {
                     provider: provider,
                     model: model,
                     apiKey: apiKey,
-                    systemPrompt: prompt,
-                    baseURL: baseURL,
-                    style: style,
-                    customDictionary: dictionary,
-                    snippets: snippets,
-                    customInstructions: instructions,
-                    device: "macos",
-                    durationSeconds: audio.durationSeconds
+                    systemPrompt: prompt
                 )
                 self.currentText = text
                 let record = TranscriptionRecord(
@@ -399,12 +356,10 @@ final class MacDictationViewModel {
                     durationSeconds: audio.durationSeconds,
                     provider: provider,
                     model: model,
-                    style: style,
-                    device: "macos"
+                    style: style
                 )
                 self.history = self.historyStore.append(record)
                 self.state = .idle
-                Task { await self.syncCloudHistoryOnly() }
 
                 let injection = self.textInjector.inject(text)
                 switch injection {
@@ -488,16 +443,11 @@ final class MacDictationViewModel {
 
     func testConnection() async {
         connectionTestState = .testing
-        let provider = TranscriptionProvider.hostedAPI
+        let provider = settings.provider
         let model = settings.activeModel
         let key = cachedAPIKey(for: provider)
         do {
-            try await client.testConnection(
-                provider: provider,
-                model: model,
-                apiKey: key,
-                baseURL: settings.hostedAPIBaseURL
-            )
+            try await client.testConnection(provider: provider, model: model, apiKey: key)
             connectionTestState = .success
         } catch {
             connectionTestState = .failure(error.localizedDescription)
@@ -553,150 +503,11 @@ final class MacDictationViewModel {
 
     func deleteHistoryRecord(id: UUID) {
         history = historyStore.delete(id: id)
-        let token = cachedAPIKey(for: .hostedAPI)
-        if !token.isEmpty {
-            let baseURL = settings.hostedAPIBaseURL
-            let client = self.client
-            Task {
-                try? await client.deleteHistoryRecord(baseURL: baseURL, token: token, recordID: id)
-            }
-        }
     }
 
     func clearHistory() {
         historyStore.clear()
         history = []
-        let token = cachedAPIKey(for: .hostedAPI)
-        if !token.isEmpty {
-            let baseURL = settings.hostedAPIBaseURL
-            let client = self.client
-            Task {
-                try? await client.clearHistory(baseURL: baseURL, token: token)
-            }
-        }
-    }
-
-    // MARK: - Cloud Account Auth & Sync
-
-    @discardableResult
-    func login(email: String, password: String) async -> Bool {
-        authErrorMessage = nil
-        isAuthenticating = true
-        defer { isAuthenticating = false }
-
-        do {
-            let deviceName = Host.current().localizedName ?? "Mac"
-            let session = try await client.login(
-                baseURL: settings.hostedAPIBaseURL,
-                email: email,
-                password: password,
-                deviceName: deviceName
-            )
-            applyAuthenticatedSession(session)
-            await syncCloudHistoryOnly()
-            return true
-        } catch {
-            authErrorMessage = error.localizedDescription
-            return false
-        }
-    }
-
-    @discardableResult
-    func register(email: String, password: String, displayName: String, inviteCode: String) async -> Bool {
-        authErrorMessage = nil
-        isAuthenticating = true
-        defer { isAuthenticating = false }
-
-        do {
-            let deviceName = Host.current().localizedName ?? "Mac"
-            let session = try await client.register(
-                baseURL: settings.hostedAPIBaseURL,
-                email: email,
-                password: password,
-                displayName: displayName,
-                inviteCode: inviteCode,
-                deviceName: deviceName
-            )
-            applyAuthenticatedSession(session)
-            await syncCloudHistoryOnly()
-            return true
-        } catch {
-            authErrorMessage = error.localizedDescription
-            return false
-        }
-    }
-
-    func logout() async {
-        let token = cachedAPIKey(for: .hostedAPI)
-        if !token.isEmpty {
-            try? await client.logout(baseURL: settings.hostedAPIBaseURL, token: token)
-        }
-        clearLocalSessionState()
-    }
-
-    private func applyAuthenticatedSession(_ session: CloudAuthSession) {
-        saveAPIKey(session.accessToken, for: .hostedAPI)
-        accountStore.saveUser(session.user)
-        currentUser = session.user
-        isApplyingCloudProfile = true
-        session.profile.apply(to: &settings)
-        isApplyingCloudProfile = false
-        settingsStore.save(settings)
-        connectionTestState = .success
-    }
-
-    private func clearLocalSessionState() {
-        profilePushTask?.cancel()
-        profilePushTask = nil
-        saveAPIKey("", for: .hostedAPI)
-        accountStore.clear()
-        currentUser = nil
-        connectionTestState = .idle
-    }
-
-    func syncFromCloud() async {
-        let token = cachedAPIKey(for: .hostedAPI)
-        guard !token.isEmpty, !isSyncingCloud else { return }
-        isSyncingCloud = true
-        defer { isSyncingCloud = false }
-
-        do {
-            let me = try await client.fetchMe(baseURL: settings.hostedAPIBaseURL, token: token)
-            accountStore.saveUser(me.user)
-            currentUser = me.user
-            isApplyingCloudProfile = true
-            me.profile.apply(to: &settings)
-            isApplyingCloudProfile = false
-            settingsStore.save(settings)
-
-            let remoteHistory = try await client.fetchHistory(baseURL: settings.hostedAPIBaseURL, token: token)
-            history = historyStore.replaceAll(remoteHistory)
-        } catch TranscriptionError.invalidAPIKey {
-            clearLocalSessionState()
-        } catch {
-            // Keep cached local data when offline
-        }
-    }
-
-    func syncCloudHistoryOnly() async {
-        let token = cachedAPIKey(for: .hostedAPI)
-        guard !token.isEmpty else { return }
-        if let remoteHistory = try? await client.fetchHistory(baseURL: settings.hostedAPIBaseURL, token: token) {
-            history = historyStore.replaceAll(remoteHistory)
-        }
-    }
-
-    private func scheduleProfileCloudPush() {
-        profilePushTask?.cancel()
-        let profile = CloudUserProfile(from: settings)
-        let baseURL = settings.hostedAPIBaseURL
-        profilePushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, let self else { return }
-            let token = self.cachedAPIKey(for: .hostedAPI)
-            guard !token.isEmpty else { return }
-            _ = try? await self.client.updateProfile(baseURL: baseURL, token: token, profile: profile)
-        }
     }
 
     func retryPendingAudio(_ pending: PendingAudioRecord) async {
@@ -709,7 +520,7 @@ final class MacDictationViewModel {
         retryingPendingID = pending.id
         defer { retryingPendingID = nil }
 
-        let provider = TranscriptionProvider.hostedAPI
+        let provider = settings.provider
         let model = settings.activeModel
         let prompt = pending.style.buildSystemPrompt(
             customDictionary: settings.customDictionary,
@@ -725,14 +536,7 @@ final class MacDictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt,
-                baseURL: settings.hostedAPIBaseURL,
-                style: pending.style,
-                customDictionary: settings.customDictionary,
-                snippets: settings.snippets,
-                customInstructions: settings.customInstructions,
-                device: "macos",
-                durationSeconds: pending.durationSeconds
+                systemPrompt: prompt
             )
             currentText = text
             let record = TranscriptionRecord(
