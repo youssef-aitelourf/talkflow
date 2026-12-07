@@ -65,6 +65,28 @@ public enum KeyboardLayoutEngine {
         "y": ["ÿ"],
     ]
 
+    public static let symbolLongPressVariants: [String: [String]] = [
+        "0": ["°"],
+        "-": ["–", "—", "•"],
+        "€": ["$", "£", "¥"],
+        "$": ["€", "£", "¥"],
+        "\"": ["«", "»", "“", "”"],
+        "'": ["’", "‘", "`"],
+        ".": ["…"],
+        "?": ["¿"],
+        "!": ["¡"],
+        "%": ["‰"],
+    ]
+
+    public static func longPressVariants(for base: String, page: KeyboardPage, shift: ShiftState) -> [String] {
+        switch page {
+        case .letters:
+            return accents(for: base, shift: shift)
+        case .numbers, .symbols:
+            return symbolLongPressVariants[base] ?? []
+        }
+    }
+
     public static func rows(for page: KeyboardPage, layout: KeyboardLayoutMode) -> [[String]] {
         switch page {
         case .letters:

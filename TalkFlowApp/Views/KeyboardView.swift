@@ -473,7 +473,7 @@ struct KeyboardView: View {
                     shift: state.shift,
                     needsInputModeSwitchKey: state.needsInputModeSwitchKey,
                     onCharacterTap: onCharacterTap,
-                    onAccentLongPress: { state.activeAccents = $0 },
+                    onAccentReplace: onAccentReplaceTap,
                     onShiftTap: onShiftTap,
                     onSpaceTap: onSpaceTap,
                     onBackspaceTap: onBackspaceTap,
@@ -510,7 +510,7 @@ struct NativeKeyboardGridRepresentable: UIViewRepresentable {
     let shift: ShiftState
     let needsInputModeSwitchKey: Bool
     let onCharacterTap: (String) -> Void
-    let onAccentLongPress: ([String]) -> Void
+    let onAccentReplace: (String) -> Void
     let onShiftTap: () -> Void
     let onSpaceTap: () -> Void
     let onBackspaceTap: () -> Void
@@ -532,7 +532,7 @@ struct NativeKeyboardGridRepresentable: UIViewRepresentable {
 
     private func apply(to view: NativeKeyboardGridView) {
         view.onCharacterTap = onCharacterTap
-        view.onAccentLongPress = onAccentLongPress
+        view.onAccentReplace = onAccentReplace
         view.onShiftTap = onShiftTap
         view.onSpaceTap = onSpaceTap
         view.onBackspaceTap = onBackspaceTap

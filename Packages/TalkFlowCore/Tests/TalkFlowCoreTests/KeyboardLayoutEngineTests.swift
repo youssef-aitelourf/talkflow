@@ -24,6 +24,8 @@ struct KeyboardLayoutEngineTests {
         #expect(KeyboardLayoutEngine.accents(for: "e", shift: .once) == ["É", "È", "Ê", "Ë"])
         #expect(KeyboardLayoutEngine.accents(for: "c", shift: .capsLock) == ["Ç"])
         #expect(KeyboardLayoutEngine.accents(for: "k", shift: .off).isEmpty)
+        #expect(KeyboardLayoutEngine.longPressVariants(for: "€", page: .numbers, shift: .off).contains("$"))
+        #expect(KeyboardLayoutEngine.longPressVariants(for: ".", page: .numbers, shift: .off) == ["…"])
     }
 
     @Test("Auto-capitalization triggers at start of document, newline, and sentence boundaries")

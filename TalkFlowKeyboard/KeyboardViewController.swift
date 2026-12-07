@@ -361,7 +361,7 @@ final class KeyboardViewController: UIInputViewController {
         gridView.translatesAutoresizingMaskIntoConstraints = false
         gridView.contentInsets = UIEdgeInsets(top: 10, left: 6.5, bottom: 4, right: 6.5)
         gridView.onCharacterTap = { [weak self] char in self?.handleCharacterTap(char) }
-        gridView.onAccentLongPress = { [weak self] accents in self?.setActiveAccents(accents) }
+        gridView.onAccentReplace = { [weak self] accent in self?.handleAccentReplaceTap(accent) }
         gridView.onShiftTap = { [weak self] in self?.handleShiftTap() }
         gridView.onSpaceTap = { [weak self] in self?.handleSpaceTap() }
         gridView.onBackspaceTap = { [weak self] in self?.handleBackspace() }
@@ -548,6 +548,7 @@ final class KeyboardViewController: UIInputViewController {
             pad.update(mode: dictationMode, needsGlobe: needsInputModeSwitchKey, hasFullAccess: hasFullAccess)
         } else {
             voicePadView?.isHidden = true
+            view.bringSubviewToFront(gridView)
         }
     }
 

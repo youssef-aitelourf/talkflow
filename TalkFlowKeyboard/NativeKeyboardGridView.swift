@@ -26,7 +26,7 @@ final class NativeKeyboardGridView: UIView {
     static let gridHeight: CGFloat = 4 * 43.0 + 3 * 11.5 // 206.5 pt
 
     var onCharacterTap: ((String) -> Void)?
-    var onAccentLongPress: (([String]) -> Void)?
+    var onAccentReplace: ((String) -> Void)?
     var onShiftTap: (() -> Void)?
     var onSpaceTap: (() -> Void)?
     var onBackspaceTap: (() -> Void)?
@@ -49,6 +49,10 @@ final class NativeKeyboardGridView: UIView {
     private var activeTouches: [ObjectIdentifier: KeyCapView] = [:]
     private var activePopups: [ObjectIdentifier: KeyPressPopupView] = [:]
     private var popupPool: [KeyPressPopupView] = []
+    private var accentCalloutPopup: AccentCalloutPopupView?
+    private var accentTouchID: ObjectIdentifier?
+    private var accentOriginalChar: String?
+    private let accentSelectionHaptic = UISelectionFeedbackGenerator()
     private var longPressTimers: [ObjectIdentifier: Timer] = [:]
     private var backspaceLongPressActive = false
     private var pendingSpaceTouchID: ObjectIdentifier?
@@ -378,8 +382,8 @@ final class NativeKeyboardGridView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        // Ignore stray touches while spacebar trackpad cursor mode is active
-        if trackpadTouchID != nil { return }
+        // Ignore stray touches while spacebar trackpad cursor mode or accent callout picker is active
+        if trackpadTouchID != nil || accentTouchID != nil { return }
 
         for touch in touches {
             let pt = touch.location(in: self)
@@ -404,15 +408,18 @@ final class NativeKeyboardGridView: UIView {
                 continue
             }
 
-            // Show Apple-style magnified keycap preview BEFORE firing action (which may clear one-shot Shift)
+            // Capture shift & displayed character BEFORE firing action (which clears one-shot Shift!)
+            let shiftBeforeTap = shift
+            var displayChar: String?
             if case .character(let base) = key.action {
-                let displayChar = page == .letters
-                    ? KeyboardLayoutEngine.displayCharacter(base, shift: shift)
+                let char = page == .letters
+                    ? KeyboardLayoutEngine.displayCharacter(base, shift: shiftBeforeTap)
                     : base
-                showKeyPopup(for: key, character: displayChar, touchID: tid)
+                displayChar = char
+                showKeyPopup(for: key, character: char, touchID: tid)
             }
             fireKeyAction(key.action)
-            scheduleLongPressIfNeeded(for: key, touchID: tid)
+            scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shiftBeforeTap, insertedChar: displayChar)
         }
     }
 
@@ -420,6 +427,13 @@ final class NativeKeyboardGridView: UIView {
         for touch in touches {
             let tid = ObjectIdentifier(touch)
             let pt = touch.location(in: self)
+
+            if accentTouchID == tid, let callout = accentCalloutPopup {
+                if callout.updateSelection(forPointInParent: pt) {
+                    accentSelectionHaptic.selectionChanged()
+                }
+                continue
+            }
 
             if trackpadTouchID == tid {
                 let dx = pt.x - trackpadLastX
@@ -460,6 +474,15 @@ final class NativeKeyboardGridView: UIView {
         longPressTimers[tid] = nil
         dismissKeyPopup(for: tid, immediate: false)
 
+        if accentTouchID == tid {
+            let chosen = accentCalloutPopup?.selectedCharacter
+            let original = accentOriginalChar
+            dismissAccentCallout()
+            if !cancelled, let chosen, chosen != original {
+                onAccentReplace?(chosen)
+            }
+        }
+
         if trackpadTouchID == tid {
             trackpadTouchID = nil
             trackpadResidualX = 0
@@ -498,6 +521,7 @@ final class NativeKeyboardGridView: UIView {
         for tid in Array(activePopups.keys) {
             dismissKeyPopup(for: tid, immediate: true)
         }
+        dismissAccentCallout()
         for key in activeTouches.values {
             key.setHighlighted(false)
         }
@@ -642,17 +666,79 @@ final class NativeKeyboardGridView: UIView {
         }
     }
 
-    private func scheduleLongPressIfNeeded(for key: KeyCapView, touchID: ObjectIdentifier) {
+    private func presentAccentCallout(
+        for key: KeyCapView,
+        variants: [String],
+        insertedChar: String,
+        touchID: ObjectIdentifier
+    ) {
+        dismissKeyPopup(for: touchID, immediate: true)
+        let callout: AccentCalloutPopupView
+        if let existing = accentCalloutPopup {
+            callout = existing
+        } else {
+            callout = AccentCalloutPopupView()
+            addSubview(callout)
+            accentCalloutPopup = callout
+        }
+
+        // Apple iOS convention:
+        // - Keys on left half expand rightward with the primary accent first (right over the finger).
+        // - Keys on right half expand leftward with the primary accent last (right over the finger).
+        let isRightHalf = key.frame.midX >= bounds.width * 0.5
+        let orderedItems: [String]
+        let defaultIndex: Int
+        if isRightHalf {
+            orderedItems = [insertedChar] + Array(variants.reversed())
+            defaultIndex = orderedItems.count - 1
+        } else {
+            orderedItems = variants + [insertedChar]
+            defaultIndex = 0
+        }
+
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let isBold = traitCollection.legibilityWeight == .bold
+        callout.present(
+            options: orderedItems,
+            defaultIndex: defaultIndex,
+            over: key.frame,
+            containerWidth: bounds.width,
+            isDark: isDark,
+            isBold: isBold
+        )
+        bringSubviewToFront(callout)
+        accentTouchID = touchID
+        accentOriginalChar = insertedChar
+        accentSelectionHaptic.prepare()
+        accentSelectionHaptic.selectionChanged()
+    }
+
+    private func dismissAccentCallout() {
+        accentTouchID = nil
+        accentOriginalChar = nil
+        accentCalloutPopup?.dismiss()
+    }
+
+    private func scheduleLongPressIfNeeded(
+        for key: KeyCapView,
+        touchID: ObjectIdentifier,
+        shiftAtTouch: ShiftState,
+        insertedChar: String?
+    ) {
         let action = key.action
         switch action {
-        case .character(let base) where page == .letters:
-            let accents = KeyboardLayoutEngine.accents(for: base, shift: shift)
-            guard !accents.isEmpty else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.36, repeats: false) { [weak self] _ in
+        case .character(let base):
+            let variants = KeyboardLayoutEngine.longPressVariants(for: base, page: page, shift: shiftAtTouch)
+            guard !variants.isEmpty, let insertedChar else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.activeTouches[touchID]?.action == action else { return }
-                    self.dismissKeyPopup(for: touchID, immediate: true)
-                    self.onAccentLongPress?(accents)
+                    guard let self, let activeKey = self.activeTouches[touchID], activeKey.action == action else { return }
+                    self.presentAccentCallout(
+                        for: activeKey,
+                        variants: variants,
+                        insertedChar: insertedChar,
+                        touchID: touchID
+                    )
                 }
             }
             longPressTimers[touchID] = timer
@@ -1030,5 +1116,228 @@ private final class KeyPressPopupView: UIView {
         isHidden = true
         CATransaction.commit()
         completion()
+    }
+}
+
+/// Apple-style floating accent/symbol callout anchored directly above the held key.
+/// Supports smooth horizontal slide-to-select without lifting the finger, clamped strictly inside the keyboard width.
+private final class AccentCalloutPopupView: UIView {
+    private let shapeLayer = CAShapeLayer()
+    private let highlightPill = UIView()
+    private var optionLabels: [UILabel] = []
+
+    private var options: [String] = []
+    private var selectedIndex: Int = 0
+    private var isDarkMode: Bool = false
+    private var cellsOriginXInParent: CGFloat = 0
+    private var cellWidth: CGFloat = 38.0
+    private var cellFrames: [CGRect] = []
+
+    var selectedCharacter: String? {
+        guard options.indices.contains(selectedIndex) else { return nil }
+        return options[selectedIndex]
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        backgroundColor = .clear
+        isHidden = true
+
+        layer.addSublayer(shapeLayer)
+
+        highlightPill.backgroundColor = .systemBlue
+        highlightPill.layer.cornerRadius = 7.5
+        highlightPill.layer.cornerCurve = .continuous
+        highlightPill.isUserInteractionEnabled = false
+        addSubview(highlightPill)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func present(
+        options: [String],
+        defaultIndex: Int,
+        over keyFrame: CGRect,
+        containerWidth: CGFloat,
+        isDark: Bool,
+        isBold: Bool
+    ) {
+        guard !options.isEmpty else { return }
+        self.options = options
+        self.selectedIndex = min(max(0, defaultIndex), options.count - 1)
+        self.isDarkMode = isDark
+
+        let padX: CGFloat = 6.0
+        let padY: CGFloat = 5.0
+        let maxBalloonW = max(120.0, containerWidth - 8.0)
+        let idealCellW: CGFloat = max(36.0, min(42.0, keyFrame.width + 6.0))
+        let fittedCellW = min(idealCellW, (maxBalloonW - 2 * padX) / CGFloat(options.count))
+        let cellW = max(28.0, fittedCellW)
+        let balloonW = CGFloat(options.count) * cellW + 2 * padX
+        let bulbH: CGFloat = 46.0
+        let neckH: CGFloat = 10.0
+        let aboveH = bulbH + neckH
+
+        // Position the default-selected cell right above the pressed key, clamped cleanly inside keyboard edges
+        let desiredBalloonMinX = keyFrame.midX - (padX + (CGFloat(self.selectedIndex) + 0.5) * cellW)
+        let balloonMinX = min(max(4.0, desiredBalloonMinX), max(4.0, containerWidth - balloonW - 4.0))
+
+        let minX = min(balloonMinX, keyFrame.minX)
+        let maxX = max(balloonMinX + balloonW, keyFrame.maxX)
+        let minY = keyFrame.minY - aboveH
+        let totalW = maxX - minX
+        let totalH = keyFrame.maxY - minY
+
+        self.cellWidth = cellW
+        self.cellsOriginXInParent = balloonMinX + padX
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        frame = CGRect(x: minX, y: minY, width: totalW, height: totalH)
+        shapeLayer.frame = bounds
+
+        let bL = balloonMinX - minX
+        let bR = bL + balloonW
+        let bT: CGFloat = 0
+        let bB = bulbH
+        let sL = keyFrame.minX - minX
+        let sR = sL + keyFrame.width
+        let sT = aboveH
+        let sB = totalH
+        let rTop: CGFloat = 10.5
+        let rBot: CGFloat = 8.5
+
+        // Build seamless Apple-style unified balloon + teardrop stem anchored to the key
+        let path = UIBezierPath()
+        let neckL = max(bL + rTop, min(sL, bR - rTop - keyFrame.width))
+        let neckR = min(bR - rTop, max(sR, neckL + keyFrame.width))
+
+        path.move(to: CGPoint(x: bL + rTop, y: bT))
+        path.addLine(to: CGPoint(x: bR - rTop, y: bT))
+        path.addQuadCurve(to: CGPoint(x: bR, y: bT + rTop), controlPoint: CGPoint(x: bR, y: bT))
+        path.addLine(to: CGPoint(x: bR, y: bB - rTop))
+        path.addQuadCurve(to: CGPoint(x: bR - rTop, y: bB), controlPoint: CGPoint(x: bR, y: bB))
+
+        // Right neck joining balloon bottom to key stem
+        if neckR < bR - rTop {
+            path.addLine(to: CGPoint(x: neckR + 6, y: bB))
+            path.addQuadCurve(to: CGPoint(x: sR, y: sT), controlPoint: CGPoint(x: sR, y: bB))
+        } else {
+            path.addCurve(
+                to: CGPoint(x: sR, y: sT + 3),
+                controlPoint1: CGPoint(x: bR, y: bB + neckH * 0.5),
+                controlPoint2: CGPoint(x: sR, y: sT - neckH * 0.5)
+            )
+        }
+
+        path.addLine(to: CGPoint(x: sR, y: sB - rBot))
+        path.addQuadCurve(to: CGPoint(x: sR - rBot, y: sB), controlPoint: CGPoint(x: sR, y: sB))
+        path.addLine(to: CGPoint(x: sL + rBot, y: sB))
+        path.addQuadCurve(to: CGPoint(x: sL, y: sB - rBot), controlPoint: CGPoint(x: sL, y: sB))
+
+        // Left neck joining key stem back to balloon bottom
+        if neckL > bL + rTop {
+            path.addLine(to: CGPoint(x: sL, y: sT))
+            path.addQuadCurve(to: CGPoint(x: neckL - 6, y: bB), controlPoint: CGPoint(x: sL, y: bB))
+            path.addLine(to: CGPoint(x: bL + rTop, y: bB))
+        } else {
+            path.addLine(to: CGPoint(x: sL, y: sT + 3))
+            path.addCurve(
+                to: CGPoint(x: bL + rTop, y: bB),
+                controlPoint1: CGPoint(x: sL, y: sT - neckH * 0.5),
+                controlPoint2: CGPoint(x: bL, y: bB + neckH * 0.5)
+            )
+        }
+
+        path.addQuadCurve(to: CGPoint(x: bL, y: bB - rTop), controlPoint: CGPoint(x: bL, y: bB))
+        path.addLine(to: CGPoint(x: bL, y: bT + rTop))
+        path.addQuadCurve(to: CGPoint(x: bL + rTop, y: bT), controlPoint: CGPoint(x: bL, y: bT))
+        path.close()
+
+        let cgPath = path.cgPath
+        shapeLayer.path = cgPath
+        shapeLayer.fillColor = isDark
+            ? UIColor(red: 0.34, green: 0.34, blue: 0.36, alpha: 1.0).cgColor
+            : UIColor.white.cgColor
+        shapeLayer.strokeColor = isDark
+            ? UIColor(white: 1.0, alpha: 0.16).cgColor
+            : UIColor(white: 0.0, alpha: 0.10).cgColor
+        shapeLayer.lineWidth = 0.5
+        shapeLayer.shadowPath = cgPath
+        shapeLayer.shadowColor = UIColor.black.cgColor
+        shapeLayer.shadowOpacity = isDark ? 0.42 : 0.24
+        shapeLayer.shadowRadius = isDark ? 8.0 : 6.0
+        shapeLayer.shadowOffset = CGSize(width: 0, height: isDark ? 3 : 2)
+
+        // Reuse or create option labels
+        while optionLabels.count < options.count {
+            let lbl = UILabel()
+            lbl.textAlignment = .center
+            lbl.isUserInteractionEnabled = false
+            lbl.adjustsFontSizeToFitWidth = true
+            lbl.minimumScaleFactor = 0.72
+            addSubview(lbl)
+            optionLabels.append(lbl)
+        }
+
+        let font = UIFont.systemFont(ofSize: 23, weight: isBold ? .medium : .regular)
+        cellFrames = []
+        for (idx, lbl) in optionLabels.enumerated() {
+            if idx < options.count {
+                let cellFrame = CGRect(
+                    x: bL + padX + CGFloat(idx) * cellW,
+                    y: padY,
+                    width: cellW,
+                    height: bulbH - 2 * padY
+                )
+                cellFrames.append(cellFrame)
+                lbl.frame = cellFrame
+                lbl.text = options[idx]
+                lbl.font = font
+                lbl.isHidden = false
+            } else {
+                lbl.isHidden = true
+            }
+        }
+
+        applySelectionVisuals()
+        isHidden = false
+        CATransaction.commit()
+    }
+
+    @discardableResult
+    func updateSelection(forPointInParent point: CGPoint) -> Bool {
+        guard !options.isEmpty else { return false }
+        let raw = Int(floor((point.x - cellsOriginXInParent) / max(1, cellWidth)))
+        let clamped = min(max(0, raw), options.count - 1)
+        guard clamped != selectedIndex else { return false }
+        selectedIndex = clamped
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applySelectionVisuals()
+        CATransaction.commit()
+        return true
+    }
+
+    func dismiss() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        isHidden = true
+        CATransaction.commit()
+    }
+
+    private func applySelectionVisuals() {
+        guard cellFrames.indices.contains(selectedIndex) else { return }
+        highlightPill.frame = cellFrames[selectedIndex].insetBy(dx: 1.5, dy: 0)
+        let normalColor: UIColor = isDarkMode ? .white : .black
+        for (idx, lbl) in optionLabels.prefix(options.count).enumerated() {
+            lbl.textColor = (idx == selectedIndex) ? .white : normalColor
+        }
     }
 }
