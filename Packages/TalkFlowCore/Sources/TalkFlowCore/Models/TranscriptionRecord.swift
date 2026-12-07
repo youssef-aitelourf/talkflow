@@ -8,6 +8,7 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
     public let provider: TranscriptionProvider
     public let model: String
     public let style: DictationStyle?
+    public let device: String?
 
     public init(
         id: UUID = UUID(),
@@ -16,7 +17,8 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         durationSeconds: TimeInterval,
         provider: TranscriptionProvider,
         model: String,
-        style: DictationStyle? = nil
+        style: DictationStyle? = nil,
+        device: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -25,10 +27,23 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         self.provider = provider
         self.model = model
         self.style = style
+        self.device = device
     }
 
     public var wordCount: Int {
         text.split(whereSeparator: \.isWhitespace).count
+    }
+
+    public var deviceDisplayName: String? {
+        guard let raw = device?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return nil
+        }
+        switch raw {
+        case "macos", "mac": return "Mac"
+        case "ios", "iphone": return "iPhone"
+        case "ios-keyboard", "keyboard": return "Clavier iOS"
+        default: return raw
+        }
     }
 }
 

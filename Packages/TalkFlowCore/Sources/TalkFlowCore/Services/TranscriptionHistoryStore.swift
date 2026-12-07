@@ -27,12 +27,20 @@ public final class TranscriptionHistoryStore {
     @discardableResult
     public func append(_ record: TranscriptionRecord) -> [TranscriptionRecord] {
         var records = load()
+        records.removeAll { $0.id == record.id }
         records.insert(record, at: 0)
         if records.count > maxEntries {
             records = Array(records.prefix(maxEntries))
         }
         save(records)
         return records
+    }
+
+    @discardableResult
+    public func replaceAll(_ records: [TranscriptionRecord]) -> [TranscriptionRecord] {
+        let trimmed = Array(records.prefix(maxEntries))
+        save(trimmed)
+        return trimmed
     }
 
     @discardableResult

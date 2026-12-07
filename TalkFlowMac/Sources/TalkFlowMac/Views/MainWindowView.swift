@@ -99,12 +99,12 @@ private struct MacHomeTabView: View {
                     .font(.title2.bold())
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(viewModel.hasActiveAPIKey ? Color.green : Color.orange)
+                        .fill(viewModel.isSignedIn ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
                     Text(
-                        viewModel.hasActiveAPIKey
-                            ? "TalkFlow API · \(viewModel.settings.activeModel)"
-                            : "Token TalkFlow API non configuré"
+                        viewModel.isSignedIn
+                            ? "\(viewModel.currentUser?.email ?? "Connecté") · \(viewModel.settings.activeModel)"
+                            : "Non connecté — ouvre Réglages pour te connecter"
                     )
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -315,8 +315,20 @@ private struct MacHistoryTabView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                TextField("Rechercher dans l'historique local…", text: $query)
+                TextField("Rechercher dans l'historique unifié…", text: $query)
                     .textFieldStyle(.roundedBorder)
+                Button {
+                    Task { await viewModel.syncFromCloud() }
+                } label: {
+                    if viewModel.isSyncingCloud {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Synchroniser", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(!viewModel.isSignedIn || viewModel.isSyncingCloud)
+
                 if !viewModel.history.isEmpty {
                     Button {
                         viewModel.exportHistoryJSON()
@@ -392,6 +404,10 @@ private struct MacHistoryTabView: View {
                                         Text("·")
                                         Text(style.displayName)
                                     }
+                                    if let device = record.deviceDisplayName {
+                                        Text("·")
+                                        Text(device)
+                                    }
                                     Text("·")
                                     Text(record.model)
                                     Spacer()
@@ -417,7 +433,10 @@ private struct MacHistoryTabView: View {
                 }
             }
         }
-        .navigationTitle("Historique local")
+        .navigationTitle("Historique synchronisé")
+        .onAppear {
+            Task { await viewModel.syncCloudHistoryOnly() }
+        }
     }
 }
 
@@ -553,7 +572,11 @@ private struct MacDictionaryTabView: View {
 
 private struct MacSettingsTabView: View {
     @Bindable var viewModel: MacDictationViewModel
-    @State private var apiKeyInput = ""
+    @State private var authMode = 0 // 0 = Connexion, 1 = Créer un compte
+    @State private var emailInput = ""
+    @State private var passwordInput = ""
+    @State private var displayNameInput = ""
+    @State private var inviteCodeInput = ""
     @State private var launchAtLogin = false
 
     var body: some View {
@@ -581,54 +604,116 @@ private struct MacSettingsTabView: View {
                 .padding(.vertical, 4)
             }
 
-            Section("Serveur TalkFlow API (VPS Contabo · Keychain macOS)") {
-                TextField(
-                    "URL du serveur",
-                    text: $viewModel.settings.hostedAPIBaseURL
-                )
+            Section("Compte TalkFlow & Synchro Cloud") {
+                if let user = viewModel.currentUser, viewModel.isSignedIn {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.indigo.opacity(0.18))
+                                .frame(width: 40, height: 40)
+                            Text(user.initials)
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.indigo)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(user.displayName)
+                                .font(.headline)
+                            Text(user.email)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Label("Synchronisé", systemImage: "checkmark.seal.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    }
+                    .padding(.vertical, 4)
+
+                    HStack {
+                        Button {
+                            Task { await viewModel.syncFromCloud() }
+                        } label: {
+                            Label("Synchroniser maintenant", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(viewModel.isSyncingCloud)
+
+                        if viewModel.isSyncingCloud {
+                            ProgressView().controlSize(.small)
+                        }
+
+                        Spacer()
+
+                        Button("Se déconnecter", role: .destructive) {
+                            Task { await viewModel.logout() }
+                        }
+                    }
+                } else {
+                    Picker("Action", selection: $authMode) {
+                        Text("Connexion").tag(0)
+                        Text("Créer un compte").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if authMode == 1 {
+                        TextField("Prénom / Nom", text: $displayNameInput)
+                    }
+
+                    TextField("Email", text: $emailInput)
+                    SecureField("Mot de passe (8 car. min.)", text: $passwordInput)
+
+                    if authMode == 1 {
+                        TextField("Code d'invitation (ex. TF-XXXX-XXXX)", text: $inviteCodeInput)
+                    }
+
+                    HStack {
+                        Button(authMode == 0 ? "Se connecter" : "Créer mon compte") {
+                            Task {
+                                let ok: Bool
+                                if authMode == 0 {
+                                    ok = await viewModel.login(email: emailInput, password: passwordInput)
+                                } else {
+                                    ok = await viewModel.register(
+                                        email: emailInput,
+                                        password: passwordInput,
+                                        displayName: displayNameInput,
+                                        inviteCode: inviteCodeInput
+                                    )
+                                }
+                                if ok {
+                                    passwordInput = ""
+                                    inviteCodeInput = ""
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(
+                            viewModel.isAuthenticating
+                                || emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || passwordInput.count < 8
+                                || (authMode == 1 && inviteCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        )
+
+                        if viewModel.isAuthenticating {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+
+                    if let authError = viewModel.authErrorMessage {
+                        Text(authError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                TextField("URL du serveur VPS", text: $viewModel.settings.hostedAPIBaseURL)
 
                 TextField(
-                    "Modèle",
+                    "Modèle IA",
                     text: Binding(
                         get: { viewModel.settings.activeModel },
                         set: { viewModel.settings.setModel($0, for: .hostedAPI) }
                     )
                 )
-
-                HStack {
-                    SecureField(
-                        viewModel.hasActiveAPIKey
-                            ? "Token enregistré (\(viewModel.maskedAPIKey(for: .hostedAPI)))"
-                            : "Colle ton token Bearer TalkFlow API",
-                        text: $apiKeyInput
-                    )
-                    Button("Enregistrer") {
-                        viewModel.saveAPIKey(apiKeyInput, for: .hostedAPI)
-                        apiKeyInput = ""
-                    }
-                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                HStack {
-                    Button("Tester la connexion") {
-                        Task { await viewModel.testConnection() }
-                    }
-                    .disabled(!viewModel.hasActiveAPIKey || viewModel.connectionTestState == .testing)
-
-                    switch viewModel.connectionTestState {
-                    case .idle:
-                        EmptyView()
-                    case .testing:
-                        ProgressView().controlSize(.small)
-                    case .success:
-                        Label("Connecté", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    case .failure(let message):
-                        Label(message, systemImage: "xmark.circle.fill")
-                            .foregroundStyle(.red)
-                            .lineLimit(2)
-                    }
-                }
             }
 
             Section("Instructions personnalisées") {

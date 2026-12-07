@@ -970,7 +970,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         guard let config = dictationSession.activeConfig ?? cachedConfig, config.isUsable else {
             setDictationMode(.idle)
-            flashStatus("Clé API manquante")
+            flashStatus("Connecte-toi dans TalkFlow")
             return
         }
 
