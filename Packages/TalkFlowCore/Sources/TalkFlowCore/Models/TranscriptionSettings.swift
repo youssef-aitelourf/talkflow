@@ -54,7 +54,7 @@ public enum BackgroundSessionDuration: String, CaseIterable, Codable, Identifiab
 public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public static let defaultSystemPrompt = DictationStyle.natural.buildSystemPrompt()
     public static let defaultMaxRecordingSeconds = 300
-    public static let defaultHostedAPIBaseURL = "https://talkflow.77-216-218-88.sslip.io"
+    public static let defaultHostedAPIBaseURL = "https://talk.contabo.youssef-aitelourf.com"
 
     public var provider: TranscriptionProvider
     public var hostedAPIBaseURL: String
@@ -123,7 +123,9 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.provider = .hostedAPI
         let decodedURL = try container.decodeIfPresent(String.self, forKey: .hostedAPIBaseURL)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        self.hostedAPIBaseURL = decodedURL.isEmpty ? Self.defaultHostedAPIBaseURL : decodedURL
+        self.hostedAPIBaseURL = (decodedURL.isEmpty || decodedURL.contains(".sslip.io"))
+            ? Self.defaultHostedAPIBaseURL
+            : decodedURL
         self.modelByProvider = try container.decodeIfPresent([String: String].self, forKey: .modelByProvider) ?? [:]
         self.style = try container.decodeIfPresent(DictationStyle.self, forKey: .style) ?? .natural
         self.keyboardLayout = try container.decodeIfPresent(KeyboardLayoutMode.self, forKey: .keyboardLayout) ?? .azerty

@@ -24,7 +24,8 @@ enum MacLocalBootstrap {
             if let apiURL = values["TALKFLOW_API_URL"],
                !apiURL.isEmpty,
                settings.hostedAPIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                   || settings.hostedAPIBaseURL == TranscriptionSettings.defaultHostedAPIBaseURL {
+                   || settings.hostedAPIBaseURL == TranscriptionSettings.defaultHostedAPIBaseURL
+                   || settings.hostedAPIBaseURL.contains(".sslip.io") {
                 settings.hostedAPIBaseURL = apiURL
             }
             return
