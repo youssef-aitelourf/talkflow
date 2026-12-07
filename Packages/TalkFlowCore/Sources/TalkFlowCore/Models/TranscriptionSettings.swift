@@ -54,8 +54,10 @@ public enum BackgroundSessionDuration: String, CaseIterable, Codable, Identifiab
 public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public static let defaultSystemPrompt = DictationStyle.natural.buildSystemPrompt()
     public static let defaultMaxRecordingSeconds = 300
+    public static let defaultHostedAPIBaseURL = "https://talkflow.77-216-218-88.sslip.io"
 
     public var provider: TranscriptionProvider
+    public var hostedAPIBaseURL: String
     public var modelByProvider: [String: String]
     public var style: DictationStyle
     public var keyboardLayout: KeyboardLayoutMode
@@ -69,7 +71,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public var maxRecordingSeconds: Int
 
     public init(
-        provider: TranscriptionProvider = .googleAIStudio,
+        provider: TranscriptionProvider = .hostedAPI,
+        hostedAPIBaseURL: String = TranscriptionSettings.defaultHostedAPIBaseURL,
         modelByProvider: [String: String] = [:],
         style: DictationStyle = .natural,
         keyboardLayout: KeyboardLayoutMode = .azerty,
@@ -83,6 +86,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         maxRecordingSeconds: Int = TranscriptionSettings.defaultMaxRecordingSeconds
     ) {
         self.provider = provider
+        self.hostedAPIBaseURL = hostedAPIBaseURL
         self.modelByProvider = modelByProvider
         self.style = style
         self.keyboardLayout = keyboardLayout
@@ -98,6 +102,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case provider
+        case hostedAPIBaseURL
         case modelByProvider
         case style
         case keyboardLayout
@@ -113,7 +118,12 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.provider = try container.decodeIfPresent(TranscriptionProvider.self, forKey: .provider) ?? .googleAIStudio
+        // Always route Apple clients through the hosted TalkFlow API.
+        _ = try container.decodeIfPresent(TranscriptionProvider.self, forKey: .provider)
+        self.provider = .hostedAPI
+        let decodedURL = try container.decodeIfPresent(String.self, forKey: .hostedAPIBaseURL)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.hostedAPIBaseURL = decodedURL.isEmpty ? Self.defaultHostedAPIBaseURL : decodedURL
         self.modelByProvider = try container.decodeIfPresent([String: String].self, forKey: .modelByProvider) ?? [:]
         self.style = try container.decodeIfPresent(DictationStyle.self, forKey: .style) ?? .natural
         self.keyboardLayout = try container.decodeIfPresent(KeyboardLayoutMode.self, forKey: .keyboardLayout) ?? .azerty

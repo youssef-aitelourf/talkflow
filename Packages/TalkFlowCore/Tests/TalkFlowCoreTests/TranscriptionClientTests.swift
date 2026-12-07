@@ -372,6 +372,65 @@ struct TranscriptionClientTests {
         )
     }
 
+    @Test("Hosted TalkFlow API sends binary multipart/form-data to /v1/transcribe and checks /v1/health")
+    func hostedAPIMultipartAndHealth() async throws {
+        defer { MockURLProtocol.reset() }
+
+        let sampleAudio = Data([0x52, 0x49, 0x46, 0x46, 0x10, 0x20, 0x30, 0x40])
+
+        MockURLProtocol.setHandler { request in
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer tf-secret-token")
+            if request.url?.path == "/v1/health" {
+                #expect(request.httpMethod == "GET")
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let body = #"{"status":"ok","version":"1.0.0","default_model":"gemini-3.8-flash","records_count":3}"#.data(using: .utf8)!
+                return (resp, body)
+            }
+
+            #expect(request.url?.absoluteString == "https://api.example.com/v1/transcribe")
+            #expect(request.httpMethod == "POST")
+            let contentType = try #require(request.value(forHTTPHeaderField: "Content-Type"))
+            #expect(contentType.hasPrefix("multipart/form-data; boundary="))
+
+            let bodyData = try #require(requestBodyData(from: request))
+            let bodyString = String(decoding: bodyData, as: UTF8.self)
+            #expect(bodyString.contains("name=\"style\"\r\n\r\nprofessional"))
+            #expect(bodyString.contains("name=\"model\"\r\n\r\ngemini-3.8-flash"))
+            #expect(bodyString.contains("name=\"device\"\r\n\r\nmacos"))
+            #expect(bodyString.contains("name=\"custom_dictionary\""))
+            #expect(bodyString.contains("Contabo"))
+            #expect(bodyString.contains("filename=\"dictation.wav\""))
+            #expect(bodyData.range(of: sampleAudio) != nil)
+
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let responseJSON = #"{"id":"1","text":"Bonjour — depuis Contabo.","style":"professional","provider":"googleAIStudio","model":"gemini-3.8-flash","duration_seconds":4.0,"word_count":3,"latency_ms":500,"created_at":"2026-12-07T18:00:00Z"}"#.data(using: .utf8)!
+            return (resp, responseJSON)
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        try await client.testConnection(
+            provider: .hostedAPI,
+            apiKey: "tf-secret-token",
+            baseURL: "https://api.example.com/"
+        )
+
+        let text = try await client.transcribe(
+            audioData: sampleAudio,
+            audioFormat: "wav",
+            provider: .hostedAPI,
+            model: "gemini-3.8-flash",
+            apiKey: "tf-secret-token",
+            baseURL: "https://api.example.com/",
+            style: .professional,
+            customDictionary: ["Contabo"],
+            snippets: [VoiceSnippet(trigger: "mon mail", expansion: "me@example.com")],
+            customInstructions: "Sois concis.",
+            device: "macos",
+            durationSeconds: 4.0
+        )
+        #expect(text == "Bonjour, depuis Contabo.")
+    }
+
     @Test("Output sanitizer strips double spaces, em/en-dashes, trailing line spaces, and excess blank lines")
     func outputSanitizerCleansWhitespaceAndPromptsIncludeOrthographyRules() {
         let dirty = "La clé restera  active — vraiment — pour tout le monde.   \r\n\r\n\r\n— Premier point\n  Deuxième   paragraphe.\n"

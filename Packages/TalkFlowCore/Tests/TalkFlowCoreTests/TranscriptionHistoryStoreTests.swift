@@ -46,27 +46,31 @@ struct TranscriptionHistoryStoreTests {
         let store = TranscriptionSettingsStore(defaults: defaults)
         var settings = store.load()
 
+        #expect(settings.provider == .hostedAPI)
+        #expect(settings.hostedAPIBaseURL == TranscriptionSettings.defaultHostedAPIBaseURL)
         #expect(settings.style == .natural)
         #expect(settings.effectiveSystemPrompt.contains("SELF-CORRECTIONS"))
         #expect(settings.effectiveSystemPrompt.contains("Franglais"))
+        #expect(settings.model(for: .hostedAPI) == "gemini-3.8-flash")
         #expect(settings.model(for: .googleAIStudio) == "gemini-3.8-flash")
         #expect(settings.model(for: .openRouter) == "google/gemini-3.8-flash")
 
-        settings.provider = .openRouter
-        settings.setModel("google/gemini-3.5-flash-lite", for: .openRouter)
+        settings.hostedAPIBaseURL = "https://api.mydomain.com"
+        settings.setModel("gemini-3.5-flash-lite", for: .hostedAPI)
         settings.style = .professional
-        settings.customDictionary = ["SideStore", "iPhone 17 Pro", "OpenRouter"]
+        settings.customDictionary = ["SideStore", "iPhone 17 Pro", "Contabo"]
         settings.customInstructions = "Toujours tutoyer."
         settings.autoCopyToClipboard = false
         store.save(settings)
 
         let reloaded = store.load()
-        #expect(reloaded.provider == .openRouter)
-        #expect(reloaded.activeModel == "google/gemini-3.5-flash-lite")
+        #expect(reloaded.provider == .hostedAPI)
+        #expect(reloaded.hostedAPIBaseURL == "https://api.mydomain.com")
+        #expect(reloaded.activeModel == "gemini-3.5-flash-lite")
         #expect(reloaded.model(for: .googleAIStudio) == "gemini-3.8-flash")
         #expect(reloaded.style == .professional)
-        #expect(reloaded.customDictionary == ["SideStore", "iPhone 17 Pro", "OpenRouter"])
-        #expect(reloaded.effectiveSystemPrompt.contains("SideStore, iPhone 17 Pro, OpenRouter"))
+        #expect(reloaded.customDictionary == ["SideStore", "iPhone 17 Pro", "Contabo"])
+        #expect(reloaded.effectiveSystemPrompt.contains("SideStore, iPhone 17 Pro, Contabo"))
         #expect(reloaded.effectiveSystemPrompt.contains("Toujours tutoyer."))
         #expect(reloaded.autoCopyToClipboard == false)
     }

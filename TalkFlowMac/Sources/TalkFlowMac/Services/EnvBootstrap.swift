@@ -6,22 +6,26 @@ import TalkFlowCore
 ///    (never logs or embeds secrets in the compiled app).
 /// 2. Reads macOS's user spelling dictionary (`~/Library/Spelling/LocalDictionary`) on demand for 1-click import.
 enum MacLocalBootstrap {
-    static func bootstrapAPIKeysFromLocalEnvIfNeeded(secretStore: any SecretStoring) {
+    static func bootstrapHostedAPIFromLocalEnvIfNeeded(
+        secretStore: any SecretStoring,
+        settings: inout TranscriptionSettings
+    ) {
         let envPaths = candidateEnvPaths()
         for path in envPaths {
             guard let contents = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
             let values = parseDotEnv(contents)
 
-            if let googleKey = values["GOOGLE_AI_STUDIO_API_KEY"],
-               !googleKey.isEmpty,
-               ((try? secretStore.readSecret(for: TranscriptionProvider.googleAIStudio.keychainAccount)) ?? "").isEmpty {
-                try? secretStore.saveSecret(googleKey, for: TranscriptionProvider.googleAIStudio.keychainAccount)
+            if let apiToken = values["TALKFLOW_API_TOKEN"],
+               !apiToken.isEmpty,
+               ((try? secretStore.readSecret(for: TranscriptionProvider.hostedAPI.keychainAccount)) ?? "").isEmpty {
+                try? secretStore.saveSecret(apiToken, for: TranscriptionProvider.hostedAPI.keychainAccount)
             }
 
-            if let openRouterKey = values["OPENROUTER_API_KEY"],
-               !openRouterKey.isEmpty,
-               ((try? secretStore.readSecret(for: TranscriptionProvider.openRouter.keychainAccount)) ?? "").isEmpty {
-                try? secretStore.saveSecret(openRouterKey, for: TranscriptionProvider.openRouter.keychainAccount)
+            if let apiURL = values["TALKFLOW_API_URL"],
+               !apiURL.isEmpty,
+               settings.hostedAPIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   || settings.hostedAPIBaseURL == TranscriptionSettings.defaultHostedAPIBaseURL {
+                settings.hostedAPIBaseURL = apiURL
             }
             return
         }

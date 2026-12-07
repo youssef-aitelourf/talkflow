@@ -112,13 +112,14 @@ final class DictationViewModel {
     }
 
     func currentKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
-        let provider = settings.provider
+        let provider = TranscriptionProvider.hostedAPI
         let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
         return SharedKeyboardTranscriptionConfig(
             provider: provider,
+            hostedAPIBaseURL: settings.hostedAPIBaseURL,
             model: settings.activeModel,
             apiKey: apiKey,
             systemPrompt: settings.effectiveSystemPrompt,
@@ -238,10 +239,14 @@ final class DictationViewModel {
         state = .transcribing
         errorMessage = nil
 
-        let provider = settings.provider
+        let provider = TranscriptionProvider.hostedAPI
         let model = settings.activeModel
         let style = settings.style
         let prompt = settings.effectiveSystemPrompt
+        let baseURL = settings.hostedAPIBaseURL
+        let dictionary = settings.customDictionary
+        let snippets = settings.snippets
+        let instructions = settings.customInstructions
 
         let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
         do {
@@ -251,7 +256,14 @@ final class DictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt
+                systemPrompt: prompt,
+                baseURL: baseURL,
+                style: style,
+                customDictionary: dictionary,
+                snippets: snippets,
+                customInstructions: instructions,
+                device: "ios-keyboard",
+                durationSeconds: audio.durationSeconds
             )
             currentText = text
             lastRecordedAudio = nil
@@ -533,10 +545,14 @@ final class DictationViewModel {
         state = .transcribing
         errorMessage = nil
 
-        let provider = settings.provider
+        let provider = TranscriptionProvider.hostedAPI
         let model = settings.activeModel
         let style = settings.style
         let prompt = settings.effectiveSystemPrompt
+        let baseURL = settings.hostedAPIBaseURL
+        let dictionary = settings.customDictionary
+        let snippets = settings.snippets
+        let instructions = settings.customInstructions
         let fromKeyboard = isKeyboardSession
 
         let apiKey: String
@@ -556,7 +572,14 @@ final class DictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt
+                systemPrompt: prompt,
+                baseURL: baseURL,
+                style: style,
+                customDictionary: dictionary,
+                snippets: snippets,
+                customInstructions: instructions,
+                device: fromKeyboard ? "ios-keyboard" : "ios",
+                durationSeconds: audio.durationSeconds
             )
 
             currentText = text
@@ -652,7 +675,7 @@ final class DictationViewModel {
         retryingPendingID = pending.id
         defer { retryingPendingID = nil }
 
-        let provider = settings.provider
+        let provider = TranscriptionProvider.hostedAPI
         let model = settings.activeModel
         let prompt = pending.style.buildSystemPrompt(
             customDictionary: settings.customDictionary,
@@ -668,7 +691,14 @@ final class DictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt
+                systemPrompt: prompt,
+                baseURL: settings.hostedAPIBaseURL,
+                style: pending.style,
+                customDictionary: settings.customDictionary,
+                snippets: settings.snippets,
+                customInstructions: settings.customInstructions,
+                device: pending.sourceWasKeyboard ? "ios-keyboard" : "ios",
+                durationSeconds: pending.durationSeconds
             )
             currentText = text
             let record = TranscriptionRecord(
@@ -754,7 +784,7 @@ final class DictationViewModel {
 
     func testActiveConnection(overrideKey: String? = nil) async {
         connectionTestState = .testing
-        let provider = settings.provider
+        let provider = TranscriptionProvider.hostedAPI
         let model = settings.activeModel
 
         let keyToTest: String
@@ -768,7 +798,8 @@ final class DictationViewModel {
             try await client.testConnection(
                 provider: provider,
                 model: model,
-                apiKey: keyToTest
+                apiKey: keyToTest,
+                baseURL: settings.hostedAPIBaseURL
             )
             connectionTestState = .success
             triggerSuccessHaptic()

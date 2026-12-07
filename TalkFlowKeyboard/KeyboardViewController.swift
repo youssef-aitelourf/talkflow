@@ -475,7 +475,14 @@ final class KeyboardViewController: UIInputViewController {
                             provider: config.provider,
                             model: config.model,
                             apiKey: config.apiKey,
-                            systemPrompt: config.effectiveSystemPrompt(for: style)
+                            systemPrompt: config.effectiveSystemPrompt(for: style),
+                            baseURL: config.hostedAPIBaseURL,
+                            style: style,
+                            customDictionary: config.customDictionary,
+                            snippets: config.snippets,
+                            customInstructions: config.customInstructions,
+                            device: "ios-keyboard",
+                            durationSeconds: TimeInterval(elapsed)
                         )
                         let record = TranscriptionRecord(
                             text: text,
@@ -983,7 +990,14 @@ final class KeyboardViewController: UIInputViewController {
                     provider: config.provider,
                     model: config.model,
                     apiKey: config.apiKey,
-                    systemPrompt: effectivePrompt
+                    systemPrompt: effectivePrompt,
+                    baseURL: config.hostedAPIBaseURL,
+                    style: style,
+                    customDictionary: config.customDictionary,
+                    snippets: config.snippets,
+                    customInstructions: config.customInstructions,
+                    device: "ios-keyboard",
+                    durationSeconds: durationSeconds
                 )
 
                 // Always persist into shared History & Bridge so nothing is ever lost (even across rotation/dismissal)
