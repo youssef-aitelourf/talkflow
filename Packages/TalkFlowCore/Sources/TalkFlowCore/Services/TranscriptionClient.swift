@@ -157,6 +157,238 @@ public struct TranscriptionClient: Sendable {
         }
     }
 
+    // MARK: - Cloud Accounts, Profile Sync & Unified History (TalkFlow API v2)
+
+    public func register(
+        baseURL: String,
+        email: String,
+        password: String,
+        displayName: String,
+        inviteCode: String,
+        deviceName: String
+    ) async throws -> CloudAuthSession {
+        struct Body: Encodable {
+            let email: String
+            let password: String
+            let display_name: String
+            let invite_code: String
+            let device_name: String
+        }
+        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/auth/register")
+        let data = try await sendJSON(
+            url: endpoint,
+            method: "POST",
+            token: nil,
+            body: Body(
+                email: email.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: password,
+                display_name: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+                invite_code: inviteCode.trimmingCharacters(in: .whitespacesAndNewlines),
+                device_name: deviceName
+            )
+        )
+        do {
+            return try JSONDecoder().decode(CloudAuthSession.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func login(
+        baseURL: String,
+        email: String,
+        password: String,
+        deviceName: String
+    ) async throws -> CloudAuthSession {
+        struct Body: Encodable {
+            let email: String
+            let password: String
+            let device_name: String
+        }
+        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/auth/login")
+        let data = try await sendJSON(
+            url: endpoint,
+            method: "POST",
+            token: nil,
+            body: Body(
+                email: email.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: password,
+                device_name: deviceName
+            )
+        )
+        do {
+            return try JSONDecoder().decode(CloudAuthSession.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func logout(baseURL: String, token: String) async throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/auth/logout")
+        _ = try await sendRequest(url: endpoint, method: "POST", token: trimmed, bodyData: nil, contentType: nil)
+    }
+
+    public func fetchMe(baseURL: String, token: String) async throws -> CloudMeResponse {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TranscriptionError.missingAPIKey(.hostedAPI) }
+        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/auth/me")
+        let data = try await sendRequest(url: endpoint, method: "GET", token: trimmed, bodyData: nil, contentType: nil)
+        do {
+            return try JSONDecoder().decode(CloudMeResponse.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func updateProfile(
+        baseURL: String,
+        token: String,
+        profile: CloudUserProfile
+    ) async throws -> CloudUserProfile {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TranscriptionError.missingAPIKey(.hostedAPI) }
+        struct Body: Encodable {
+            let style: String
+            let model: String
+            let custom_dictionary: [String]
+            let snippets: [CloudSnippetWire]
+            let custom_instructions: String
+        }
+        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/profile")
+        let data = try await sendJSON(
+            url: endpoint,
+            method: "PUT",
+            token: trimmed,
+            body: Body(
+                style: profile.style.rawValue,
+                model: profile.model,
+                custom_dictionary: profile.customDictionary,
+                snippets: profile.snippets,
+                custom_instructions: profile.customInstructions
+            )
+        )
+        do {
+            return try JSONDecoder().decode(CloudUserProfile.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func fetchHistory(
+        baseURL: String,
+        token: String,
+        limit: Int = 200,
+        offset: Int = 0,
+        query: String = ""
+    ) async throws -> [TranscriptionRecord] {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TranscriptionError.missingAPIKey(.hostedAPI) }
+        var components = URLComponents(
+            url: try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/history"),
+            resolvingAgainstBaseURL: false
+        )
+        var queryItems = [
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            queryItems.append(URLQueryItem(name: "q", value: query))
+        }
+        components?.queryItems = queryItems
+        guard let url = components?.url else {
+            throw TranscriptionError.invalidResponse
+        }
+
+        let data = try await sendRequest(url: url, method: "GET", token: trimmed, bodyData: nil, contentType: nil)
+        let decoded: HostedHistoryListWire
+        do {
+            decoded = try JSONDecoder().decode(HostedHistoryListWire.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+
+        return decoded.items.map { $0.toRecord() }
+    }
+
+    public func deleteHistoryRecord(baseURL: String, token: String, recordID: UUID) async throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let endpoint = try Self.hostedEndpointURL(
+            baseURL: baseURL,
+            path: "/v1/history/\(recordID.uuidString.lowercased())"
+        )
+        _ = try await sendRequest(url: endpoint, method: "DELETE", token: trimmed, bodyData: nil, contentType: nil)
+    }
+
+    public func clearHistory(baseURL: String, token: String) async throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let endpoint = try Self.hostedEndpointURL(baseURL: baseURL, path: "/v1/history")
+        _ = try await sendRequest(url: endpoint, method: "DELETE", token: trimmed, bodyData: nil, contentType: nil)
+    }
+
+    private func sendJSON<T: Encodable>(
+        url: URL,
+        method: String,
+        token: String?,
+        body: T
+    ) async throws -> Data {
+        let encoded = try JSONEncoder().encode(body)
+        return try await sendRequest(
+            url: url,
+            method: method,
+            token: token,
+            bodyData: encoded,
+            contentType: "application/json"
+        )
+    }
+
+    private func sendRequest(
+        url: URL,
+        method: String,
+        token: String?,
+        bodyData: Data?,
+        contentType: String?
+    ) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = min(timeoutSeconds, 30)
+        if let token, !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let contentType {
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        request.httpBody = bodyData
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            throw mapURLError(urlError)
+        } catch {
+            throw TranscriptionError.networkUnavailable
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw TranscriptionError.invalidResponse
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            let message = extractAPIErrorMessage(from: data)
+            if httpResponse.statusCode == 401 && token != nil {
+                throw TranscriptionError.invalidAPIKey(.hostedAPI)
+            }
+            if !message.isEmpty {
+                throw TranscriptionError.serverError(statusCode: httpResponse.statusCode, message: message)
+            }
+            throw mapHTTPError(statusCode: httpResponse.statusCode, data: data, provider: .hostedAPI)
+        }
+        return data
+    }
+
     private static func defaultReasoningEffort(
         for model: String,
         provider: TranscriptionProvider
@@ -696,6 +928,45 @@ private struct FastAPIErrorEnvelope: Decodable {
 
 private struct HostedTranscribeResponse: Decodable {
     let text: String
+}
+
+private struct HostedHistoryItemWire: Decodable {
+    let id: String
+    let text: String
+    let style: String
+    let model: String
+    let device: String?
+    let duration_seconds: Double
+    let created_at: String
+
+    func toRecord() -> TranscriptionRecord {
+        let parsedID = UUID(uuidString: id) ?? UUID()
+        let parsedDate = Self.parseISO8601(created_at) ?? Date()
+        let parsedStyle = DictationStyle(rawValue: style) ?? .natural
+        return TranscriptionRecord(
+            id: parsedID,
+            createdAt: parsedDate,
+            text: text,
+            durationSeconds: duration_seconds,
+            provider: .hostedAPI,
+            model: model,
+            style: parsedStyle,
+            device: device
+        )
+    }
+
+    private static func parseISO8601(_ value: String) -> Date? {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFrac.date(from: value) { return d }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: value)
+    }
+}
+
+private struct HostedHistoryListWire: Decodable {
+    let items: [HostedHistoryItemWire]
 }
 
 private struct HostedHealthResponse: Decodable {

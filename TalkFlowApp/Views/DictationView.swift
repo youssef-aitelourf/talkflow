@@ -76,11 +76,13 @@ struct DictationView: View {
             }
             .task {
                 viewModel.activateBackgroundBridge()
+                await viewModel.syncFromCloud()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     viewModel.refreshSetupStatus()
                     viewModel.activateBackgroundBridge()
+                    Task { await viewModel.syncFromCloud() }
                 }
             }
         }
@@ -93,9 +95,9 @@ struct DictationView: View {
             } label: {
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(viewModel.hasActiveAPIKey ? Color.green : Color.orange)
+                        .fill(viewModel.isSignedIn ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(viewModel.settings.provider.shortName)
+                    Text(viewModel.currentUser?.displayName ?? "Non connecté")
                         .font(.caption.weight(.semibold))
                     Text("•")
                         .foregroundStyle(.secondary)

@@ -205,6 +205,10 @@ public final class SharedTranscriptionBridge {
         defaults.set(data, forKey: Self.keyboardConfigKey)
     }
 
+    public func clearKeyboardConfig() {
+        defaults?.removeObject(forKey: Self.keyboardConfigKey)
+    }
+
     public func readKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
         guard let defaults,
               let data = defaults.data(forKey: Self.keyboardConfigKey),

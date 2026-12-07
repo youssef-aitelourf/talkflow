@@ -1,30 +1,18 @@
 import Foundation
 import TalkFlowCore
 
-/// First-launch local helper:
-/// 1. Imports API keys from a local developer `.env` file into macOS Keychain ONCE if Keychain is empty
-///    (never logs or embeds secrets in the compiled app).
+/// Local macOS helper:
+/// 1. Ensures default hosted API URL stays up to date from local `.env` if needed (no static tokens).
 /// 2. Reads macOS's user spelling dictionary (`~/Library/Spelling/LocalDictionary`) on demand for 1-click import.
 enum MacLocalBootstrap {
-    static func bootstrapHostedAPIFromLocalEnvIfNeeded(
-        secretStore: any SecretStoring,
-        settings: inout TranscriptionSettings
-    ) {
+    static func syncHostedURLFromLocalEnvIfNeeded(settings: inout TranscriptionSettings) {
         let envPaths = candidateEnvPaths()
         for path in envPaths {
             guard let contents = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
             let values = parseDotEnv(contents)
-
-            if let apiToken = values["TALKFLOW_API_TOKEN"],
-               !apiToken.isEmpty,
-               ((try? secretStore.readSecret(for: TranscriptionProvider.hostedAPI.keychainAccount)) ?? "").isEmpty {
-                try? secretStore.saveSecret(apiToken, for: TranscriptionProvider.hostedAPI.keychainAccount)
-            }
-
             if let apiURL = values["TALKFLOW_API_URL"],
                !apiURL.isEmpty,
                settings.hostedAPIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                   || settings.hostedAPIBaseURL == TranscriptionSettings.defaultHostedAPIBaseURL
                    || settings.hostedAPIBaseURL.contains(".sslip.io") {
                 settings.hostedAPIBaseURL = apiURL
             }

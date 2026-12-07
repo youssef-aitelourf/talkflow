@@ -17,7 +17,7 @@ enum OnboardingStep: String, CaseIterable, Identifiable {
         case .microphone:
             return "Microphone"
         case .apiKey:
-            return "Clé API"
+            return "Compte"
         case .keyboard:
             return "Clavier iOS"
         case .actionButton:
@@ -30,7 +30,7 @@ enum OnboardingStep: String, CaseIterable, Identifiable {
         case .microphone:
             return "Micro"
         case .apiKey:
-            return "Clé API"
+            return "Compte"
         case .keyboard:
             return "Clavier"
         case .actionButton:
@@ -43,7 +43,7 @@ enum OnboardingStep: String, CaseIterable, Identifiable {
         case .microphone:
             return "mic.fill"
         case .apiKey:
-            return "key.fill"
+            return "person.crop.circle.fill"
         case .keyboard:
             return "keyboard.fill"
         case .actionButton:

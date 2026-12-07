@@ -16,12 +16,12 @@ public enum TranscriptionError: Error, LocalizedError, Equatable, Sendable {
         switch self {
         case .missingAPIKey(let provider):
             if provider == .hostedAPI {
-                return "Aucun token TalkFlow API configuré. Ouvre les Réglages pour l'ajouter."
+                return "Connecte-toi à ton compte TalkFlow dans les Réglages."
             }
             return "Aucune clé API \(provider.displayName) configurée. Ouvre les Réglages pour l'ajouter."
         case .invalidAPIKey(let provider):
             if provider == .hostedAPI {
-                return "Token TalkFlow API invalide ou refusé (401/403). Vérifie-le dans les Réglages."
+                return "Session expirée ou invalide (401/403). Reconnecte-toi dans les Réglages."
             }
             return "Clé API \(provider.displayName) invalide ou refusée (401/403). Vérifie-la dans les Réglages."
         case .quotaExceeded(let provider):

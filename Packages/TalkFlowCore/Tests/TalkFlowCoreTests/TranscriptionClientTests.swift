@@ -431,6 +431,94 @@ struct TranscriptionClientTests {
         #expect(text == "Bonjour, depuis Contabo.")
     }
 
+    @Test("Cloud account register, profile sync, and unified history fetch work end-to-end")
+    func cloudAccountAndHistorySync() async throws {
+        defer { MockURLProtocol.reset() }
+
+        let sampleRecordID = UUID()
+        MockURLProtocol.setHandler { request in
+            let path = request.url?.path ?? ""
+            let resp = HTTPURLResponse(url: request.url!, statusCode: path == "/v1/auth/register" ? 201 : 200, httpVersion: nil, headerFields: nil)!
+
+            if path == "/v1/auth/register" {
+                let body = """
+                {
+                  "access_token": "session-tok-123",
+                  "expires_at": "2027-06-01T00:00:00Z",
+                  "user": {"id": "u1", "email": "youssef@example.com", "display_name": "Youssef", "created_at": "2026-12-07T18:00:00Z"},
+                  "profile": {"style": "natural", "model": "gemini-3.8-flash", "custom_dictionary": ["Contabo"], "snippets": [], "custom_instructions": "", "updated_at": "2026-12-07T18:00:00Z"}
+                }
+                """.data(using: .utf8)!
+                return (resp, body)
+            }
+            if path == "/v1/profile" {
+                #expect(request.httpMethod == "PUT")
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer session-tok-123")
+                let body = """
+                {"style": "professional", "model": "gemini-3.8-flash", "custom_dictionary": ["Contabo", "SideStore"], "snippets": [{"trigger": "mail", "expansion": "y@example.com"}], "custom_instructions": "Concis", "updated_at": "2026-12-07T18:05:00Z"}
+                """.data(using: .utf8)!
+                return (resp, body)
+            }
+            if path == "/v1/history" {
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer session-tok-123")
+                let body = """
+                {
+                  "items": [
+                    {
+                      "id": "\(sampleRecordID.uuidString.lowercased())",
+                      "text": "Dictée synchronisée entre Mac et iPhone.",
+                      "style": "professional",
+                      "provider": "googleAIStudio",
+                      "model": "gemini-3.8-flash",
+                      "device": "ios-keyboard",
+                      "duration_seconds": 6.5,
+                      "word_count": 6,
+                      "latency_ms": 950,
+                      "created_at": "2026-12-07T18:10:00.123456Z"
+                    }
+                  ],
+                  "total": 1,
+                  "limit": 200,
+                  "offset": 0
+                }
+                """.data(using: .utf8)!
+                return (resp, body)
+            }
+            return (resp, Data("{}".utf8))
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        let session = try await client.register(
+            baseURL: "https://talk.contabo.youssef-aitelourf.com",
+            email: "youssef@example.com",
+            password: "password123",
+            displayName: "Youssef",
+            inviteCode: "TF-1234",
+            deviceName: "Mac"
+        )
+        #expect(session.accessToken == "session-tok-123")
+        #expect(session.user.initials == "YO")
+
+        var profile = session.profile
+        profile.style = .professional
+        profile.customDictionary = ["Contabo", "SideStore"]
+        let synced = try await client.updateProfile(
+            baseURL: "https://talk.contabo.youssef-aitelourf.com",
+            token: session.accessToken,
+            profile: profile
+        )
+        #expect(synced.style == .professional)
+        #expect(synced.snippets.first?.trigger == "mail")
+
+        let history = try await client.fetchHistory(
+            baseURL: "https://talk.contabo.youssef-aitelourf.com",
+            token: session.accessToken
+        )
+        #expect(history.count == 1)
+        #expect(history[0].id == sampleRecordID)
+        #expect(history[0].deviceDisplayName == "Clavier iOS")
+    }
+
     @Test("Output sanitizer strips double spaces, em/en-dashes, trailing line spaces, and excess blank lines")
     func outputSanitizerCleansWhitespaceAndPromptsIncludeOrthographyRules() {
         let dirty = "La clé restera  active — vraiment — pour tout le monde.   \r\n\r\n\r\n— Premier point\n  Deuxième   paragraphe.\n"
