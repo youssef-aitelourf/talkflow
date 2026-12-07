@@ -299,7 +299,7 @@ final class DictationViewModel {
                 provider: provider,
                 model: model,
                 style: style,
-                device: fromKeyboard ? "ios-keyboard" : "ios"
+                device: "ios-keyboard"
             )
             history = historyStore.append(record)
             Task { await self.syncCloudHistoryOnly() }
