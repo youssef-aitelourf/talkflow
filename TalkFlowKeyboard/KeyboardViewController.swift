@@ -132,9 +132,21 @@ private final class KeyboardDictationSession {
 /// - Direct UIKit multi-touch Voronoi grid (`NativeKeyboardGridView`) for true 120 Hz Apple typing.
 /// - Zero-switch in-keyboard voice dictation with immediate mic + Dynamic Island shutoff on Stop.
 final class KeyboardViewController: UIInputViewController {
+    private let contentContainerView = UIView()
+    private let oneHandedGutterView = UIView()
+    private let oneHandedExpandButton = UIButton(type: .system)
+    private let oneHandedFlipButton = UIButton(type: .system)
+    private var contentLeadingConstraint: NSLayoutConstraint?
+    private var contentTrailingConstraint: NSLayoutConstraint?
+    private var contentWidthConstraint: NSLayoutConstraint?
+    private var gutterLeadingConstraint: NSLayoutConstraint?
+    private var gutterTrailingConstraint: NSLayoutConstraint?
+
     private let topBarView = NativeKeyboardTopBarView()
     private let gridView = NativeKeyboardGridView()
     private var voicePadView: NativeVoicePadView?
+    private var numberPadView: NativeNumberPadView?
+    private var emojiPanelView: NativeEmojiPanelView?
 
     private let bridge = SharedTranscriptionBridge()
     private let pendingAudioStore = PendingAudioStore()
@@ -157,6 +169,8 @@ final class KeyboardViewController: UIInputViewController {
     // Native iPhone UILexicon (Contacts + Text Replacements) + TalkFlow personal dictionary + learned words
     private var lexiconReplacements: [String: String] = [:]
     private var knownVocabulary: [String: String] = [:]
+    private var lexiconContactNames: [String] = []
+    private var userProfile: UserProfileInfo = UserProfileInfo()
     private var lastLexiconLoadTime: CFTimeInterval = 0
     private var learnedWordsList: [String] = []
 
@@ -166,6 +180,9 @@ final class KeyboardViewController: UIInputViewController {
     private var shift: ShiftState = .once
     private var selectedStyle: DictationStyle = .natural
     private var showLetterKeys: Bool = true
+    private var showEmojiPanel: Bool = false
+    private var oneHandedMode: KeyboardOneHandedMode = .full
+    private var frenchSpaceBeforePunctuation: Bool = false
     private var dictationMode: KeyboardDictationMode = .idle
     private var recordingSeconds: Int = 0
     private var activeAccents: [String] = []
@@ -174,7 +191,9 @@ final class KeyboardViewController: UIInputViewController {
     // Typing, traits & auto-correction state
     private let timings = KeyboardTimings.default
     private var fieldTraits: KeyboardFieldTraits = .standard
+    private var lastAppliedInputProfile: KeyboardInputProfile = .standard
     private var isReturnKeyEnabled: Bool = true
+    private var lastSmartInsertedSuggestionSpace: Bool = false
     private var heightConstraint: NSLayoutConstraint?
     private var contextSyncTracker = ContextSyncTracker()
     private var lastSpaceTapDate: Date = .distantPast
@@ -201,6 +220,14 @@ final class KeyboardViewController: UIInputViewController {
         reloadSharedPreferences()
         textCheckerBacking.refreshAvailableLanguages()
 
+        // 0. One-handed content container + passive side gutter (K6.8: freed 15% gutter never steals letter touches)
+        contentContainerView.translatesAutoresizingMaskIntoConstraints = false
+        contentContainerView.backgroundColor = .clear
+        contentContainerView.isMultipleTouchEnabled = true
+        view.addSubview(contentContainerView)
+
+        setupOneHandedGutter()
+
         // 1. Pure UIKit 44 pt Top Bar
         topBarView.translatesAutoresizingMaskIntoConstraints = false
         topBarView.onToggleTypingMode = { [weak self] in self?.toggleTypingMode() }
@@ -212,14 +239,19 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.onAccentReplaceTap = { [weak self] accent in self?.handleAccentReplaceTap(accent) }
         topBarView.onCloseAccents = { [weak self] in self?.setActiveAccents([]) }
         topBarView.onInsertAvailableText = { [weak self] text in self?.insertDictatedText(text) }
-        view.addSubview(topBarView)
+        topBarView.onPasteTap = { [weak self] in self?.handlePasteTap() }
+        topBarView.onEmojiTap = { [weak self] in self?.toggleEmojiPanel() }
+        topBarView.onCycleOneHandedMode = { [weak self] in self?.cycleOneHandedMode() }
+        contentContainerView.addSubview(topBarView)
 
         // 2. Pure UIKit 120 Hz Edge-to-Edge Multi-Touch Voronoi Grid (zero dead zones in outer margins or gaps!)
         gridView.translatesAutoresizingMaskIntoConstraints = false
         gridView.timings = timings
+        gridView.showBottomEmojiKey = true
         gridView.contentInsets = UIEdgeInsets(top: 10, left: 6.5, bottom: 4, right: 6.5)
         gridView.onCharacterTap = { [weak self] char in self?.handleCharacterTap(char, touchPoint: nil) }
         gridView.onCharacterTapWithPoint = { [weak self] char, point in self?.handleCharacterTap(char, touchPoint: point) }
+        gridView.onInsertString = { [weak self] text in self?.handleLiteralStringInsert(text) }
         gridView.onAccentReplace = { [weak self] accent in self?.handleAccentReplaceTap(accent) }
         gridView.onShiftTap = { [weak self] in self?.handleShiftTap() }
         gridView.onShiftChordEnd = { [weak self] in self?.handleShiftChordEnd() }
@@ -229,29 +261,43 @@ final class KeyboardViewController: UIInputViewController {
         gridView.onBackspaceHoldEnd = { [weak self] in self?.stopBackspaceRepeat() }
         gridView.onReturnTap = { [weak self] in self?.handleReturnTap() }
         gridView.onNextKeyboard = { [weak self] in self?.advanceToNextInputMode() }
+        gridView.onGlobeLongPress = { [weak self] sender, event in self?.handleInputModeList(from: sender, with: event) }
+        gridView.onEmojiTap = { [weak self] in self?.toggleEmojiPanel() }
         gridView.onPageChange = { [weak self] next in self?.page = next }
         gridView.onTrackpadStart = { [weak self] in self?.handleTrackpadStart() }
         gridView.onTrackpadMove = { [weak self] delta in self?.handleTrackpadMove(delta) }
         gridView.onTrackpadEnd = { [weak self] in self?.handleTrackpadEnd() }
-        view.addSubview(gridView)
+        contentContainerView.addSubview(gridView)
 
         let hc = view.heightAnchor.constraint(equalToConstant: Self.fixedKeyboardHeight)
         hc.priority = UILayoutPriority(999)
         self.heightConstraint = hc
 
+        let lead = contentContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let trail = contentContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        let widthC = contentContainerView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.85)
+        self.contentLeadingConstraint = lead
+        self.contentTrailingConstraint = trail
+        self.contentWidthConstraint = widthC
+
         NSLayoutConstraint.activate([
             hc,
+            contentContainerView.topAnchor.constraint(equalTo: view.topAnchor),
+            contentContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            lead,
+            trail,
 
-            topBarView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6.5),
-            topBarView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6.5),
-            topBarView.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
+            topBarView.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor, constant: 6.5),
+            topBarView.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor, constant: -6.5),
+            topBarView.topAnchor.constraint(equalTo: contentContainerView.topAnchor, constant: 8),
             topBarView.heightAnchor.constraint(equalToConstant: 44),
 
-            gridView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            gridView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            gridView.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor),
+            gridView.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor),
             gridView.topAnchor.constraint(equalTo: topBarView.bottomAnchor),
-            gridView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            gridView.bottomAnchor.constraint(equalTo: contentContainerView.bottomAnchor),
         ])
+        applyOneHandedLayout()
 
         NotificationCenter.default.addObserver(
             self,
@@ -293,10 +339,12 @@ final class KeyboardViewController: UIInputViewController {
         refreshFieldTraitsAndSync(forceAutoCapReset: true)
 
         if hasFullAccess {
+            userProfile = bridge.readUserProfile()
             loadCachedTranscriptionConfig()
             probeHostConfigAndSession()
         }
 
+        refreshClipboardBannerState()
         refreshAvailableText(autoInsertIfFreshFromAppGroup: true)
         scheduleSuggestionUpdate(delayMs: 50)
     }
@@ -309,6 +357,10 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func handleHostWillEnterForeground() {
         reassertKeyboardHeight()
+        if hasFullAccess {
+            userProfile = bridge.readUserProfile()
+        }
+        refreshClipboardBannerState()
         refreshFieldTraitsAndSync(forceAutoCapReset: false)
     }
 
@@ -437,7 +489,23 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refreshFieldTraitsAndSync(forceAutoCapReset: Bool) {
-        fieldTraits = currentFieldTraits()
+        let nextTraits = currentFieldTraits()
+        let profileChanged = nextTraits.inputProfile != lastAppliedInputProfile
+        fieldTraits = nextTraits
+        lastAppliedInputProfile = nextTraits.inputProfile
+
+        // K6.1: `.numbersAndPunctuation` opens directly on page 123 (user can still switch back to ABC)
+        if profileChanged {
+            if nextTraits.fieldContext.startsOnNumbersPage {
+                page = .numbers
+            } else if page != .letters && !nextTraits.inputProfile.isNumericPad {
+                page = .letters
+            }
+            if nextTraits.inputProfile.isNumericPad {
+                showEmojiPanel = false
+            }
+        }
+
         isReturnKeyEnabled = !fieldTraits.enablesReturnKeyAutomatically || textDocumentProxy.hasText
         applyForcedAppearance(fieldTraits.appearance)
         syncAutoCapitalization(allowDeactivate: forceAutoCapReset)
@@ -477,9 +545,15 @@ final class KeyboardViewController: UIInputViewController {
 
     private func syncViewsState() {
         topBarView.setSelectedStyle(selectedStyle)
+        topBarView.setOneHandedMode(oneHandedMode)
         topBarView.setTypingMode(showLetterKeys: showLetterKeys, hasFullAccess: hasFullAccess)
         topBarView.setMode(dictationMode, recordingSeconds: recordingSeconds)
-        gridView.isHidden = !showLetterKeys
+
+        let isNumPad = fieldTraits.inputProfile.isNumericPad && showLetterKeys && !showEmojiPanel
+        let isEmoji = showEmojiPanel && showLetterKeys
+        let isGrid = showLetterKeys && !isNumPad && !isEmoji
+
+        gridView.isHidden = !isGrid
         gridView.updateConfiguration(
             layoutMode: layoutMode,
             page: page,
@@ -491,14 +565,84 @@ final class KeyboardViewController: UIInputViewController {
             appearance: fieldTraits.appearance
         )
 
+        if isNumPad {
+            let pad = ensureNumberPadView()
+            pad.isHidden = false
+            pad.update(
+                profile: fieldTraits.inputProfile,
+                needsGlobe: needsInputModeSwitchKey,
+                appearance: fieldTraits.appearance
+            )
+            topBarView.setSuggestions([])
+            contentContainerView.bringSubviewToFront(pad)
+        } else {
+            numberPadView?.isHidden = true
+        }
+
+        if isEmoji {
+            let panel = ensureEmojiPanelView()
+            panel.isHidden = false
+            panel.updateAppearance(fieldTraits.appearance)
+            panel.refreshRecents()
+            contentContainerView.bringSubviewToFront(panel)
+        } else {
+            emojiPanelView?.isHidden = true
+        }
+
         if !showLetterKeys {
             let pad = ensureVoicePadView()
             pad.isHidden = false
             pad.update(mode: dictationMode, needsGlobe: needsInputModeSwitchKey, hasFullAccess: hasFullAccess)
         } else {
             voicePadView?.isHidden = true
-            view.bringSubviewToFront(gridView)
+            if isGrid {
+                contentContainerView.bringSubviewToFront(gridView)
+            }
         }
+        applyOneHandedLayout()
+    }
+
+    private func ensureNumberPadView() -> NativeNumberPadView {
+        if let existing = numberPadView { return existing }
+        let pad = NativeNumberPadView()
+        pad.translatesAutoresizingMaskIntoConstraints = false
+        pad.timings = timings
+        pad.onDigitTap = { [weak self] digit in self?.handleLiteralStringInsert(digit) }
+        pad.onBackspaceTap = { [weak self] in self?.handleBackspace() }
+        pad.onBackspaceHoldStart = { [weak self] in self?.startBackspaceRepeat() }
+        pad.onBackspaceHoldEnd = { [weak self] in self?.stopBackspaceRepeat() }
+        pad.onNextKeyboard = { [weak self] in self?.advanceToNextInputMode() }
+        pad.onGlobeLongPress = { [weak self] sender, event in self?.handleInputModeList(from: sender, with: event) }
+        contentContainerView.addSubview(pad)
+        NSLayoutConstraint.activate([
+            pad.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor),
+            pad.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor),
+            pad.topAnchor.constraint(equalTo: topBarView.bottomAnchor),
+            pad.bottomAnchor.constraint(equalTo: contentContainerView.bottomAnchor),
+        ])
+        numberPadView = pad
+        return pad
+    }
+
+    private func ensureEmojiPanelView() -> NativeEmojiPanelView {
+        if let existing = emojiPanelView { return existing }
+        let panel = NativeEmojiPanelView()
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        panel.onSelectEmoji = { [weak self] emoji in self?.handleLiteralStringInsert(emoji) }
+        panel.onClose = { [weak self] in
+            self?.showEmojiPanel = false
+            self?.syncViewsState()
+        }
+        panel.onBackspaceTap = { [weak self] in self?.handleBackspace() }
+        contentContainerView.addSubview(panel)
+        NSLayoutConstraint.activate([
+            panel.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor),
+            panel.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor),
+            panel.topAnchor.constraint(equalTo: topBarView.bottomAnchor),
+            panel.bottomAnchor.constraint(equalTo: contentContainerView.bottomAnchor),
+        ])
+        emojiPanelView = panel
+        return panel
     }
 
     private func ensureVoicePadView() -> NativeVoicePadView {
@@ -512,15 +656,160 @@ final class KeyboardViewController: UIInputViewController {
         pad.onBackspaceTap = { [weak self] in self?.handleBackspace() }
         pad.onReturnTap = { [weak self] in self?.handleReturnTap() }
         pad.onNextKeyboard = { [weak self] in self?.advanceToNextInputMode() }
-        view.addSubview(pad)
+        contentContainerView.addSubview(pad)
         NSLayoutConstraint.activate([
-            pad.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6.5),
-            pad.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6.5),
+            pad.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor, constant: 6.5),
+            pad.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor, constant: -6.5),
             pad.topAnchor.constraint(equalTo: topBarView.bottomAnchor, constant: 10),
             pad.heightAnchor.constraint(equalToConstant: NativeKeyboardGridView.gridHeight),
         ])
         voicePadView = pad
         return pad
+    }
+
+    // MARK: - K6.8 One-Handed Mode & K6.6 Clipboard & K6.9 Emoji
+
+    private func setupOneHandedGutter() {
+        oneHandedGutterView.translatesAutoresizingMaskIntoConstraints = false
+        oneHandedGutterView.backgroundColor = .clear
+        oneHandedGutterView.isHidden = true
+        view.addSubview(oneHandedGutterView)
+
+        oneHandedExpandButton.translatesAutoresizingMaskIntoConstraints = false
+        oneHandedExpandButton.accessibilityLabel = "Revenir au clavier plein écran"
+        oneHandedExpandButton.accessibilityIdentifier = "oneHandedExpandButton"
+        oneHandedExpandButton.addTarget(self, action: #selector(handleOneHandedExpandTap), for: .touchUpInside)
+
+        oneHandedFlipButton.translatesAutoresizingMaskIntoConstraints = false
+        oneHandedFlipButton.setImage(
+            UIImage(systemName: "arrow.left.arrow.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)),
+            for: .normal
+        )
+        oneHandedFlipButton.tintColor = .secondaryLabel
+        oneHandedFlipButton.accessibilityLabel = "Inverser le côté une main"
+        oneHandedFlipButton.addTarget(self, action: #selector(handleOneHandedFlipTap), for: .touchUpInside)
+
+        oneHandedGutterView.addSubview(oneHandedExpandButton)
+        oneHandedGutterView.addSubview(oneHandedFlipButton)
+
+        let gLead = oneHandedGutterView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let gTrail = oneHandedGutterView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        self.gutterLeadingConstraint = gLead
+        self.gutterTrailingConstraint = gTrail
+
+        NSLayoutConstraint.activate([
+            oneHandedGutterView.topAnchor.constraint(equalTo: view.topAnchor, constant: 52),
+            oneHandedGutterView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -4),
+            oneHandedGutterView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.15),
+
+            oneHandedExpandButton.centerXAnchor.constraint(equalTo: oneHandedGutterView.centerXAnchor),
+            oneHandedExpandButton.centerYAnchor.constraint(equalTo: oneHandedGutterView.centerYAnchor, constant: -24),
+            oneHandedExpandButton.widthAnchor.constraint(equalToConstant: 40),
+            oneHandedExpandButton.heightAnchor.constraint(equalToConstant: 40),
+
+            oneHandedFlipButton.centerXAnchor.constraint(equalTo: oneHandedGutterView.centerXAnchor),
+            oneHandedFlipButton.centerYAnchor.constraint(equalTo: oneHandedGutterView.centerYAnchor, constant: 24),
+            oneHandedFlipButton.widthAnchor.constraint(equalToConstant: 40),
+            oneHandedFlipButton.heightAnchor.constraint(equalToConstant: 40),
+        ])
+    }
+
+    private func applyOneHandedLayout() {
+        switch oneHandedMode {
+        case .full:
+            contentWidthConstraint?.isActive = false
+            contentLeadingConstraint?.isActive = true
+            contentTrailingConstraint?.isActive = true
+            gutterLeadingConstraint?.isActive = false
+            gutterTrailingConstraint?.isActive = false
+            oneHandedGutterView.isHidden = true
+        case .left:
+            contentTrailingConstraint?.isActive = false
+            contentLeadingConstraint?.isActive = true
+            contentWidthConstraint?.isActive = true
+            gutterLeadingConstraint?.isActive = false
+            gutterTrailingConstraint?.isActive = true
+            oneHandedGutterView.isHidden = false
+            oneHandedExpandButton.setImage(
+                UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)),
+                for: .normal
+            )
+            oneHandedExpandButton.tintColor = .label
+        case .right:
+            contentLeadingConstraint?.isActive = false
+            contentTrailingConstraint?.isActive = true
+            contentWidthConstraint?.isActive = true
+            gutterTrailingConstraint?.isActive = false
+            gutterLeadingConstraint?.isActive = true
+            oneHandedGutterView.isHidden = false
+            oneHandedExpandButton.setImage(
+                UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)),
+                for: .normal
+            )
+            oneHandedExpandButton.tintColor = .label
+        }
+        view.setNeedsLayout()
+    }
+
+    private func cycleOneHandedMode() {
+        switch oneHandedMode {
+        case .full: oneHandedMode = .right
+        case .right: oneHandedMode = .left
+        case .left: oneHandedMode = .full
+        }
+        bridge.saveOneHandedMode(oneHandedMode)
+        syncViewsState()
+        triggerKeyHaptic(strong: false)
+    }
+
+    @objc private func handleOneHandedExpandTap() {
+        oneHandedMode = .full
+        bridge.saveOneHandedMode(.full)
+        syncViewsState()
+        triggerKeyHaptic(strong: false)
+    }
+
+    @objc private func handleOneHandedFlipTap() {
+        oneHandedMode = (oneHandedMode == .left) ? .right : .left
+        bridge.saveOneHandedMode(oneHandedMode)
+        syncViewsState()
+        triggerKeyHaptic(strong: false)
+    }
+
+    private func toggleEmojiPanel() {
+        showEmojiPanel.toggle()
+        if showEmojiPanel {
+            showLetterKeys = true
+        }
+        syncViewsState()
+        triggerKeyHaptic(strong: false)
+    }
+
+    /// K6.6: Checks ONLY `UIPasteboard.general.hasStrings` (never reads `.string` automatically, zero iOS paste banner).
+    private func refreshClipboardBannerState() {
+        guard hasFullAccess else {
+            topBarView.setClipboardAvailable(false)
+            return
+        }
+        topBarView.setClipboardAvailable(UIPasteboard.general.hasStrings)
+    }
+
+    private func handlePasteTap() {
+        guard hasFullAccess, let pasted = UIPasteboard.general.string, !pasted.isEmpty else {
+            topBarView.setClipboardAvailable(false)
+            return
+        }
+        let before = textDocumentProxy.documentContextBeforeInput
+        recordExpectedLocalEdit(contextBefore: before, inserted: pasted)
+        textDocumentProxy.insertText(pasted)
+        lastAutoCorrection = nil
+        lastSmartInsertedSuggestionSpace = false
+        cachedAutoCorrectCheck = nil
+        currentWordTouchPoints.removeAll(keepingCapacity: true)
+        refreshReturnKeyEnabledStateOnly()
+        syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + pasted)
+        scheduleSuggestionUpdate(delayMs: 50)
+        triggerKeyHaptic(strong: false)
     }
 
     private func setDictationMode(_ mode: KeyboardDictationMode) {
@@ -567,6 +856,8 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             hapticsEnabled = true
         }
+        frenchSpaceBeforePunctuation = bridge.readFrenchSpaceBeforePunctuation()
+        oneHandedMode = bridge.readOneHandedMode()
         if UserDefaults.standard.object(forKey: Self.showKeysStorageKey) != nil {
             showLetterKeys = UserDefaults.standard.bool(forKey: Self.showKeysStorageKey)
         } else {
@@ -647,6 +938,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             let lexicon = await self.requestSupplementaryLexicon()
             var refreshedReplacements: [String: String] = [:]
+            var contacts: [String] = []
             for entry in lexicon.entries {
                 let input = entry.userInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 let doc = entry.documentText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -654,10 +946,15 @@ final class KeyboardViewController: UIInputViewController {
                 if !doc.isEmpty && input.caseInsensitiveCompare(doc) != .orderedSame {
                     refreshedReplacements[input.lowercased()] = doc
                 } else {
-                    self.knownVocabulary[input.lowercased()] = doc.isEmpty ? input : doc
+                    let display = doc.isEmpty ? input : doc
+                    self.knownVocabulary[input.lowercased()] = display
+                    if display.first?.isUppercase == true && display.count >= 2 {
+                        contacts.append(display)
+                    }
                 }
             }
             self.lexiconReplacements = refreshedReplacements
+            self.lexiconContactNames = contacts
             self.correctionEngine.clearCache()
         }
     }
@@ -1060,11 +1357,14 @@ final class KeyboardViewController: UIInputViewController {
         case .emailAddress:
             isNonProse = true
             profile = .email
-        case .URL, .webSearch:
+        case .URL:
             isNonProse = true
             profile = .url
+        case .webSearch:
+            isNonProse = false
+            profile = .webSearch
         case .twitter:
-            isNonProse = true
+            isNonProse = false
             profile = .twitter
         case .numberPad, .asciiCapableNumberPad:
             isNonProse = true
@@ -1075,18 +1375,25 @@ final class KeyboardViewController: UIInputViewController {
         case .phonePad, .namePhonePad:
             isNonProse = true
             profile = .phonePad
+        case .numbersAndPunctuation:
+            isNonProse = false
+            profile = .numbersAndPunctuation
         default:
             isNonProse = false
             profile = .standard
         }
 
-        let autoCap: KeyboardAutoCapitalizationMode = switch proxy.autocapitalizationType ?? .sentences {
+        let rawAutoCap: KeyboardAutoCapitalizationMode = switch proxy.autocapitalizationType ?? .sentences {
         case .none: .none
         case .words: .words
         case .sentences: .sentences
         case .allCharacters: .allCharacters
         @unknown default: .sentences
         }
+        // K6.1: Never force auto-capitalization in URL, webSearch, or email fields
+        let autoCap: KeyboardAutoCapitalizationMode = (profile == .url || profile == .webSearch || profile == .email)
+            ? .none
+            : rawAutoCap
 
         let returnStyle: KeyboardReturnKeyStyle = switch proxy.returnKeyType ?? .default {
         case .default: .default
@@ -1110,6 +1417,8 @@ final class KeyboardViewController: UIInputViewController {
         default: .default
         }
 
+        let contentType = Self.mapContentType(proxy.textContentType)
+
         return KeyboardFieldTraits(
             autocorrectionDisabled: proxy.autocorrectionType == .no,
             spellCheckingDisabled: proxy.spellCheckingType == .no,
@@ -1119,8 +1428,34 @@ final class KeyboardViewController: UIInputViewController {
             returnKeyStyle: returnStyle,
             enablesReturnKeyAutomatically: proxy.enablesReturnKeyAutomatically == true,
             inputProfile: profile,
-            appearance: appearance
+            appearance: appearance,
+            smartQuotesEnabled: proxy.smartQuotesType != .no,
+            smartDashesEnabled: proxy.smartDashesType != .no,
+            smartInsertDeleteEnabled: proxy.smartInsertDeleteType != .no,
+            textContentType: contentType
         )
+    }
+
+    private static func mapContentType(_ type: UITextContentType?) -> KeyboardTextContentType {
+        guard let type else { return .none }
+        switch type {
+        case .name: return .name
+        case .givenName: return .givenName
+        case .familyName: return .familyName
+        case .nickname: return .nickname
+        case .emailAddress: return .emailAddress
+        case .telephoneNumber: return .telephoneNumber
+        case .fullStreetAddress: return .fullStreetAddress
+        case .streetAddressLine1: return .streetAddressLine1
+        case .streetAddressLine2: return .streetAddressLine2
+        case .addressCity: return .addressCity
+        case .postalCode: return .postalCode
+        case .countryName: return .countryName
+        case .addressState: return .addressState
+        case .organizationName: return .organizationName
+        case .username: return .username
+        default: return .none
+        }
     }
 
     private func recordExpectedLocalEdit(contextBefore: String?, deletedCount: Int = 0, inserted: String = "") {
@@ -1145,7 +1480,33 @@ final class KeyboardViewController: UIInputViewController {
             guard !Task.isCancelled, let self else { return }
             let context = self.textDocumentProxy.documentContextBeforeInput
             let traits = self.currentFieldTraits()
+            if traits.shouldSuppressSuggestions {
+                self.cachedAutoCorrectCheck = nil
+                self.topBarView.setSuggestions([])
+                return
+            }
+
+            // K6.4: Homemade AutoFill ("Mes infos") + UILexicon contact names on semantic fields or >= 3-char prefix
+            let rawToken = KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: context)
             let currentWord = KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: context)
+            if self.hasFullAccess {
+                let autofillPrefix = (traits.textContentType == .emailAddress || traits.textContentType == .username)
+                    ? rawToken
+                    : (rawToken ?? currentWord)
+                let autofillSuggestions = UserProfileAutofillEngine.suggestions(
+                    contentType: traits.textContentType,
+                    typedPrefix: autofillPrefix,
+                    profile: self.userProfile,
+                    contactNames: self.lexiconContactNames
+                )
+                if !autofillSuggestions.isEmpty && (traits.textContentType != .none || currentWord != nil) {
+                    self.cachedAutoCorrectCheck = nil
+                    self.topBarView.setSuggestions(autofillSuggestions)
+                    self.updateHitTargetBias(contextOverride: context)
+                    return
+                }
+            }
+
             let touchPoints: [KeyboardTouchPoint?]? = {
                 guard let currentWord, self.currentWordTouchPoints.count == currentWord.count else {
                     return nil
@@ -1165,7 +1526,7 @@ final class KeyboardViewController: UIInputViewController {
                 backing: self.textCheckerBacking
             )
 
-            if let rawToken = KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: context),
+            if let rawToken,
                self.lexiconReplacements[rawToken.lowercased()] != nil {
                 self.cachedAutoCorrectCheck = (word: rawToken, corrected: result.autoCorrection, replaceCount: nil)
             } else if let currentWord {
@@ -1177,7 +1538,14 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 self.cachedAutoCorrectCheck = nil
             }
-            self.topBarView.setSuggestions(result.bar)
+            // K6.6: When field is empty and clipboard has text (Full Access), prefer showing "Coller" pill over generic starters
+            let isEmptyField = (context ?? "").isEmpty
+            if isEmptyField && self.hasFullAccess && UIPasteboard.general.hasStrings && traits.textContentType == .none {
+                self.topBarView.setClipboardAvailable(true)
+                self.topBarView.setSuggestions([])
+            } else {
+                self.topBarView.setSuggestions(result.bar)
+            }
             self.updateHitTargetBias(contextOverride: context)
         }
     }
@@ -1302,20 +1670,41 @@ final class KeyboardViewController: UIInputViewController {
         let context = textDocumentProxy.documentContextBeforeInput
         let traits = currentFieldTraits()
         fieldTraits = traits
+        // Do not append trailing space for structured AutoFill fields (email, phone, postal code, username)
+        let appendTrailingSpace = !(suggestion.isAutofill && (
+            traits.textContentType == .emailAddress ||
+            traits.textContentType == .username ||
+            traits.textContentType == .telephoneNumber ||
+            traits.textContentType == .postalCode ||
+            traits.inputProfile == .email ||
+            traits.inputProfile == .url
+        ))
+        let suffix = appendTrailingSpace ? " " : ""
 
         if suggestion.isKeepOriginal {
             rememberUserWord(suggestion.replacementText)
             recordExpectedLocalEdit(contextBefore: context, inserted: " ")
             textDocumentProxy.insertText(" ")
+            lastSmartInsertedSuggestionSpace = traits.smartInsertDeleteEnabled
         } else if let explicitCount = suggestion.replaceCharacterCount {
             if explicitCount > 0 {
                 for _ in 0..<explicitCount {
                     textDocumentProxy.deleteBackward()
                 }
             }
-            recordExpectedLocalEdit(contextBefore: context, deletedCount: explicitCount, inserted: suggestion.replacementText + " ")
-            textDocumentProxy.insertText(suggestion.replacementText + " ")
-            if !traits.shouldSuppressLearning {
+            let baseContext = context.map { String($0.dropLast(min($0.count, explicitCount))) }
+            let smart = SmartPunctuationEngine.smartInsertText(
+                suggestion.replacementText,
+                contextBeforeInput: baseContext,
+                smartInsertDeleteEnabled: traits.smartInsertDeleteEnabled && explicitCount == 0 && !suggestion.isAutofill,
+                appendTrailingSpace: appendTrailingSpace
+            )
+            let toInsert = smart.textToInsert.isEmpty ? (suggestion.replacementText + suffix) : smart.textToInsert
+            recordExpectedLocalEdit(contextBefore: context, deletedCount: explicitCount, inserted: toInsert)
+            textDocumentProxy.insertText(toInsert)
+            lastSmartInsertedSuggestionSpace = traits.smartInsertDeleteEnabled && smart.addedTrailingSpace
+
+            if !traits.shouldSuppressLearning && !suggestion.isAutofill {
                 let probs = correctionEngine.languageModel.currentProbabilities
                 let inferredLang: BilingualLanguage? = probs.french >= 0.60 ? .french : (probs.english >= 0.60 ? .english : nil)
                 vocabularyStore.recordTypedWord(suggestion.replacementText, language: inferredLang, isNearFrequentWord: false)
@@ -1339,9 +1728,12 @@ final class KeyboardViewController: UIInputViewController {
                     textDocumentProxy.deleteBackward()
                 }
             }
-            recordExpectedLocalEdit(contextBefore: context, deletedCount: deleteCount, inserted: suggestion.replacementText + " ")
-            textDocumentProxy.insertText(suggestion.replacementText + " ")
-            if !traits.shouldSuppressLearning {
+            let toInsert = suggestion.replacementText + suffix
+            recordExpectedLocalEdit(contextBefore: context, deletedCount: deleteCount, inserted: toInsert)
+            textDocumentProxy.insertText(toInsert)
+            lastSmartInsertedSuggestionSpace = traits.smartInsertDeleteEnabled && appendTrailingSpace
+
+            if !traits.shouldSuppressLearning && !suggestion.isAutofill {
                 let probs = correctionEngine.languageModel.currentProbabilities
                 let inferredLang: BilingualLanguage? = probs.french >= 0.60 ? .french : (probs.english >= 0.60 ? .english : nil)
                 vocabularyStore.recordTypedWord(suggestion.replacementText, language: inferredLang, isNearFrequentWord: false)
@@ -1363,6 +1755,26 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Zero-Latency 120 Hz Typing Hot Path
 
+    /// Inserts a literal string (TLD `.com`, `@`, `#`, `/`, numeric digit, or emoji) without smart typography rewriting (K6.1 / K6.9).
+    private func handleLiteralStringInsert(_ text: String) {
+        topBarView.closeStyleMenuIfOpen()
+        if !activeAccents.isEmpty {
+            setActiveAccents([])
+        }
+        lastAutoCorrection = nil
+        lastSmartInsertedSuggestionSpace = false
+        currentWordTouchPoints.removeAll(keepingCapacity: true)
+
+        let before = textDocumentProxy.documentContextBeforeInput
+        recordExpectedLocalEdit(contextBefore: before, inserted: text)
+        textDocumentProxy.insertText(text)
+        triggerKeyHaptic(strong: false)
+        refreshReturnKeyEnabledStateOnly()
+        if !fieldTraits.inputProfile.isNumericPad {
+            scheduleSuggestionUpdate(delayMs: 75)
+        }
+    }
+
     private func handleCharacterTap(_ char: String, touchPoint: KeyboardTouchPoint? = nil) {
         topBarView.closeStyleMenuIfOpen()
         if !activeAccents.isEmpty {
@@ -1379,8 +1791,27 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         let contextBeforeInsert = textDocumentProxy.documentContextBeforeInput
-        recordExpectedLocalEdit(contextBefore: contextBeforeInsert, inserted: char)
-        textDocumentProxy.insertText(char)
+        let transformed = SmartPunctuationEngine.transformTypedCharacter(
+            char,
+            contextBeforeInput: contextBeforeInsert,
+            traits: fieldTraits,
+            languageProbabilities: correctionEngine.languageModel.currentProbabilities,
+            frenchSpaceBeforePunctuation: frenchSpaceBeforePunctuation,
+            justInsertedTrailingSpace: lastSmartInsertedSuggestionSpace
+        )
+        lastSmartInsertedSuggestionSpace = false
+
+        if transformed.deleteCount > 0 {
+            for _ in 0..<transformed.deleteCount {
+                textDocumentProxy.deleteBackward()
+            }
+        }
+        recordExpectedLocalEdit(
+            contextBefore: contextBeforeInsert,
+            deletedCount: transformed.deleteCount,
+            inserted: transformed.insertText
+        )
+        textDocumentProxy.insertText(transformed.insertText)
         triggerKeyHaptic(strong: false)
 
         // K5: Typing apostrophe on numbers/symbols page returns automatically to letters (like iOS)
@@ -1547,10 +1978,23 @@ final class KeyboardViewController: UIInputViewController {
             currentWordTouchPoints.removeLast()
         }
         let before = textDocumentProxy.documentContextBeforeInput
-        recordExpectedLocalEdit(contextBefore: before, deletedCount: 1)
-        textDocumentProxy.deleteBackward()
+        // K6.3: Smart delete right after a suggestion insertion removes the added trailing space as well
+        let deleteCount: Int
+        if lastSmartInsertedSuggestionSpace,
+           fieldTraits.smartInsertDeleteEnabled,
+           let before, before.hasSuffix(" "), before.count >= 2 {
+            deleteCount = 2
+        } else {
+            deleteCount = 1
+        }
+        lastSmartInsertedSuggestionSpace = false
+
+        recordExpectedLocalEdit(contextBefore: before, deletedCount: deleteCount)
+        for _ in 0..<deleteCount {
+            textDocumentProxy.deleteBackward()
+        }
         refreshReturnKeyEnabledStateOnly()
-        syncAutoCapitalization(allowDeactivate: true, contextOverride: before.map { String($0.dropLast()) })
+        syncAutoCapitalization(allowDeactivate: true, contextOverride: before.map { String($0.dropLast(min($0.count, deleteCount))) })
         scheduleSuggestionUpdate(delayMs: 75)
         triggerKeyHaptic(strong: true)
     }
@@ -1665,14 +2109,13 @@ final class KeyboardViewController: UIInputViewController {
         guard !trimmed.isEmpty else { return }
 
         let before = textDocumentProxy.documentContextBeforeInput
-        let insertion: String
-        if let before,
-           let lastChar = before.last,
-           !lastChar.isWhitespace && !lastChar.isNewline && lastChar != "(" && lastChar != "\"" {
-            insertion = " " + trimmed
-        } else {
-            insertion = trimmed
-        }
+        let smart = SmartPunctuationEngine.smartInsertText(
+            trimmed,
+            contextBeforeInput: before,
+            smartInsertDeleteEnabled: fieldTraits.smartInsertDeleteEnabled,
+            appendTrailingSpace: false
+        )
+        let insertion = smart.textToInsert
         recordExpectedLocalEdit(contextBefore: before, inserted: insertion)
         textDocumentProxy.insertText(insertion)
 
@@ -1681,6 +2124,7 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         lastAutoCorrection = nil
+        lastSmartInsertedSuggestionSpace = false
         cachedAutoCorrectCheck = nil
         refreshReturnKeyEnabledStateOnly()
         syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + insertion)

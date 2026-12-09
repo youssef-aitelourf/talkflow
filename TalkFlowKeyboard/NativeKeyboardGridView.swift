@@ -3,11 +3,13 @@ import UIKit
 
 enum NativeKeyAction: Equatable, Sendable {
     case character(String)
+    case insertString(String)
     case shift
     case symbolSubpage
     case backspace
     case pageToggle
     case globe
+    case emojiToggle
     case space
     case returnKey
 }
@@ -32,6 +34,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
     var onCharacterTap: ((String) -> Void)?
     var onCharacterTapWithPoint: ((String, KeyboardTouchPoint?) -> Void)?
+    var onInsertString: ((String) -> Void)?
     var onAccentReplace: ((String) -> Void)?
     var onShiftTap: (() -> Void)?
     var onShiftChordEnd: (() -> Void)?
@@ -41,10 +44,22 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
     var onBackspaceHoldEnd: (() -> Void)?
     var onReturnTap: (() -> Void)?
     var onNextKeyboard: (() -> Void)?
+    var onGlobeLongPress: ((UIView, UIEvent) -> Void)?
+    var onEmojiTap: (() -> Void)?
     var onPageChange: ((KeyboardPage) -> Void)?
     var onTrackpadStart: (() -> Void)?
     var onTrackpadMove: ((Int) -> Void)?
     var onTrackpadEnd: (() -> Void)?
+
+    /// When true, places a compact emoji toggle key in the bottom row on standard layout when no Globe key is needed (K6.9).
+    var showBottomEmojiKey: Bool = false {
+        didSet {
+            if oldValue != showBottomEmojiKey {
+                rebuildKeys()
+                setNeedsLayout()
+            }
+        }
+    }
 
     private(set) var layoutMode: KeyboardLayoutMode = .azerty
     private(set) var page: KeyboardPage = .letters
@@ -87,6 +102,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
     private var accentOriginalChar: String?
     private let accentSelectionHaptic = UISelectionFeedbackGenerator()
     private var longPressTimers: [ObjectIdentifier: Timer] = [:]
+    private var globeLongPressFiredTouches = Set<ObjectIdentifier>()
     private var backspaceLongPressActive = false
     private var pendingSpaceTouchID: ObjectIdentifier?
     private var spaceBeganX: CGFloat = 0
@@ -264,16 +280,24 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         r2.append(makeKey(action: page == .letters ? .shift : .symbolSubpage))
         r2.append(contentsOf: rows[2].map { makeKey(action: .character($0)) })
         r2.append(makeKey(action: .backspace))
-        // Row 3 (standard or email/URL/Twitter accessories, K2)
-        var r3: [KeyCapView] = [makeKey(action: .pageToggle)]
-        if needsInputModeSwitchKey {
-            r3.append(makeKey(action: .globe))
+        // Row 3: Contextual bottom bar driven by KeyboardFieldContext (K6.1 + K6.9)
+        let fieldContext = inputProfile.fieldContext
+        let bottomTokens = KeyboardLayoutEngine.bottomRowTokens(
+            for: fieldContext,
+            needsGlobe: needsInputModeSwitchKey,
+            includeEmojiKey: showBottomEmojiKey
+        )
+        var r3: [KeyCapView] = []
+        for token in bottomTokens {
+            switch token {
+            case "123": r3.append(makeKey(action: .pageToggle))
+            case "globe": r3.append(makeKey(action: .globe))
+            case "emoji": r3.append(makeKey(action: .emojiToggle))
+            case "space": r3.append(makeKey(action: .space))
+            case "return": r3.append(makeKey(action: .returnKey))
+            default: r3.append(makeKey(action: .insertString(token)))
+            }
         }
-        r3.append(makeKey(action: .space))
-        for accessory in inputProfile.bottomRowAccessoryKeys {
-            r3.append(makeKey(action: .character(accessory)))
-        }
-        r3.append(makeKey(action: .returnKey))
 
         rowKeys = [r0, r1, r2, r3]
         allKeys = r0 + r1 + r2 + r3
@@ -303,7 +327,19 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     key.updateLabel(text: display, font: font, fgColor: style.fgColor)
                     key.accessibilityLabel = display
                 }
-            case .shift:
+            case .insertString(let value):
+            if let onInsertString {
+                onInsertString(value)
+            } else if let onCharacterTapWithPoint {
+                onCharacterTapWithPoint(value, nil)
+            } else {
+                onCharacterTap?(value)
+            }
+
+        case .emojiToggle:
+            onEmojiTap?()
+
+        case .shift:
                 configureShiftKey(key, style: style)
             default:
                 break
@@ -333,6 +369,20 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 key.accessibilityLabel = display
                 key.accessibilityIdentifier = "key_\(base)"
                 key.accessibilityTraits = .keyboardKey
+
+            case .insertString(let value):
+                key.setColors(normal: style.keyCapColor, highlighted: style.highlightColor)
+                key.updateLabel(text: value, font: style.specialFont, fgColor: style.fgColor)
+                key.accessibilityLabel = value
+                key.accessibilityIdentifier = "key_\(value)"
+                key.accessibilityTraits = .keyboardKey
+
+            case .emojiToggle:
+                key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
+                key.updateSymbol(name: "face.smiling", config: style.symbolConfig, fgColor: style.fgColor)
+                key.accessibilityLabel = "Emoji"
+                key.accessibilityIdentifier = "key_emoji"
+                key.accessibilityTraits = .button
 
             case .shift:
                 configureShiftKey(key, style: style)
@@ -389,7 +439,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     return isProminent ? .white : style.fgColor
                 }()
                 key.setColors(normal: bg, highlighted: hl)
-                if let title = returnKeyStyle.localizedTitle {
+                if let title = returnKeyStyle.localizedTitle(locale: .current) {
                     key.updateLabel(text: title, font: style.specialFont, fgColor: fg)
                     key.accessibilityLabel = title
                 } else {
@@ -516,48 +566,63 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
         }
 
-        // Row 3: Symmetrical bottom bar + optional email/URL/Twitter accessory keys (K2)
+        // Row 3: Contextual bottom bar driven by KeyboardFieldContext (K6.1 + K6.2 + K6.9)
         let r3 = rowKeys[3]
         let r3Y = topY + 3 * (keyHeight + vGap)
-        let accessories = inputProfile.bottomRowAccessoryKeys
+        let fieldContext = inputProfile.fieldContext
+        let accessories = fieldContext.bottomRowAccessoryKeys
         let hasAccessories = !accessories.isEmpty
-        let returnW: CGFloat = returnKeyStyle.localizedTitle != nil
+        let hasExtraLeftKey = needsInputModeSwitchKey || (showBottomEmojiKey && fieldContext == .standard)
+        let returnW: CGFloat = returnKeyStyle.localizedTitle(locale: .current) != nil
             ? min(102, max(82, totalWidth * 0.25))
             : min(94, max(76, totalWidth * 0.23))
-        let toggleW: CGFloat = (needsInputModeSwitchKey || hasAccessories) ? 46 : min(94, max(78, totalWidth * 0.235))
-        let globeW: CGFloat = 40
+        let toggleW: CGFloat = (hasExtraLeftKey || hasAccessories) ? 46 : min(94, max(78, totalWidth * 0.235))
+        let leftAuxW: CGFloat = 40
 
         var cursorX = leftX
         var idx = 0
-        if idx < r3.count {
+        if idx < r3.count, r3[idx].action == .pageToggle {
             r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: toggleW, height: keyHeight)
             cursorX += toggleW + hGap
             idx += 1
         }
-        if needsInputModeSwitchKey, idx < r3.count {
-            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: globeW, height: keyHeight)
-            cursorX += globeW + hGap
+        if idx < r3.count, (r3[idx].action == .globe || r3[idx].action == .emojiToggle) {
+            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: leftAuxW, height: keyHeight)
+            cursorX += leftAuxW + hGap
             idx += 1
         }
 
-        // Reserve space on the right for Return + any bottom-row accessories (`@`/`.`, `/`/`.com`, `@`/`#`)
-        var accessoryWidths: [CGFloat] = []
-        for acc in accessories {
-            accessoryWidths.append(acc.count >= 3 ? 46 : 36)
-        }
-        let rightReserved = returnW + accessoryWidths.reduce(0, +) + CGFloat(accessoryWidths.count + 1) * hGap
-        let spaceW = max(60, (leftX + totalWidth) - cursorX - rightReserved)
+        if fieldContext.showsSpaceBar {
+            // Reserve space on the right for Return + any bottom-row accessories (`@`/`.`, `.`, `@`/`#`)
+            var accessoryWidths: [CGFloat] = []
+            for acc in accessories {
+                accessoryWidths.append(acc.count >= 3 ? 48 : 38)
+            }
+            let rightReserved = returnW + accessoryWidths.reduce(0, +) + CGFloat(accessoryWidths.count + 1) * hGap
+            let spaceW = max(56, (leftX + totalWidth) - cursorX - rightReserved)
 
-        if idx < r3.count {
-            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: spaceW, height: keyHeight)
-            cursorX += spaceW + hGap
-            idx += 1
+            if idx < r3.count, r3[idx].action == .space {
+                r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: spaceW, height: keyHeight)
+                cursorX += spaceW + hGap
+                idx += 1
+            }
+            for accW in accessoryWidths where idx < r3.count {
+                r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: accW, height: keyHeight)
+                cursorX += accW + hGap
+                idx += 1
+            }
+        } else {
+            // `.url` mode (K6.1): NO wide spacebar — `/` and `.` share the center cleanly between 123/(globe) and Return ("Aller")
+            let middleCount = max(1, r3.count - idx - 1)
+            let availableMiddle = max(60, (leftX + totalWidth) - cursorX - returnW - hGap)
+            let itemW = (availableMiddle - CGFloat(max(0, middleCount - 1)) * hGap) / CGFloat(middleCount)
+            for _ in 0..<middleCount where idx < r3.count - 1 {
+                r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: itemW, height: keyHeight)
+                cursorX += itemW + hGap
+                idx += 1
+            }
         }
-        for accW in accessoryWidths where idx < r3.count {
-            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: accW, height: keyHeight)
-            cursorX += accW + hGap
-            idx += 1
-        }
+
         if idx < r3.count {
             r3[idx].frame = CGRect(x: leftX + totalWidth - returnW, y: r3Y, width: returnW, height: keyHeight)
         }
@@ -639,7 +704,28 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 showKeyPopup(for: key, character: char, touchID: tid)
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shiftAtTouch, insertedChar: char)
 
-            case .symbolSubpage, .globe, .returnKey:
+            case .insertString(let value):
+                touchSequenceCounter &+= 1
+                pendingCommits[tid] = PendingKeyTouch(
+                    key: key,
+                    touchPoint: nil,
+                    shiftAtTouch: .off,
+                    sequence: touchSequenceCounter
+                )
+                showKeyPopup(for: key, character: value, touchID: tid)
+                scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: .off, insertedChar: value, event: event)
+
+            case .globe:
+                touchSequenceCounter &+= 1
+                pendingCommits[tid] = PendingKeyTouch(
+                    key: key,
+                    touchPoint: nil,
+                    shiftAtTouch: shift,
+                    sequence: touchSequenceCounter
+                )
+                scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shift, insertedChar: nil, event: event)
+
+            case .symbolSubpage, .emojiToggle, .returnKey:
                 touchSequenceCounter &+= 1
                 pendingCommits[tid] = PendingKeyTouch(
                     key: key,
@@ -846,7 +932,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         longPressTimers[tid] = nil
         dismissKeyPopup(for: tid, immediate: false)
 
-        // K1: Accent callout inserts the chosen character directly on release (no prior unaccented letter was inserted!)
+        // K1: Accent / TLD callout inserts the chosen string directly on release (zero flash!)
         if accentTouchID == tid {
             let chosen = accentCalloutPopup?.selectedCharacter
             pendingCommits.removeValue(forKey: tid)
@@ -856,12 +942,16 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 if activeShiftTouchID != nil && tid != activeShiftTouchID {
                     shiftChordUsedLetter = true
                 }
-                if let onCharacterTapWithPoint {
+                if chosen.count > 1, let onInsertString {
+                    onInsertString(chosen)
+                } else if let onCharacterTapWithPoint {
                     onCharacterTapWithPoint(chosen, nil)
                 } else {
                     onCharacterTap?(chosen)
                 }
             }
+        } else if globeLongPressFiredTouches.remove(tid) != nil {
+            pendingCommits.removeValue(forKey: tid)
         } else if let pending = pendingCommits.removeValue(forKey: tid) {
             if !cancelled {
                 commitPendingKey(pending, fromTouchID: tid)
@@ -915,6 +1005,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             timer.invalidate()
         }
         longPressTimers.removeAll()
+        globeLongPressFiredTouches.removeAll()
         pendingCommits.removeAll()
         activeShiftTouchID = nil
         shiftChordUsedLetter = false
@@ -1106,6 +1197,18 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 onCharacterTap?(char)
             }
 
+        case .insertString(let value):
+            if let onInsertString {
+                onInsertString(value)
+            } else if let onCharacterTapWithPoint {
+                onCharacterTapWithPoint(value, nil)
+            } else {
+                onCharacterTap?(value)
+            }
+
+        case .emojiToggle:
+            onEmojiTap?()
+
         case .shift:
             onShiftTap?()
 
@@ -1192,12 +1295,16 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         for key: KeyCapView,
         touchID: ObjectIdentifier,
         shiftAtTouch: ShiftState,
-        insertedChar: String?
+        insertedChar: String?,
+        event: UIEvent? = nil
     ) {
         let action = key.action
         switch action {
         case .character(let base):
-            let variants = KeyboardLayoutEngine.longPressVariants(for: base, page: page, shift: shiftAtTouch)
+            let tldVariants = (base == ".") ? KeyboardLayoutEngine.tldLongPressVariants(for: inputProfile.fieldContext, locale: .current) : []
+            let variants = !tldVariants.isEmpty
+                ? tldVariants
+                : KeyboardLayoutEngine.longPressVariants(for: base, page: page, shift: shiftAtTouch)
             guard !variants.isEmpty, let insertedChar else { return }
             let timer = Timer.scheduledTimer(withTimeInterval: timings.accentLongPressDelay, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -1208,6 +1315,35 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                         insertedChar: insertedChar,
                         touchID: touchID
                     )
+                }
+            }
+            longPressTimers[touchID] = timer
+
+        case .insertString(let value):
+            guard value == "." else { return }
+            let variants = KeyboardLayoutEngine.tldLongPressVariants(for: inputProfile.fieldContext, locale: .current)
+            guard !variants.isEmpty else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: timings.accentLongPressDelay, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let activeKey = self.activeTouches[touchID], activeKey.action == action else { return }
+                    self.presentAccentCallout(
+                        for: activeKey,
+                        variants: variants,
+                        insertedChar: value,
+                        touchID: touchID
+                    )
+                }
+            }
+            longPressTimers[touchID] = timer
+
+        case .globe:
+            guard let event else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.30, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let activeKey = self.activeTouches[touchID], activeKey.action == .globe else { return }
+                    self.globeLongPressFiredTouches.insert(touchID)
+                    self.pendingCommits.removeValue(forKey: touchID)
+                    self.onGlobeLongPress?(activeKey, event)
                 }
             }
             longPressTimers[touchID] = timer
@@ -1643,10 +1779,11 @@ private final class AccentCalloutPopupView: UIView {
 
         let padX: CGFloat = 6.0
         let padY: CGFloat = 5.0
+        let hasMultiChar = options.contains { $0.count > 1 }
         let maxBalloonW = max(120.0, containerWidth - 8.0)
-        let idealCellW: CGFloat = max(36.0, min(42.0, keyFrame.width + 6.0))
+        let idealCellW: CGFloat = hasMultiChar ? 52.0 : max(36.0, min(42.0, keyFrame.width + 6.0))
         let fittedCellW = min(idealCellW, (maxBalloonW - 2 * padX) / CGFloat(options.count))
-        let cellW = max(28.0, fittedCellW)
+        let cellW = max(hasMultiChar ? 38.0 : 28.0, fittedCellW)
         let balloonW = CGFloat(options.count) * cellW + 2 * padX
         let bulbH: CGFloat = 46.0
         let neckH: CGFloat = 10.0
@@ -1755,7 +1892,7 @@ private final class AccentCalloutPopupView: UIView {
             optionLabels.append(lbl)
         }
 
-        let font = UIFont.systemFont(ofSize: 23, weight: isBold ? .medium : .regular)
+        let font = UIFont.systemFont(ofSize: hasMultiChar ? 15.5 : 23, weight: isBold ? .medium : .regular)
         cellFrames = []
         for (idx, lbl) in optionLabels.enumerated() {
             if idx < options.count {

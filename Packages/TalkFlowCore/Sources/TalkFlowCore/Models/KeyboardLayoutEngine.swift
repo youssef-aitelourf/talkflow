@@ -41,24 +41,32 @@ public struct KeyboardSuggestion: Equatable, Sendable, Identifiable {
     /// Optional explicit character count to delete before cursor (e.g. for bigram replacements like `"ou est"` -> `"où est"`).
     /// When `nil`, replaces the current word before cursor (or inserts directly after a space for next-word predictions).
     public let replaceCharacterCount: Int?
+    /// Optional subtle SF Symbol shown beside AutoFill suggestions (K6.4).
+    public let sfSymbolName: String?
+    /// True for homemade AutoFill suggestions (email, address, name, etc. — K6.4).
+    public let isAutofill: Bool
 
     public init(
         displayTitle: String,
         replacementText: String,
         isKeepOriginal: Bool = false,
         isAutoCorrection: Bool = false,
-        replaceCharacterCount: Int? = nil
+        replaceCharacterCount: Int? = nil,
+        sfSymbolName: String? = nil,
+        isAutofill: Bool = false
     ) {
-        self.id = "\(isKeepOriginal ? "keep:" : "")\(isAutoCorrection ? "auto:" : "")\(replacementText)"
+        self.id = "\(isKeepOriginal ? "keep:" : "")\(isAutoCorrection ? "auto:" : "")\(isAutofill ? "af:" : "")\(replacementText)"
         self.displayTitle = displayTitle
         self.replacementText = replacementText
         self.isKeepOriginal = isKeepOriginal
         self.isAutoCorrection = isAutoCorrection
         self.replaceCharacterCount = replaceCharacterCount
+        self.sfSymbolName = sfSymbolName
+        self.isAutofill = isAutofill
     }
 }
 
-/// Platform-independent snapshot of the host text field's input traits (P7 + K2).
+/// Platform-independent snapshot of the host text field's input traits (P7 + K2 + K6).
 public struct KeyboardFieldTraits: Equatable, Sendable {
     public let autocorrectionDisabled: Bool
     public let spellCheckingDisabled: Bool
@@ -69,6 +77,10 @@ public struct KeyboardFieldTraits: Equatable, Sendable {
     public let enablesReturnKeyAutomatically: Bool
     public let inputProfile: KeyboardInputProfile
     public let appearance: KeyboardColorAppearance
+    public let smartQuotesEnabled: Bool
+    public let smartDashesEnabled: Bool
+    public let smartInsertDeleteEnabled: Bool
+    public let textContentType: KeyboardTextContentType
 
     public init(
         autocorrectionDisabled: Bool = false,
@@ -79,7 +91,11 @@ public struct KeyboardFieldTraits: Equatable, Sendable {
         returnKeyStyle: KeyboardReturnKeyStyle = .default,
         enablesReturnKeyAutomatically: Bool = false,
         inputProfile: KeyboardInputProfile = .standard,
-        appearance: KeyboardColorAppearance = .default
+        appearance: KeyboardColorAppearance = .default,
+        smartQuotesEnabled: Bool = true,
+        smartDashesEnabled: Bool = true,
+        smartInsertDeleteEnabled: Bool = true,
+        textContentType: KeyboardTextContentType = .none
     ) {
         self.autocorrectionDisabled = autocorrectionDisabled
         self.spellCheckingDisabled = spellCheckingDisabled
@@ -90,16 +106,35 @@ public struct KeyboardFieldTraits: Equatable, Sendable {
         self.enablesReturnKeyAutomatically = enablesReturnKeyAutomatically
         self.inputProfile = inputProfile
         self.appearance = appearance
+        self.smartQuotesEnabled = smartQuotesEnabled
+        self.smartDashesEnabled = smartDashesEnabled
+        self.smartInsertDeleteEnabled = smartInsertDeleteEnabled
+        self.textContentType = textContentType
     }
 
     public static let standard = KeyboardFieldTraits()
 
+    public var fieldContext: KeyboardFieldContext {
+        inputProfile.fieldContext
+    }
+
+    /// K6.1: `.webSearch` and `.twitter` allow normal word auto-correction while P4 exclusions protect URLs, `.`, `/`, `@`, `#`.
     public var shouldSuppressAutoCorrection: Bool {
-        autocorrectionDisabled || spellCheckingDisabled || isSecureTextEntry || isNonProseKeyboardType
+        if autocorrectionDisabled || spellCheckingDisabled || isSecureTextEntry {
+            return true
+        }
+        switch inputProfile {
+        case .email, .url, .numberPad, .decimalPad, .phonePad:
+            return true
+        case .webSearch, .twitter:
+            return false
+        case .standard, .numbersAndPunctuation:
+            return isNonProseKeyboardType
+        }
     }
 
     public var shouldSuppressLearning: Bool {
-        isSecureTextEntry || isNonProseKeyboardType
+        isSecureTextEntry || isNonProseKeyboardType || inputProfile == .email || inputProfile == .url || inputProfile.isNumericPad
     }
 
     public var shouldSuppressSuggestions: Bool {
@@ -223,13 +258,58 @@ public enum KeyboardLayoutEngine {
         return character == "'" || character == "\u{2019}"
     }
 
-    /// 3-column numeric keypad rows for `.numberPad`, `.decimalPad`, and `.phonePad` (K2).
-    public static func numericPadRows(for profile: KeyboardInputProfile) -> [[String]] {
+    /// Top-level domain variants shown when long-pressing `.` in `.URL`, `.webSearch`, or `.emailAddress` (K6.1).
+    public static func tldLongPressVariants(
+        for context: KeyboardFieldContext,
+        locale: Locale = .current
+    ) -> [String] {
+        guard context.supportsTLDLongPress else { return [] }
+        var tlds = [".com", ".fr", ".org", ".net", ".io", ".eu", ".edu"]
+        if context == .emailAddress {
+            let region = locale.region?.identifier.uppercased()
+            if region == "GB" && !tlds.contains(".co.uk") {
+                tlds.insert(".co.uk", at: 2)
+            } else if region == "BE" && !tlds.contains(".be") {
+                tlds.insert(".be", at: 2)
+            }
+        }
+        return tlds
+    }
+
+    /// Logical bottom-row key tokens for a given `KeyboardFieldContext` (K6.1 + K6.9).
+    public static func bottomRowTokens(
+        for context: KeyboardFieldContext,
+        needsGlobe: Bool,
+        includeEmojiKey: Bool = false
+    ) -> [String] {
+        guard !context.isNumericPad else { return [] }
+        var row: [String] = ["123"]
+        if needsGlobe {
+            row.append("globe")
+        } else if includeEmojiKey && context == .standard {
+            row.append("emoji")
+        }
+        if context.showsSpaceBar {
+            row.append("space")
+        }
+        row.append(contentsOf: context.bottomRowAccessoryKeys)
+        row.append("return")
+        return row
+    }
+
+    /// 3-column numeric keypad rows for `.numberPad`, `.decimalPad`, and `.phonePad` with locale decimal separator (K6.1).
+    public static func numericPadRows(
+        for profile: KeyboardInputProfile,
+        locale: Locale = .current
+    ) -> [[String]] {
         let bottomLeft: String
         switch profile {
-        case .decimalPad: bottomLeft = ","
-        case .phonePad: bottomLeft = "+"
-        default: bottomLeft = ""
+        case .decimalPad:
+            bottomLeft = locale.decimalSeparator ?? ","
+        case .phonePad:
+            bottomLeft = "+"
+        default:
+            bottomLeft = ""
         }
         return [
             ["1", "2", "3"],

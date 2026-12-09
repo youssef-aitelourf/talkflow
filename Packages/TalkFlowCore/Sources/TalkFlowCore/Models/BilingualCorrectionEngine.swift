@@ -947,7 +947,7 @@ public final class BilingualCorrectionEngine {
         return nil
     }
 
-    // MARK: - Next-Word Predictions After Space (P7)
+    // MARK: - Next-Word Predictions After Space, Punctuation, or Empty Field (P7 + K6.5)
 
     private static let frenchSeedBigrams: [String: [String]] = [
         "je": ["suis", "pense", "vais"],
@@ -957,72 +957,160 @@ public final class BilingualCorrectionEngine {
         "on": ["se", "va", "est"],
         "nous": ["sommes", "avons", "allons"],
         "vous": ["êtes", "avez", "pouvez"],
+        "ils": ["sont", "ont", "vont"],
+        "elles": ["sont", "ont", "vont"],
         "c'est": ["pas", "bon", "vrai"],
+        "c’est": ["pas", "bon", "vrai"],
         "n'est": ["pas", "plus", "rien"],
+        "n’est": ["pas", "plus", "rien"],
         "j'ai": ["pas", "fait", "vu"],
+        "j’ai": ["pas", "fait", "vu"],
         "qu'il": ["est", "faut", "va"],
+        "qu’il": ["est", "faut", "va"],
         "qu'on": ["se", "va", "puisse"],
+        "qu’on": ["se", "va", "puisse"],
         "pas": ["de", "mal", "trop"],
         "de": ["la", "ne", "faire"],
+        "du": ["coup", "temps", "monde"],
+        "des": ["gens", "choses", "questions"],
         "pour": ["le", "la", "moi"],
         "dans": ["le", "la", "un"],
         "avec": ["le", "la", "un"],
+        "sans": ["doute", "problème", "souci"],
+        "sur": ["le", "la", "un"],
+        "par": ["exemple", "contre", "rapport"],
         "mais": ["je", "c'est", "bon"],
+        "et": ["je", "tu", "on"],
+        "ou": ["bien", "pas", "alors"],
+        "si": ["tu", "je", "on"],
+        "que": ["je", "tu", "c'est"],
+        "qui": ["est", "a", "va"],
+        "est": ["ce", "pas", "bien"],
+        "suis": ["pas", "là", "en"],
+        "vais": ["bien", "faire", "voir"],
+        "faut": ["que", "pas", "faire"],
+        "peut": ["être", "faire", "pas"],
+        "tout": ["le", "va", "est"],
+        "très": ["bien", "bon", "vite"],
+        "trop": ["bien", "bon", "tard"],
+        "plus": ["tard", "vite", "de"],
         "bonjour": ["à", "comment", "je"],
         "merci": ["beaucoup", "pour", "bien"],
         "salut": ["ça", "tu", "comment"],
         "ça": ["va", "marche", "me"],
         "bien": ["sûr", "fait", "merci"],
         "à": ["demain", "plus", "bientôt"],
+        "bonne": ["journée", "soirée", "nuit"],
+        "bon": ["courage", "week-end", "jour"],
     ]
 
     private static let englishSeedBigrams: [String: [String]] = [
         "i": ["think", "have", "am"],
         "i'm": ["going", "not", "sure"],
+        "i’m": ["going", "not", "sure"],
+        "i've": ["been", "got", "done"],
+        "i’ve": ["been", "got", "done"],
         "you": ["can", "are", "know"],
         "we": ["need", "can", "should"],
         "they": ["are", "have", "will"],
+        "he": ["is", "was", "has"],
+        "she": ["is", "was", "has"],
         "it": ["is", "was", "will"],
         "it's": ["not", "a", "going"],
+        "it’s": ["not", "a", "going"],
         "this": ["is", "was", "will"],
         "that": ["is", "was", "would"],
+        "there": ["is", "are", "was"],
         "to": ["be", "do", "see"],
         "in": ["the", "a", "my"],
         "for": ["the", "you", "me"],
         "on": ["the", "my", "this"],
         "of": ["the", "course", "my"],
+        "at": ["the", "all", "least"],
+        "with": ["the", "you", "my"],
+        "from": ["the", "my", "here"],
+        "and": ["I", "the", "we"],
+        "but": ["I", "it", "we"],
+        "if": ["you", "we", "it"],
+        "so": ["we", "I", "it"],
         "do": ["you", "not", "it"],
         "don't": ["know", "think", "worry"],
+        "don’t": ["know", "think", "worry"],
         "can": ["you", "we", "do"],
+        "can't": ["wait", "believe", "do"],
         "would": ["be", "like", "you"],
         "should": ["be", "we", "have"],
+        "could": ["be", "you", "we"],
+        "will": ["be", "do", "have"],
         "need": ["to", "a", "the"],
         "want": ["to", "a", "it"],
         "going": ["to", "back", "out"],
+        "let": ["me", "us", "you"],
+        "make": ["sure", "it", "a"],
         "thank": ["you", "god", "goodness"],
+        "thanks": ["for", "a", "so"],
         "see": ["you", "if", "what"],
+        "good": ["morning", "idea", "point"],
     ]
+
+    private static let frenchSentenceStarters = ["Je", "Le", "Bonjour"]
+    private static let englishSentenceStarters = ["I", "The", "We"]
 
     private func computeNextWordPredictions(
         contextBeforeInput: String?,
         languageProbabilities probs: LanguageProbabilities,
         vocabularyStore: KeyboardVocabularyStore?
     ) -> [KeyboardSuggestion] {
-        guard let ctx = contextBeforeInput, ctx.hasSuffix(" ") || ctx.hasSuffix("\t") else {
+        let ctx = contextBeforeInput ?? ""
+
+        // 1. Empty field or fresh sentence start (after `. `, `! `, `? `, or `\n`): offer sentence starters (K6.5)
+        let trimmedTrailing = ctx.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        if trimmedTrailing.isEmpty ||
+            ctx.hasSuffix("\n") ||
+            ((ctx.hasSuffix(" ") || ctx.hasSuffix("\t")) &&
+             (trimmedTrailing.hasSuffix(".") || trimmedTrailing.hasSuffix("!") || trimmedTrailing.hasSuffix("?"))) {
+            let starters = probs.dominant == .french ? Self.frenchSentenceStarters : Self.englishSentenceStarters
+            return starters.map { word in
+                KeyboardSuggestion(
+                    displayTitle: word,
+                    replacementText: word,
+                    isKeepOriginal: false,
+                    isAutoCorrection: false,
+                    replaceCharacterCount: 0
+                )
+            }
+        }
+
+        guard ctx.hasSuffix(" ") || ctx.hasSuffix("\t") else {
             return []
         }
+
+        // 2. Comma / semicolon clause continuation
+        if trimmedTrailing.hasSuffix(",") || trimmedTrailing.hasSuffix(";") {
+            let clauseWords = probs.dominant == .french ? ["et", "mais", "je"] : ["and", "but", "I"]
+            return clauseWords.map { word in
+                KeyboardSuggestion(
+                    displayTitle: word,
+                    replacementText: word,
+                    isKeepOriginal: false,
+                    isAutoCorrection: false,
+                    replaceCharacterCount: 0
+                )
+            }
+        }
+
         guard let prev = LanguageContextModel.previousWord(from: ctx, currentWord: nil) else {
             return []
         }
         let prevLower = prev.lowercased()
         var candidates: [String] = []
 
-        // 1. User's own learned bigrams first (personal style!)
+        // 3. User's own learned bigrams first (personal style!)
         if let store = vocabularyStore {
             candidates.append(contentsOf: store.nextWordPredictions(after: prevLower, limit: 2))
         }
 
-        // 2. Built-in FR/EN seed bigrams ordered by current language probability
+        // 4. Built-in FR/EN seed bigrams ordered by current language probability
         let primaryTable = probs.dominant == .french ? Self.frenchSeedBigrams : Self.englishSeedBigrams
         let secondaryTable = probs.dominant == .french ? Self.englishSeedBigrams : Self.frenchSeedBigrams
 

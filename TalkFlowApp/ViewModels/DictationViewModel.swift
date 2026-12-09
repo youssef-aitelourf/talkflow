@@ -28,6 +28,8 @@ final class DictationViewModel {
             sharedBridge.savePreferredStyle(settings.style)
             sharedBridge.savePreferredLayout(settings.keyboardLayout)
             sharedBridge.saveKeyboardHapticsEnabled(settings.keyboardHapticsEnabled)
+            sharedBridge.saveFrenchSpaceBeforePunctuation(settings.frenchSpaceBeforePunctuation)
+            sharedBridge.saveOneHandedMode(settings.keyboardOneHandedMode)
             syncKeyboardTranscriptionConfig()
             if oldValue.provider != settings.provider {
                 refreshSetupStatus()
@@ -46,6 +48,7 @@ final class DictationViewModel {
     private(set) var history: [TranscriptionRecord]
     private(set) var pendingAudios: [PendingAudioRecord]
     private(set) var learnedKeyboardWords: [KeyboardVocabularyStore.Entry] = []
+    private(set) var userProfile: UserProfileInfo = UserProfileInfo()
     private(set) var retryingPendingID: UUID?
     var currentText: String = ""
     var errorMessage: String?
@@ -98,6 +101,7 @@ final class DictationViewModel {
         self.history = historyStore.load()
         self.pendingAudios = pendingAudioStore.load()
         self.learnedKeyboardWords = keyboardVocabularyStore.allLearnedEntries()
+        self.userProfile = sharedBridge.readUserProfile()
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         evaluateInitialOnboarding()
@@ -381,6 +385,11 @@ final class DictationViewModel {
         keyboardVocabularyStore.removeLearnedWord(word)
         UITextChecker.unlearnWord(word)
         learnedKeyboardWords = keyboardVocabularyStore.allLearnedEntries()
+    }
+
+    func saveUserProfile(_ profile: UserProfileInfo) {
+        userProfile = profile
+        sharedBridge.saveUserProfile(profile)
     }
 
     func addSnippet(trigger: String, expansion: String) {

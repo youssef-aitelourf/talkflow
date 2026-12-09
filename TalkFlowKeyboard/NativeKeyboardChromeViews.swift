@@ -24,6 +24,9 @@ final class NativeKeyboardTopBarView: UIView {
     var onAccentReplaceTap: ((String) -> Void)?
     var onCloseAccents: (() -> Void)?
     var onInsertAvailableText: ((String) -> Void)?
+    var onPasteTap: (() -> Void)?
+    var onEmojiTap: (() -> Void)?
+    var onCycleOneHandedMode: (() -> Void)?
 
     // Idle bar container
     private let idleStack = UIStackView()
@@ -32,6 +35,7 @@ final class NativeKeyboardTopBarView: UIView {
     private let suggestionsStack = UIStackView()
     private let statusLabel = UILabel()
     private let insertPillButton = UIButton(type: .system)
+    private let pastePillButton = UIButton(type: .system)
     private let micButton = UIButton(type: .system)
 
     // Recording bar container
@@ -57,6 +61,8 @@ final class NativeKeyboardTopBarView: UIView {
     private var currentSuggestions: [KeyboardSuggestion] = []
     private var currentAccents: [String] = []
     private var currentAvailableText: String?
+    private var currentClipboardAvailable = false
+    private var currentOneHandedMode: KeyboardOneHandedMode = .full
     private var currentShowLetterKeys = true
     private var currentHasFullAccess = true
     private var currentStatusMessage: String?
@@ -121,6 +127,22 @@ final class NativeKeyboardTopBarView: UIView {
         insertPillButton.isHidden = true
         insertPillButton.addTarget(self, action: #selector(handleInsertPillTap), for: .touchUpInside)
         centerContainer.addSubview(insertPillButton)
+
+        // K6.6: Subtle "Coller" button shown ONLY when UIPasteboard.general.hasStrings == true (reads string strictly on tap!)
+        var pasteCfg = UIButton.Configuration.plain()
+        pasteCfg.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        pasteCfg.title = "Coller"
+        pasteCfg.imagePadding = 5
+        pasteCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)
+        pastePillButton.configuration = pasteCfg
+        pastePillButton.layer.cornerRadius = 15
+        pastePillButton.layer.cornerCurve = .continuous
+        pastePillButton.translatesAutoresizingMaskIntoConstraints = false
+        pastePillButton.isHidden = true
+        pastePillButton.accessibilityIdentifier = "pasteClipboardButton"
+        pastePillButton.accessibilityLabel = "Coller le presse-papiers"
+        pastePillButton.addTarget(self, action: #selector(handlePasteTap), for: .touchUpInside)
+        centerContainer.addSubview(pastePillButton)
 
         micButton.translatesAutoresizingMaskIntoConstraints = false
         micButton.layer.cornerRadius = 21
@@ -236,6 +258,10 @@ final class NativeKeyboardTopBarView: UIView {
             insertPillButton.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
             insertPillButton.heightAnchor.constraint(equalToConstant: 36),
 
+            pastePillButton.centerXAnchor.constraint(equalTo: centerContainer.centerXAnchor),
+            pastePillButton.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
+            pastePillButton.heightAnchor.constraint(equalToConstant: 32),
+
             micButton.widthAnchor.constraint(equalToConstant: 42),
             micButton.heightAnchor.constraint(equalToConstant: 42),
 
@@ -332,6 +358,20 @@ final class NativeKeyboardTopBarView: UIView {
         refreshCenterContent()
     }
 
+    func setClipboardAvailable(_ available: Bool) {
+        guard currentClipboardAvailable != available else { return }
+        currentClipboardAvailable = available
+        refreshCenterContent()
+    }
+
+    func setOneHandedMode(_ mode: KeyboardOneHandedMode) {
+        guard currentOneHandedMode != mode else { return }
+        currentOneHandedMode = mode
+        if isStyleMenuOpen {
+            rebuildStyleMenu()
+        }
+    }
+
     func setSuggestions(_ suggestions: [KeyboardSuggestion]) {
         guard currentSuggestions != suggestions else { return }
         currentSuggestions = suggestions
@@ -363,25 +403,35 @@ final class NativeKeyboardTopBarView: UIView {
             statusLabel.isHidden = false
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
+            pastePillButton.isHidden = true
         } else if !currentSuggestions.isEmpty {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = false
             insertPillButton.isHidden = true
+            pastePillButton.isHidden = true
         } else if let text = currentAvailableText, !text.isEmpty {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = true
             insertPillButton.setTitle("  \(text)  ", for: .normal)
             insertPillButton.isHidden = false
+            pastePillButton.isHidden = true
         } else if !currentHasFullAccess {
             statusLabel.text = "Active « Accès complet » dans Réglages"
             statusLabel.textColor = .systemOrange
             statusLabel.isHidden = false
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
+            pastePillButton.isHidden = true
+        } else if currentClipboardAvailable {
+            statusLabel.isHidden = true
+            suggestionsStack.isHidden = true
+            insertPillButton.isHidden = true
+            pastePillButton.isHidden = false
         } else {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
+            pastePillButton.isHidden = true
         }
     }
 
@@ -410,14 +460,28 @@ final class NativeKeyboardTopBarView: UIView {
 
             let btn = UIButton(type: .system)
             btn.tag = index
-            btn.setTitle(suggestion.displayTitle, for: .normal)
-            btn.setTitleColor(fg, for: .normal)
-            let weight: UIFont.Weight = suggestion.isAutoCorrection ? .semibold : (isBold ? .semibold : .regular)
-            btn.titleLabel?.font = .systemFont(ofSize: 16, weight: weight)
-            btn.titleLabel?.lineBreakMode = .byTruncatingTail
-            btn.titleLabel?.adjustsFontSizeToFitWidth = true
-            btn.titleLabel?.minimumScaleFactor = 0.75
-            btn.backgroundColor = suggestion.isAutoCorrection ? activePillBg : .clear
+            if let symbolName = suggestion.sfSymbolName {
+                var cfg = UIButton.Configuration.plain()
+                cfg.title = suggestion.displayTitle
+                cfg.image = UIImage(
+                    systemName: symbolName,
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+                )
+                cfg.imagePadding = 5
+                cfg.baseForegroundColor = fg
+                cfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
+                btn.configuration = cfg
+                btn.titleLabel?.lineBreakMode = .byTruncatingMiddle
+            } else {
+                btn.setTitle(suggestion.displayTitle, for: .normal)
+                btn.setTitleColor(fg, for: .normal)
+                let weight: UIFont.Weight = suggestion.isAutoCorrection ? .semibold : (isBold ? .semibold : .regular)
+                btn.titleLabel?.font = .systemFont(ofSize: 16, weight: weight)
+                btn.titleLabel?.lineBreakMode = .byTruncatingTail
+                btn.titleLabel?.adjustsFontSizeToFitWidth = true
+                btn.titleLabel?.minimumScaleFactor = 0.75
+            }
+            btn.backgroundColor = (suggestion.isAutoCorrection || suggestion.isAutofill) ? activePillBg : .clear
             btn.layer.cornerRadius = 8
             btn.layer.cornerCurve = .continuous
             btn.translatesAutoresizingMaskIntoConstraints = false
@@ -425,7 +489,7 @@ final class NativeKeyboardTopBarView: UIView {
             btn.addTarget(self, action: #selector(handleSuggestionButtonTap(_:)), for: .touchUpInside)
             btn.accessibilityIdentifier = suggestion.isKeepOriginal
                 ? "keepOriginalSuggestion"
-                : (suggestion.isAutoCorrection ? "autoCorrectSuggestion" : "suggestion_\(index)")
+                : (suggestion.isAutoCorrection ? "autoCorrectSuggestion" : (suggestion.isAutofill ? "autofillSuggestion_\(index)" : "suggestion_\(index)"))
             suggestionsStack.addArrangedSubview(btn)
             slotButtons.append(btn)
         }
@@ -507,20 +571,63 @@ final class NativeKeyboardTopBarView: UIView {
             let isSelected = (style == currentStyle)
             let btn = UIButton(type: .system)
             btn.tag = idx
-            btn.setTitle(style.displayName, for: .normal)
-            btn.titleLabel?.font = .systemFont(ofSize: 13.5, weight: isSelected ? .semibold : .medium)
+            var btnCfg = UIButton.Configuration.plain()
+            btnCfg.title = style.displayName
+            btnCfg.baseForegroundColor = isSelected ? selectedFg : fg
+            btnCfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 7, bottom: 0, trailing: 7)
+            btn.configuration = btnCfg
+            btn.titleLabel?.font = .systemFont(ofSize: 13, weight: isSelected ? .semibold : .medium)
             btn.titleLabel?.adjustsFontSizeToFitWidth = true
-            btn.titleLabel?.minimumScaleFactor = 0.78
-            btn.setTitleColor(isSelected ? selectedFg : fg, for: .normal)
+            btn.titleLabel?.minimumScaleFactor = 0.75
             btn.backgroundColor = isSelected ? selectedBg : bg
             btn.layer.cornerRadius = 15
             btn.layer.cornerCurve = .continuous
-            btn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
             btn.translatesAutoresizingMaskIntoConstraints = false
             btn.heightAnchor.constraint(equalToConstant: 32).isActive = true
             btn.addTarget(self, action: #selector(handleStyleButtonTap(_:)), for: .touchUpInside)
             styleMenuStack.addArrangedSubview(btn)
         }
+
+        // K6.9: Quick Emoji panel button
+        let emojiBtn = UIButton(type: .system)
+        emojiBtn.setImage(
+            UIImage(systemName: "face.smiling", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)),
+            for: .normal
+        )
+        emojiBtn.tintColor = fg
+        emojiBtn.backgroundColor = bg
+        emojiBtn.layer.cornerRadius = 15
+        emojiBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            emojiBtn.widthAnchor.constraint(equalToConstant: 30),
+            emojiBtn.heightAnchor.constraint(equalToConstant: 30),
+        ])
+        emojiBtn.accessibilityLabel = "Panneau emoji"
+        emojiBtn.addTarget(self, action: #selector(handleEmojiFromMenu), for: .touchUpInside)
+        styleMenuStack.addArrangedSubview(emojiBtn)
+
+        // K6.8: One-handed mode cycle button (full -> right -> left -> full)
+        let oneHandIcon: String = switch currentOneHandedMode {
+        case .full: "rectangle.compress.vertical"
+        case .left: "arrow.right.to.line"
+        case .right: "arrow.left.to.line"
+        }
+        let oneHandBtn = UIButton(type: .system)
+        oneHandBtn.setImage(
+            UIImage(systemName: oneHandIcon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
+            for: .normal
+        )
+        oneHandBtn.tintColor = currentOneHandedMode == .full ? fg : selectedFg
+        oneHandBtn.backgroundColor = currentOneHandedMode == .full ? bg : selectedBg
+        oneHandBtn.layer.cornerRadius = 15
+        oneHandBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            oneHandBtn.widthAnchor.constraint(equalToConstant: 30),
+            oneHandBtn.heightAnchor.constraint(equalToConstant: 30),
+        ])
+        oneHandBtn.accessibilityLabel = "Mode une main"
+        oneHandBtn.addTarget(self, action: #selector(handleOneHandedFromMenu), for: .touchUpInside)
+        styleMenuStack.addArrangedSubview(oneHandBtn)
 
         // Quick Voice-Only / Typing-Keyboard toggle right beside the tones
         let padBtn = UIButton(type: .system)
@@ -580,6 +687,11 @@ final class NativeKeyboardTopBarView: UIView {
         transcribingLabel.textColor = .secondaryLabel
         insertPillButton.backgroundColor = keyCapBg
         insertPillButton.setTitleColor(fg, for: .normal)
+        pastePillButton.backgroundColor = keyCapBg
+        if var pasteCfg = pastePillButton.configuration {
+            pasteCfg.baseForegroundColor = fg
+            pastePillButton.configuration = pasteCfg
+        }
 
         if !currentSuggestions.isEmpty { rebuildSuggestions() }
         if !currentAccents.isEmpty { rebuildAccents() }
@@ -615,6 +727,22 @@ final class NativeKeyboardTopBarView: UIView {
         isStyleMenuOpen = false
         refreshVisibility()
         onToggleTypingMode?()
+    }
+
+    @objc private func handleEmojiFromMenu() {
+        isStyleMenuOpen = false
+        refreshVisibility()
+        onEmojiTap?()
+    }
+
+    @objc private func handleOneHandedFromMenu() {
+        isStyleMenuOpen = false
+        refreshVisibility()
+        onCycleOneHandedMode?()
+    }
+
+    @objc private func handlePasteTap() {
+        onPasteTap?()
     }
 
     @objc private func handleCloseStyleMenuTap() {

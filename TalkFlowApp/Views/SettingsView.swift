@@ -25,6 +25,7 @@ struct SettingsView: View {
                 snippetsSection
                 behaviorSection
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Réglages")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -57,6 +58,29 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
 
             Toggle("Vibrations du clavier", isOn: $viewModel.settings.keyboardHapticsEnabled)
+
+            Picker("Mode une main", selection: $viewModel.settings.keyboardOneHandedMode) {
+                ForEach(KeyboardOneHandedMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Toggle("Espace insécable avant ? ! : ; (FR)", isOn: $viewModel.settings.frenchSpaceBeforePunctuation)
+
+            NavigationLink {
+                MyInfoSettingsView(viewModel: viewModel)
+            } label: {
+                HStack {
+                    Label("Mes infos (AutoFill clavier)", systemImage: "person.text.rectangle")
+                    Spacer()
+                    if !viewModel.userProfile.isEmpty {
+                        Text("Configuré")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Session micro (façon Flow)")
@@ -424,12 +448,23 @@ struct SettingsView: View {
     private func addWord() {
         viewModel.addDictionaryWord(newWordDraft)
         newWordDraft = ""
+        dismissKeyboard()
     }
 
     private func addSnippet() {
         viewModel.addSnippet(trigger: newSnippetTrigger, expansion: newSnippetExpansion)
         newSnippetTrigger = ""
         newSnippetExpansion = ""
+        dismissKeyboard()
+    }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
     }
 
     private func saveKey() {

@@ -65,6 +65,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public var autoCopyToClipboard: Bool
     public var autoInsertFromKeyboard: Bool
     public var keyboardHapticsEnabled: Bool
+    public var frenchSpaceBeforePunctuation: Bool
+    public var keyboardOneHandedMode: KeyboardOneHandedMode
     public var backgroundSessionDuration: BackgroundSessionDuration
     public var maxRecordingSeconds: Int
 
@@ -79,6 +81,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         autoCopyToClipboard: Bool = true,
         autoInsertFromKeyboard: Bool = true,
         keyboardHapticsEnabled: Bool = true,
+        frenchSpaceBeforePunctuation: Bool = false,
+        keyboardOneHandedMode: KeyboardOneHandedMode = .full,
         backgroundSessionDuration: BackgroundSessionDuration = .closeImmediately,
         maxRecordingSeconds: Int = TranscriptionSettings.defaultMaxRecordingSeconds
     ) {
@@ -92,6 +96,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.autoCopyToClipboard = autoCopyToClipboard
         self.autoInsertFromKeyboard = autoInsertFromKeyboard
         self.keyboardHapticsEnabled = keyboardHapticsEnabled
+        self.frenchSpaceBeforePunctuation = frenchSpaceBeforePunctuation
+        self.keyboardOneHandedMode = keyboardOneHandedMode
         self.backgroundSessionDuration = backgroundSessionDuration
         self.maxRecordingSeconds = maxRecordingSeconds
     }
@@ -107,6 +113,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         case autoCopyToClipboard
         case autoInsertFromKeyboard
         case keyboardHapticsEnabled
+        case frenchSpaceBeforePunctuation
+        case keyboardOneHandedMode
         case backgroundSessionDuration
         case maxRecordingSeconds
     }
@@ -123,6 +131,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.autoCopyToClipboard = try container.decodeIfPresent(Bool.self, forKey: .autoCopyToClipboard) ?? true
         self.autoInsertFromKeyboard = try container.decodeIfPresent(Bool.self, forKey: .autoInsertFromKeyboard) ?? true
         self.keyboardHapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .keyboardHapticsEnabled) ?? true
+        self.frenchSpaceBeforePunctuation = try container.decodeIfPresent(Bool.self, forKey: .frenchSpaceBeforePunctuation) ?? false
+        self.keyboardOneHandedMode = (try? container.decodeIfPresent(KeyboardOneHandedMode.self, forKey: .keyboardOneHandedMode)) ?? .full
         self.backgroundSessionDuration = try container.decodeIfPresent(BackgroundSessionDuration.self, forKey: .backgroundSessionDuration) ?? .closeImmediately
         self.maxRecordingSeconds = try container.decodeIfPresent(Int.self, forKey: .maxRecordingSeconds) ?? Self.defaultMaxRecordingSeconds
     }
