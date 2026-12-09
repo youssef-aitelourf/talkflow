@@ -121,6 +121,8 @@ private final class KeyboardDictationSession {
     var activeConfig: SharedKeyboardTranscriptionConfig?
     var activeStyle: DictationStyle = .natural
     var disappearGraceTask: Task<Void, Never>?
+    var activeTranscriptionTask: Task<Void, Never>?
+    weak var activeController: KeyboardViewController?
     var isVisible: Bool = false
 
     private init() {}
@@ -155,7 +157,6 @@ final class KeyboardViewController: UIInputViewController {
     private let textCheckerBacking = UITextCheckerBacking()
     private let correctionEngine = BilingualCorrectionEngine()
     private let vocabularyStore = KeyboardVocabularyStore()
-    private let clipboardTracker = ClipboardOfferTracker()
     private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
     private let selectionGenerator = UISelectionFeedbackGenerator()
     private var lastTrackpadHapticTime: CFTimeInterval = 0
@@ -164,7 +165,7 @@ final class KeyboardViewController: UIInputViewController {
     private var dictationSession: KeyboardDictationSession { KeyboardDictationSession.shared }
     private var cachedConfig: SharedKeyboardTranscriptionConfig?
     private var hasRemoteFlowSession = false
-    private static let maxKeyboardRecordingSeconds = 180 // 3 min (~5.7 MB PCM, safe under Jetsam & 10 MB API cap)
+    private static let maxKeyboardRecordingSeconds = 240 // 4 min (~7.6 MB PCM, safely under 10 MB inline API cap)
 
     // Native iPhone UILexicon (Contacts + Text Replacements) + TalkFlow personal dictionary + learned words
     private var lexiconReplacements: [String: String] = [:]
@@ -243,8 +244,6 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.onAccentReplaceTap = { [weak self] accent in self?.handleAccentReplaceTap(accent) }
         topBarView.onCloseAccents = { [weak self] in self?.setActiveAccents([]) }
         topBarView.onInsertAvailableText = { [weak self] text in self?.insertDictatedText(text) }
-        topBarView.onPasteTap = { [weak self] in self?.handlePasteTap() }
-        topBarView.onDismissPasteTap = { [weak self] in self?.handleDismissPasteTap() }
         topBarView.onCycleOneHandedMode = { [weak self] in self?.cycleOneHandedMode() }
         topBarView.onTogglePrivateMode = { [weak self] in self?.togglePrivateMode() }
         contentContainerView.addSubview(topBarView)
@@ -318,6 +317,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         dictationSession.disappearGraceTask?.cancel()
         dictationSession.disappearGraceTask = nil
+        dictationSession.activeController = self
         dictationSession.isVisible = true
 
         reassertKeyboardHeight()
@@ -327,7 +327,7 @@ final class KeyboardViewController: UIInputViewController {
         loadSupplementaryLexiconIfNeeded()
         impactGenerator.prepare()
 
-        // Restore live dictation state seamlessly after screen rotation
+        // Restore live dictation / in-flight transcribing state seamlessly after screen rotation!
         dictationMode = dictationSession.dictationMode
         recordingSeconds = dictationSession.recordingSeconds
         if dictationSession.usingWebAudioCapture, let liveCapture = dictationSession.webAudioCapture {
@@ -342,7 +342,6 @@ final class KeyboardViewController: UIInputViewController {
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = false
         lastSelectionContextBeforeInput = textDocumentProxy.documentContextBeforeInput
-        clipboardTracker.beginNewFieldSession()
         refreshFieldTraitsAndSync(forceAutoCapReset: true)
 
         if hasFullAccess {
@@ -351,7 +350,6 @@ final class KeyboardViewController: UIInputViewController {
             probeHostConfigAndSession()
         }
 
-        refreshClipboardBannerState()
         refreshAvailableText(autoInsertIfFreshFromAppGroup: true)
         scheduleSuggestionUpdate(delayMs: 50)
     }
@@ -371,8 +369,6 @@ final class KeyboardViewController: UIInputViewController {
         if hasFullAccess {
             userProfile = bridge.readUserProfile()
         }
-        clipboardTracker.beginNewFieldSession()
-        refreshClipboardBannerState()
         refreshFieldTraitsAndSync(forceAutoCapReset: false)
     }
 
@@ -395,7 +391,10 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         vocabularyStore.flush()
-        dictationSession.isVisible = false
+        if dictationSession.activeController === self {
+            dictationSession.activeController = nil
+            dictationSession.isVisible = false
+        }
         stopBackspaceRepeat()
         stopRecordingTimer()
         suggestionTask?.cancel()
@@ -426,41 +425,20 @@ final class KeyboardViewController: UIInputViewController {
                 session.webAudioCapture = nil
 
                 if hadSpeech, pcm.count >= 3200, let config, config.isUsable {
-                    session.dictationMode = .transcribing
                     let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
-                    do {
-                        let text = try await client.transcribe(
-                            audioData: wavData,
-                            audioFormat: "wav",
-                            provider: config.provider,
-                            model: config.model,
-                            apiKey: config.apiKey,
-                            systemPrompt: config.effectiveSystemPrompt(for: style)
-                        )
-                        let record = TranscriptionRecord(
-                            text: text,
-                            durationSeconds: TimeInterval(elapsed),
-                            provider: config.provider,
-                            model: config.model,
-                            style: style
-                        )
-                        bridge.appendKeyboardHistoryRecord(record)
-                        bridge.publish(
-                            SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
-                        )
-                    } catch {
-                        pendingStore.save(
-                            audioData: wavData,
-                            durationSeconds: TimeInterval(elapsed),
-                            style: style,
-                            audioFormat: "wav",
-                            lastError: error.localizedDescription,
-                            sourceWasKeyboard: true
-                        )
-                    }
+                    Self.runCrashProofSessionTranscription(
+                        wavData: wavData,
+                        durationSeconds: TimeInterval(elapsed),
+                        config: config,
+                        style: style,
+                        bridge: bridge,
+                        pendingStore: pendingStore,
+                        client: client
+                    )
+                } else {
+                    session.dictationMode = .idle
+                    session.recordingSeconds = 0
                 }
-                session.dictationMode = .idle
-                session.recordingSeconds = 0
             }
         }
     }
@@ -509,8 +487,6 @@ final class KeyboardViewController: UIInputViewController {
         lastSelectionContextBeforeInput = actualContext
         if contextChanged {
             hasManualShiftOverride = false
-            clipboardTracker.beginNewFieldSession()
-            refreshClipboardBannerState()
         }
         currentWordTouchPoints.removeAll(keepingCapacity: true)
         lastAutoCorrection = nil
@@ -774,54 +750,6 @@ final class KeyboardViewController: UIInputViewController {
         oneHandedMode = (oneHandedMode == .left) ? .right : .left
         bridge.saveOneHandedMode(oneHandedMode)
         syncViewsState()
-        triggerKeyHaptic(strong: false)
-    }
-
-    /// Checks ONLY `UIPasteboard.general.changeCount` + `hasStrings` via `ClipboardOfferTracker`
-    /// (never reads `.string` automatically, zero iOS paste banner, auto-expires after 2 min).
-    private func refreshClipboardBannerState() {
-        guard hasFullAccess else {
-            topBarView.setClipboardAvailable(false)
-            return
-        }
-        let offer = clipboardTracker.shouldOfferPaste(
-            changeCount: UIPasteboard.general.changeCount,
-            hasStrings: UIPasteboard.general.hasStrings
-        )
-        topBarView.setClipboardAvailable(offer)
-    }
-
-    private func dismissClipboardForTypingSession() {
-        clipboardTracker.hideForCurrentTypingSession()
-        topBarView.setClipboardAvailable(false)
-    }
-
-    private func handleDismissPasteTap() {
-        clipboardTracker.markConsumedOrDismissed(changeCount: UIPasteboard.general.changeCount)
-        topBarView.setClipboardAvailable(false)
-        triggerKeyHaptic(strong: false)
-    }
-
-    private func handlePasteTap() {
-        let changeCount = UIPasteboard.general.changeCount
-        clipboardTracker.markConsumedOrDismissed(changeCount: changeCount)
-        topBarView.setClipboardAvailable(false)
-
-        guard hasFullAccess, let pasted = UIPasteboard.general.string, !pasted.isEmpty else {
-            return
-        }
-        hasManualShiftOverride = false
-        hasTypedInCurrentPresentation = true
-        let before = contextSyncTracker.effectiveContextBeforeInput(proxyContext: textDocumentProxy.documentContextBeforeInput)
-        recordExpectedLocalEdit(contextBefore: before, inserted: pasted)
-        textDocumentProxy.insertText(pasted)
-        lastAutoCorrection = nil
-        lastSmartInsertedSuggestionSpace = false
-        cachedAutoCorrectCheck = nil
-        currentWordTouchPoints.removeAll(keepingCapacity: true)
-        refreshReturnKeyEnabledStateOnly()
-        syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + pasted, respectManualOverride: false)
-        scheduleSuggestionUpdate(delayMs: 50)
         triggerKeyHaptic(strong: false)
     }
 
@@ -1231,20 +1159,24 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         setDictationMode(.transcribing)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard let resp = await self.flowClient.stopAndTranscribe() else {
-                self.setDictationMode(.idle)
-                self.hasRemoteFlowSession = false
-                self.flashStatus("Session expirée")
+        let flowClient = self.flowClient
+        KeyboardDictationSession.shared.activeTranscriptionTask = Task { @MainActor in
+            let resp = await flowClient.stopAndTranscribe()
+            let session = KeyboardDictationSession.shared
+            session.dictationMode = .idle
+            session.recordingSeconds = 0
+            session.activeTranscriptionTask = nil
+            guard let controller = session.activeController else { return }
+            controller.setDictationMode(.idle)
+            guard let resp else {
+                controller.hasRemoteFlowSession = false
+                controller.flashStatus("Session expirée")
                 return
             }
-
-            self.setDictationMode(.idle)
             if resp.ok, let text = resp.text, !text.isEmpty {
-                self.insertDictatedText(text)
+                controller.insertDictatedText(text)
             } else {
-                self.flashStatus(resp.error ?? "Erreur transcription")
+                controller.flashStatus(resp.error ?? "Erreur transcription")
             }
         }
     }
@@ -1285,13 +1217,52 @@ final class KeyboardViewController: UIInputViewController {
 
         setDictationMode(.transcribing)
         let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
-        let style = dictationSession.activeStyle
-        let effectivePrompt = config.effectiveSystemPrompt(for: style)
-        let bridge = self.bridge
-        let pendingStore = self.pendingAudioStore
-        let client = self.transcriptionClient
+        Self.runCrashProofSessionTranscription(
+            wavData: wavData,
+            durationSeconds: durationSeconds,
+            config: config,
+            style: dictationSession.activeStyle,
+            bridge: bridge,
+            pendingStore: pendingAudioStore,
+            client: transcriptionClient
+        )
+    }
 
-        Task { @MainActor [weak self] in
+    /// Process-scoped, rotation-proof and crash-proof transcription pipeline:
+    /// 1. Write-ahead saves the encoded WAV to shared App Group `PendingAudioStore` BEFORE calling the API
+    ///    so even an iOS Jetsam kill or app switch during a 2m50+ inference NEVER loses the recording.
+    /// 2. Runs inside `KeyboardDictationSession.shared` (not tied to a single `KeyboardViewController` instance),
+    ///    so rotating the iPhone mid-inference seamlessly delivers the result to the newly recreated controller!
+    /// 3. Deletes the pending backup on success and persists the transcript atomically to the shared History queue.
+    @MainActor
+    private static func runCrashProofSessionTranscription(
+        wavData: Data,
+        durationSeconds: TimeInterval,
+        config: SharedKeyboardTranscriptionConfig,
+        style: DictationStyle,
+        bridge: SharedTranscriptionBridge,
+        pendingStore: PendingAudioStore,
+        client: TranscriptionClient
+    ) {
+        let session = KeyboardDictationSession.shared
+        session.dictationMode = .transcribing
+        session.activeController?.setDictationMode(.transcribing)
+
+        // Write-ahead persistence BEFORE network upload: guarantees recovery in TalkFlow History if killed mid-flight
+        let writeAheadRecord = pendingStore.save(
+            audioData: wavData,
+            durationSeconds: durationSeconds,
+            style: style,
+            audioFormat: "wav",
+            lastError: "Transcription interrompue — appuie sur Réessayer",
+            sourceWasKeyboard: true
+        )
+        let effectivePrompt = config.effectiveSystemPrompt(for: style)
+
+        session.activeTranscriptionTask = Task { @MainActor in
+            defer {
+                KeyboardDictationSession.shared.activeTranscriptionTask = nil
+            }
             do {
                 let text = try await client.transcribe(
                     audioData: wavData,
@@ -1302,7 +1273,12 @@ final class KeyboardViewController: UIInputViewController {
                     systemPrompt: effectivePrompt
                 )
 
-                // Always persist into shared History & Bridge so nothing is ever lost (even across rotation/dismissal)
+                // Transcription succeeded -> remove the write-ahead backup WAV
+                if let savedID = writeAheadRecord?.id {
+                    pendingStore.delete(id: savedID)
+                }
+
+                // Always persist atomically into shared History & Bridge so nothing is ever lost
                 let record = TranscriptionRecord(
                     text: text,
                     durationSeconds: durationSeconds,
@@ -1314,28 +1290,34 @@ final class KeyboardViewController: UIInputViewController {
                 let payload = SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
                 bridge.publish(payload)
 
-                KeyboardDictationSession.shared.dictationMode = .idle
-                KeyboardDictationSession.shared.recordingSeconds = 0
+                let activeSession = KeyboardDictationSession.shared
+                activeSession.dictationMode = .idle
+                activeSession.recordingSeconds = 0
 
-                if let self, KeyboardDictationSession.shared.isVisible {
-                    self.setDictationMode(.idle)
-                    self.insertDictatedText(text, markBridgeID: payload.id)
+                if let controller = activeSession.activeController, activeSession.isVisible {
+                    controller.setDictationMode(.idle)
+                    controller.insertDictatedText(text, markBridgeID: payload.id)
                 }
             } catch {
-                // Save failed audio to PendingAudioStore so the user can retry it in TalkFlow's History tab!
-                pendingStore.save(
-                    audioData: wavData,
-                    durationSeconds: durationSeconds,
-                    style: style,
-                    audioFormat: "wav",
-                    lastError: error.localizedDescription,
-                    sourceWasKeyboard: true
-                )
-                KeyboardDictationSession.shared.dictationMode = .idle
-                KeyboardDictationSession.shared.recordingSeconds = 0
-                if let self {
-                    self.setDictationMode(.idle)
-                    self.flashStatus("Audio sauvé (Réessayer dans TalkFlow)")
+                // Keep the write-ahead WAV on disk and record the exact failure reason for 1-tap retry in TalkFlow History
+                if let savedID = writeAheadRecord?.id {
+                    pendingStore.updateError(id: savedID, message: error.localizedDescription)
+                } else {
+                    pendingStore.save(
+                        audioData: wavData,
+                        durationSeconds: durationSeconds,
+                        style: style,
+                        audioFormat: "wav",
+                        lastError: error.localizedDescription,
+                        sourceWasKeyboard: true
+                    )
+                }
+                let activeSession = KeyboardDictationSession.shared
+                activeSession.dictationMode = .idle
+                activeSession.recordingSeconds = 0
+                if let controller = activeSession.activeController {
+                    controller.setDictationMode(.idle)
+                    controller.flashStatus("Audio sauvé (Réessayer dans TalkFlow)")
                 }
             }
         }
@@ -1586,14 +1568,7 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 self.cachedAutoCorrectCheck = nil
             }
-            // K6.6: When field is empty and clipboard has text (Full Access), prefer showing "Coller" pill over generic starters
-            let isEmptyField = (context ?? "").isEmpty
-            if isEmptyField && self.hasFullAccess && UIPasteboard.general.hasStrings && traits.textContentType == .none {
-                self.topBarView.setClipboardAvailable(true)
-                self.topBarView.setSuggestions([])
-            } else {
-                self.topBarView.setSuggestions(result.bar)
-            }
+            self.topBarView.setSuggestions(result.bar)
             self.updateHitTargetBias(contextOverride: context)
         }
     }
@@ -1794,7 +1769,6 @@ final class KeyboardViewController: UIInputViewController {
 
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = true
-        dismissClipboardForTypingSession()
         currentWordTouchPoints.removeAll(keepingCapacity: true)
         cachedAutoCorrectCheck = nil
         lastAutoCorrection = nil
@@ -1810,7 +1784,6 @@ final class KeyboardViewController: UIInputViewController {
     /// Inserts a literal string (TLD `.com`, `@`, `#`, `/`, or numeric digit) without smart typography rewriting (K6.1).
     private func handleLiteralStringInsert(_ text: String) {
         topBarView.closeStyleMenuIfOpen()
-        dismissClipboardForTypingSession()
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
@@ -1832,7 +1805,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleCharacterTap(_ char: String, touchPoint: KeyboardTouchPoint? = nil) {
         topBarView.closeStyleMenuIfOpen()
-        dismissClipboardForTypingSession()
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
@@ -1948,7 +1920,6 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleSpaceTap() {
-        dismissClipboardForTypingSession()
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
@@ -2129,7 +2100,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleReturnTap() {
         guard isReturnKeyEnabled else { return }
-        dismissClipboardForTypingSession()
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {

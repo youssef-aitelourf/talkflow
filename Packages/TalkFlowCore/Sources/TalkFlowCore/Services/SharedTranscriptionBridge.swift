@@ -105,6 +105,8 @@ public final class SharedTranscriptionBridge {
     private static let keyboardHistoryQueueKey = "talkflow.bridge.keyboardHistoryQueue.v1"
     private static let encryptedConfigFileName = "kb_config.enc"
     private static let encryptedProfileFileName = "kb_profile.enc"
+    private static let keyboardHistoryQueueFileName = "kb_history_queue.json"
+    private static let latestPayloadFileName = "kb_latest_payload.json"
     private static let bridgeKeyFileName = "bridge.key"
     private static let bridgeAuthTokenFileName = "flow_bridge.tok"
 
@@ -125,32 +127,55 @@ public final class SharedTranscriptionBridge {
         }
     }
 
-    /// Testing initializer with an explicit UserDefaults suite.
-    public init(defaults: UserDefaults, appGroupID: String? = "group.talkflow.test") {
+    /// Testing initializer with an explicit UserDefaults suite and optional container directory.
+    public init(defaults: UserDefaults, appGroupID: String? = "group.talkflow.test", containerDir: URL? = nil) {
         self.appGroupID = appGroupID
         self.defaults = defaults
-        self.secureContainerDir = nil
+        self.secureContainerDir = containerDir
     }
 
     public var isAppGroupAvailable: Bool {
-        defaults != nil
+        defaults != nil || secureContainerDir != nil
     }
 
     public func publish(_ payload: SharedDictationPayload) {
-        guard let defaults, let data = try? JSONEncoder().encode(payload) else {
+        guard let data = try? JSONEncoder().encode(payload) else {
             return
         }
-        defaults.set(data, forKey: Self.latestPayloadKey)
+        // Write atomically to the shared App Group container first (instant cross-process visibility, zero cfprefsd lag)
+        if let dir = ensureSecureContainerDir() {
+            let fileURL = dir.appendingPathComponent(Self.latestPayloadFileName)
+            try? data.write(to: fileURL, options: Self.secureWriteOptions)
+            Self.excludeFromBackup(fileURL)
+        }
+        defaults?.set(data, forKey: Self.latestPayloadKey)
     }
 
     public func readLatestPayload() -> SharedDictationPayload? {
-        guard let defaults,
-              let data = defaults.data(forKey: Self.latestPayloadKey),
-              let payload = try? JSONDecoder().decode(SharedDictationPayload.self, from: data)
-        else {
+        var filePayload: SharedDictationPayload?
+        if let dir = secureContainerDir {
+            let fileURL = dir.appendingPathComponent(Self.latestPayloadFileName)
+            if let data = try? Data(contentsOf: fileURL),
+               let decoded = try? JSONDecoder().decode(SharedDictationPayload.self, from: data) {
+                filePayload = decoded
+            }
+        }
+        var defaultsPayload: SharedDictationPayload?
+        if let defaults,
+           let data = defaults.data(forKey: Self.latestPayloadKey),
+           let decoded = try? JSONDecoder().decode(SharedDictationPayload.self, from: data) {
+            defaultsPayload = decoded
+        }
+        switch (filePayload, defaultsPayload) {
+        case let (f?, d?):
+            return f.createdAt >= d.createdAt ? f : d
+        case let (f?, nil):
+            return f
+        case let (nil, d?):
+            return d
+        case (nil, nil):
             return nil
         }
-        return payload
     }
 
     public func readPendingPayload(maxAgeSeconds: TimeInterval = 180, now: Date = Date()) -> SharedDictationPayload? {
@@ -384,36 +409,60 @@ public final class SharedTranscriptionBridge {
     }
 
     /// Queues a dictation completed inside the keyboard extension so the host app imports it into History & Stats.
+    /// Writes atomically to a file in the shared App Group container (with `UserDefaults` fallback) so records
+    /// survive immediate keyboard extension termination and are visible instantaneously to the host app.
     public func appendKeyboardHistoryRecord(_ record: TranscriptionRecord) {
-        guard let defaults else { return }
         var queue = readKeyboardHistoryQueue()
-        queue.append(record)
-        if queue.count > 50 {
-            queue.removeFirst(queue.count - 50)
+        if !queue.contains(where: { $0.id == record.id }) {
+            queue.append(record)
         }
-        if let data = try? JSONEncoder().encode(queue) {
-            defaults.set(data, forKey: Self.keyboardHistoryQueueKey)
+        if queue.count > 100 {
+            queue.removeFirst(queue.count - 100)
+        }
+        guard let data = try? JSONEncoder().encode(queue) else { return }
+        if let dir = ensureSecureContainerDir() {
+            let fileURL = dir.appendingPathComponent(Self.keyboardHistoryQueueFileName)
+            try? data.write(to: fileURL, options: Self.secureWriteOptions)
+            Self.excludeFromBackup(fileURL)
+            defaults?.removeObject(forKey: Self.keyboardHistoryQueueKey)
+        } else {
+            defaults?.set(data, forKey: Self.keyboardHistoryQueueKey)
         }
     }
 
-    /// Drains all keyboard-originated dictation records so the host app can merge them into `TranscriptionHistoryStore`.
+    /// Drains all keyboard-originated dictation records (both atomic file and legacy `UserDefaults` queue)
+    /// so the host app can merge them reliably into `TranscriptionHistoryStore`.
     public func drainKeyboardHistoryRecords() -> [TranscriptionRecord] {
-        guard let defaults else { return [] }
         let records = readKeyboardHistoryQueue()
-        if !records.isEmpty {
-            defaults.removeObject(forKey: Self.keyboardHistoryQueueKey)
+        if let dir = secureContainerDir {
+            let fileURL = dir.appendingPathComponent(Self.keyboardHistoryQueueFileName)
+            try? FileManager.default.removeItem(at: fileURL)
         }
+        defaults?.removeObject(forKey: Self.keyboardHistoryQueueKey)
         return records
     }
 
     private func readKeyboardHistoryQueue() -> [TranscriptionRecord] {
-        guard let defaults,
-              let data = defaults.data(forKey: Self.keyboardHistoryQueueKey),
-              let decoded = try? JSONDecoder().decode([TranscriptionRecord].self, from: data)
-        else {
-            return []
+        var merged: [TranscriptionRecord] = []
+        var seen = Set<UUID>()
+
+        if let dir = secureContainerDir {
+            let fileURL = dir.appendingPathComponent(Self.keyboardHistoryQueueFileName)
+            if let data = try? Data(contentsOf: fileURL),
+               let decoded = try? JSONDecoder().decode([TranscriptionRecord].self, from: data) {
+                for rec in decoded where seen.insert(rec.id).inserted {
+                    merged.append(rec)
+                }
+            }
         }
-        return decoded
+        if let defaults,
+           let data = defaults.data(forKey: Self.keyboardHistoryQueueKey),
+           let decoded = try? JSONDecoder().decode([TranscriptionRecord].self, from: data) {
+            for rec in decoded where seen.insert(rec.id).inserted {
+                merged.append(rec)
+            }
+        }
+        return merged.sorted { $0.createdAt < $1.createdAt }
     }
 
     public static func discoverAppGroupID(bundle: Bundle = .main) -> String? {

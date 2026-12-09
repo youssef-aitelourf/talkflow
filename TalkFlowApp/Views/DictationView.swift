@@ -39,9 +39,18 @@ struct DictationView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
+                        viewModel.syncKeyboardHistory()
                         viewModel.showHistorySheet = true
                     } label: {
-                        Image(systemName: "clock.arrow.circlepath")
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "clock.arrow.circlepath")
+                            if !viewModel.pendingAudios.isEmpty {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
                     }
                     .accessibilityLabel("Historique")
                 }
