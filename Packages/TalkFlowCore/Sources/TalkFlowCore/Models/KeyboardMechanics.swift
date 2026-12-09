@@ -69,29 +69,89 @@ public enum KeyboardReturnKeyStyle: Equatable, Sendable {
     case emergencyCall
     case `continue`
 
-    /// Localized French label for the Return key, or `nil` to display the standard `return` icon.
-    public var localizedTitle: String? {
+    /// Localized FR or EN label for the Return key, or `nil` for `.default` icon (K6.2).
+    public func localizedTitle(locale: Locale = .current) -> String? {
+        let isEnglish = locale.language.languageCode?.identifier.lowercased() == "en"
         switch self {
         case .default: return nil
-        case .go: return "Aller"
-        case .google, .search, .yahoo: return "Rechercher"
-        case .join: return "Rejoindre"
-        case .next: return "Suivant"
-        case .route: return "Itinéraire"
-        case .send: return "Envoyer"
-        case .done: return "OK"
-        case .emergencyCall: return "Urgence"
-        case .continue: return "Continuer"
+        case .go: return isEnglish ? "Go" : "Aller"
+        case .google, .search, .yahoo: return isEnglish ? "Search" : "Rechercher"
+        case .join: return isEnglish ? "Join" : "Rejoindre"
+        case .next: return isEnglish ? "Next" : "Suivant"
+        case .route: return isEnglish ? "Route" : "Itinéraire"
+        case .send: return isEnglish ? "Send" : "Envoyer"
+        case .done: return isEnglish ? "Done" : "OK"
+        case .emergencyCall: return isEnglish ? "SOS" : "Urgence"
+        case .continue: return isEnglish ? "Continue" : "Continuer"
         }
     }
 
-    /// True when iOS renders the Return key as a prominent blue action button (when enabled).
+    /// Backwards-compatible French default label.
+    public var localizedTitle: String? {
+        localizedTitle(locale: Locale(identifier: "fr_FR"))
+    }
+
+    /// True when iOS renders the Return key as a prominent blue action button (everything except `.default`, K6.2).
     public var isProminentAction: Bool {
+        self != .default
+    }
+}
+
+/// High-level field context derived from `UITextInputTraits.keyboardType` (K6.1).
+public enum KeyboardFieldContext: Equatable, Sendable {
+    case standard
+    case url
+    case webSearch
+    case emailAddress
+    case twitter
+    case numberPad
+    case decimalPad
+    case numbersAndPunctuation
+
+    public var isNumericPad: Bool {
+        self == .numberPad || self == .decimalPad
+    }
+
+    /// Whether the letters bottom row includes a wide Space bar (false in `.url`, K6.1).
+    public var showsSpaceBar: Bool {
+        self != .url && !isNumericPad
+    }
+
+    /// Whether the keyboard should initially open directly on the numbers page (`.numbersAndPunctuation`, K6.1).
+    public var startsOnNumbersPage: Bool {
+        self == .numbersAndPunctuation
+    }
+
+    /// Whether `.` supports TLD long-press callout (`.com`, `.fr`, `.org`, `.net`, `.io`, `.eu`, `.edu`, K6.1).
+    public var supportsTLDLongPress: Bool {
+        self == .url || self == .webSearch || self == .emailAddress
+    }
+
+    /// Extra quick-access string keys placed on the bottom row beside Space/Return (K6.1).
+    public var bottomRowAccessoryKeys: [String] {
         switch self {
-        case .go, .google, .join, .route, .search, .send, .yahoo, .done, .continue:
-            return true
-        case .default, .next, .emergencyCall:
-            return false
+        case .url: return ["/", "."]
+        case .webSearch: return ["."]
+        case .emailAddress: return ["@", "."]
+        case .twitter: return ["@", "#"]
+        case .standard, .numberPad, .decimalPad, .numbersAndPunctuation: return []
+        }
+    }
+}
+
+/// One-handed keyboard alignment mode (K6.8).
+public enum KeyboardOneHandedMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case full
+    case left
+    case right
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .full: return "Plein"
+        case .left: return "Gauche"
+        case .right: return "Droite"
         }
     }
 }
@@ -100,28 +160,38 @@ public enum KeyboardInputProfile: Equatable, Sendable {
     case standard
     case email
     case url
+    case webSearch
     case twitter
     case numberPad
     case decimalPad
     case phonePad
+    case numbersAndPunctuation
+
+    public var fieldContext: KeyboardFieldContext {
+        switch self {
+        case .standard, .phonePad: return .standard
+        case .email: return .emailAddress
+        case .url: return .url
+        case .webSearch: return .webSearch
+        case .twitter: return .twitter
+        case .numberPad: return .numberPad
+        case .decimalPad: return .decimalPad
+        case .numbersAndPunctuation: return .numbersAndPunctuation
+        }
+    }
 
     public var isNumericPad: Bool {
         switch self {
         case .numberPad, .decimalPad, .phonePad:
             return true
-        case .standard, .email, .url, .twitter:
+        case .standard, .email, .url, .webSearch, .twitter, .numbersAndPunctuation:
             return false
         }
     }
 
-    /// Extra quick-access keys placed on the bottom row beside Space for specialized text fields (K2).
+    /// Extra quick-access keys placed on the bottom row beside Space for specialized text fields (K2 / K6.1).
     public var bottomRowAccessoryKeys: [String] {
-        switch self {
-        case .email: return ["@", "."]
-        case .url: return ["/", ".com"]
-        case .twitter: return ["@", "#"]
-        case .standard, .numberPad, .decimalPad, .phonePad: return []
-        }
+        fieldContext.bottomRowAccessoryKeys
     }
 }
 

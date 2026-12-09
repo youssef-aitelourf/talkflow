@@ -37,14 +37,15 @@ struct KeyboardMechanicsTests {
         #expect(KeyboardReturnKeyStyle.go.isProminentAction == true)
         #expect(KeyboardReturnKeyStyle.send.isProminentAction == true)
         #expect(KeyboardReturnKeyStyle.search.isProminentAction == true)
+        #expect(KeyboardReturnKeyStyle.next.isProminentAction == true)
         #expect(KeyboardReturnKeyStyle.default.isProminentAction == false)
-        #expect(KeyboardReturnKeyStyle.next.isProminentAction == false)
     }
 
     @Test("K2: Input profiles provide specialized bottom-row keys and numeric keypad layouts")
     func inputProfilesAndNumericPad() {
         #expect(KeyboardInputProfile.email.bottomRowAccessoryKeys == ["@", "."])
-        #expect(KeyboardInputProfile.url.bottomRowAccessoryKeys == ["/", ".com"])
+        #expect(KeyboardInputProfile.url.bottomRowAccessoryKeys == ["/", "."])
+        #expect(KeyboardInputProfile.webSearch.bottomRowAccessoryKeys == ["."])
         #expect(KeyboardInputProfile.twitter.bottomRowAccessoryKeys == ["@", "#"])
         #expect(KeyboardInputProfile.standard.bottomRowAccessoryKeys.isEmpty)
 
@@ -53,10 +54,13 @@ struct KeyboardMechanicsTests {
         #expect(KeyboardInputProfile.phonePad.isNumericPad == true)
         #expect(KeyboardInputProfile.email.isNumericPad == false)
 
-        let decRows = KeyboardLayoutEngine.numericPadRows(for: .decimalPad)
-        #expect(decRows.count == 4)
-        #expect(decRows[0] == ["1", "2", "3"])
-        #expect(decRows[3] == [",", "0"])
+        let decRowsFR = KeyboardLayoutEngine.numericPadRows(for: .decimalPad, locale: Locale(identifier: "fr_FR"))
+        #expect(decRowsFR.count == 4)
+        #expect(decRowsFR[0] == ["1", "2", "3"])
+        #expect(decRowsFR[3] == [",", "0"])
+
+        let decRowsUS = KeyboardLayoutEngine.numericPadRows(for: .decimalPad, locale: Locale(identifier: "en_US"))
+        #expect(decRowsUS[3] == [".", "0"])
 
         let phoneRows = KeyboardLayoutEngine.numericPadRows(for: .phonePad)
         #expect(phoneRows[3] == ["+", "0"])

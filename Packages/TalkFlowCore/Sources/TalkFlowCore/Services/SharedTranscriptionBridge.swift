@@ -98,9 +98,13 @@ public final class SharedTranscriptionBridge {
     private static let preferredStyleKey = "talkflow.bridge.preferredStyle.v1"
     private static let preferredLayoutKey = "talkflow.bridge.preferredLayout.v1"
     private static let keyboardHapticsKey = "talkflow.bridge.keyboardHaptics.v1"
+    private static let frenchSpacePunctuationKey = "talkflow.bridge.frenchSpacePunctuation.v1"
+    private static let oneHandedModeKey = "talkflow.bridge.oneHandedMode.v1"
     private static let keyboardConfigKey = "talkflow.bridge.keyboardConfig.v1"
+    private static let userProfileKey = "talkflow.bridge.userProfile.v1"
     private static let keyboardHistoryQueueKey = "talkflow.bridge.keyboardHistoryQueue.v1"
     private static let encryptedConfigFileName = "kb_config.enc"
+    private static let encryptedProfileFileName = "kb_profile.enc"
     private static let bridgeKeyFileName = "bridge.key"
     private static let bridgeAuthTokenFileName = "flow_bridge.tok"
 
@@ -197,6 +201,62 @@ public final class SharedTranscriptionBridge {
             return nil
         }
         return defaults.bool(forKey: Self.keyboardHapticsKey)
+    }
+
+    public func saveFrenchSpaceBeforePunctuation(_ enabled: Bool) {
+        defaults?.set(enabled, forKey: Self.frenchSpacePunctuationKey)
+    }
+
+    public func readFrenchSpaceBeforePunctuation() -> Bool {
+        defaults?.bool(forKey: Self.frenchSpacePunctuationKey) ?? false
+    }
+
+    public func saveOneHandedMode(_ mode: KeyboardOneHandedMode) {
+        defaults?.set(mode.rawValue, forKey: Self.oneHandedModeKey)
+    }
+
+    public func readOneHandedMode() -> KeyboardOneHandedMode {
+        guard let raw = defaults?.string(forKey: Self.oneHandedModeKey),
+              let mode = KeyboardOneHandedMode(rawValue: raw) else {
+            return .full
+        }
+        return mode
+    }
+
+    /// Saves personal user AutoFill profile encrypted with AES-GCM inside the App Group SecureBridge container (K6.4).
+    /// Never logged, never transmitted over the network, excluded from iCloud/iTunes backup.
+    public func saveUserProfile(_ profile: UserProfileInfo) {
+        guard let data = try? JSONEncoder().encode(profile) else { return }
+        defaults?.removeObject(forKey: Self.userProfileKey)
+        if let dir = ensureSecureContainerDir(),
+           let key = loadOrCreateBridgeKey(in: dir),
+           let sealed = try? AES.GCM.seal(data, using: key).combined {
+            let fileURL = dir.appendingPathComponent(Self.encryptedProfileFileName)
+            try? sealed.write(to: fileURL, options: Self.secureWriteOptions)
+            Self.excludeFromBackup(fileURL)
+            return
+        }
+        // Fallback for unit-test UserDefaults suites without a filesystem container
+        defaults?.set(data, forKey: Self.userProfileKey)
+    }
+
+    public func readUserProfile() -> UserProfileInfo {
+        if let dir = secureContainerDir {
+            let fileURL = dir.appendingPathComponent(Self.encryptedProfileFileName)
+            if let sealedData = try? Data(contentsOf: fileURL),
+               let key = loadBridgeKey(in: dir),
+               let box = try? AES.GCM.SealedBox(combined: sealedData),
+               let plaintext = try? AES.GCM.open(box, using: key),
+               let profile = try? JSONDecoder().decode(UserProfileInfo.self, from: plaintext) {
+                return profile
+            }
+        }
+        if let defaults,
+           let data = defaults.data(forKey: Self.userProfileKey),
+           let profile = try? JSONDecoder().decode(UserProfileInfo.self, from: data) {
+            return profile
+        }
+        return UserProfileInfo()
     }
 
     public func saveKeyboardConfig(_ config: SharedKeyboardTranscriptionConfig) {

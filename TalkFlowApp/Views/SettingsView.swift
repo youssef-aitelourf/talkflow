@@ -58,6 +58,29 @@ struct SettingsView: View {
 
             Toggle("Vibrations du clavier", isOn: $viewModel.settings.keyboardHapticsEnabled)
 
+            Picker("Mode une main", selection: $viewModel.settings.keyboardOneHandedMode) {
+                ForEach(KeyboardOneHandedMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Toggle("Espace insécable avant ? ! : ; (FR)", isOn: $viewModel.settings.frenchSpaceBeforePunctuation)
+
+            NavigationLink {
+                MyInfoSettingsView(viewModel: viewModel)
+            } label: {
+                HStack {
+                    Label("Mes infos (AutoFill clavier)", systemImage: "person.text.rectangle")
+                    Spacer()
+                    if !viewModel.userProfile.isEmpty {
+                        Text("Configuré")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 Text("Session micro (façon Flow)")
                     .font(.subheadline.weight(.medium))
