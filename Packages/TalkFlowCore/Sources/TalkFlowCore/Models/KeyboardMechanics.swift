@@ -1,0 +1,309 @@
+import Foundation
+
+// MARK: - K3: Configurable Keyboard Interaction Timings
+
+/// Tunable interaction timings for backspace repeat, accent long-press, trackpad, and double-tap (K3).
+/// Defaults are calibrated closer to native iOS feel (less twitchy backspace repeat & word deletion).
+public struct KeyboardTimings: Equatable, Sendable {
+    /// Delay before holding Backspace begins repeating character deletion (~0.50 s on iOS).
+    public var backspaceHoldDelay: TimeInterval
+    /// Interval between repeated single-character deletions (~100 ms on iOS).
+    public var backspaceCharRepeatInterval: TimeInterval
+    /// Number of single-character repeat steps before escalating to whole-word deletion (~1.5–2.0 s total).
+    public var backspaceWordStepThreshold: Int
+    /// Interval between repeated whole-word deletions.
+    public var backspaceWordRepeatInterval: TimeInterval
+    /// Hold duration before displaying the floating accent / symbol callout popup.
+    public var accentLongPressDelay: TimeInterval
+    /// Hold duration on Spacebar before entering trackpad cursor scrubbing mode.
+    public var spaceTrackpadHoldDelay: TimeInterval
+    /// Max interval for Shift double-tap (Caps Lock) and Space double-tap (period insertion).
+    public var doubleTapWindow: TimeInterval
+
+    public init(
+        backspaceHoldDelay: TimeInterval = 0.50,
+        backspaceCharRepeatInterval: TimeInterval = 0.100,
+        backspaceWordStepThreshold: Int = 15,
+        backspaceWordRepeatInterval: TimeInterval = 0.145,
+        accentLongPressDelay: TimeInterval = 0.32,
+        spaceTrackpadHoldDelay: TimeInterval = 0.28,
+        doubleTapWindow: TimeInterval = 0.32
+    ) {
+        self.backspaceHoldDelay = backspaceHoldDelay
+        self.backspaceCharRepeatInterval = backspaceCharRepeatInterval
+        self.backspaceWordStepThreshold = backspaceWordStepThreshold
+        self.backspaceWordRepeatInterval = backspaceWordRepeatInterval
+        self.accentLongPressDelay = accentLongPressDelay
+        self.spaceTrackpadHoldDelay = spaceTrackpadHoldDelay
+        self.doubleTapWindow = doubleTapWindow
+    }
+
+    public static let `default` = KeyboardTimings()
+
+    /// Total hold duration before backspace escalates from char-by-char to word-by-word deletion.
+    public var backspaceEscalationSeconds: TimeInterval {
+        backspaceHoldDelay + Double(backspaceWordStepThreshold) * backspaceCharRepeatInterval
+    }
+}
+
+// MARK: - K2: Host Text Field Trait Enums
+
+public enum KeyboardAutoCapitalizationMode: Equatable, Sendable {
+    case none
+    case words
+    case sentences
+    case allCharacters
+}
+
+public enum KeyboardReturnKeyStyle: Equatable, Sendable {
+    case `default`
+    case go
+    case google
+    case join
+    case next
+    case route
+    case search
+    case send
+    case yahoo
+    case done
+    case emergencyCall
+    case `continue`
+
+    /// Localized French label for the Return key, or `nil` to display the standard `return` icon.
+    public var localizedTitle: String? {
+        switch self {
+        case .default: return nil
+        case .go: return "Aller"
+        case .google, .search, .yahoo: return "Rechercher"
+        case .join: return "Rejoindre"
+        case .next: return "Suivant"
+        case .route: return "Itinéraire"
+        case .send: return "Envoyer"
+        case .done: return "OK"
+        case .emergencyCall: return "Urgence"
+        case .continue: return "Continuer"
+        }
+    }
+
+    /// True when iOS renders the Return key as a prominent blue action button (when enabled).
+    public var isProminentAction: Bool {
+        switch self {
+        case .go, .google, .join, .route, .search, .send, .yahoo, .done, .continue:
+            return true
+        case .default, .next, .emergencyCall:
+            return false
+        }
+    }
+}
+
+public enum KeyboardInputProfile: Equatable, Sendable {
+    case standard
+    case email
+    case url
+    case twitter
+    case numberPad
+    case decimalPad
+    case phonePad
+
+    public var isNumericPad: Bool {
+        switch self {
+        case .numberPad, .decimalPad, .phonePad:
+            return true
+        case .standard, .email, .url, .twitter:
+            return false
+        }
+    }
+
+    /// Extra quick-access keys placed on the bottom row beside Space for specialized text fields (K2).
+    public var bottomRowAccessoryKeys: [String] {
+        switch self {
+        case .email: return ["@", "."]
+        case .url: return ["/", ".com"]
+        case .twitter: return ["@", "#"]
+        case .standard, .numberPad, .decimalPad, .phonePad: return []
+        }
+    }
+}
+
+public enum KeyboardColorAppearance: Equatable, Sendable {
+    case `default`
+    case dark
+    case light
+}
+
+// MARK: - K4: Expected Context Sync Tracker (Replaces Brittle Time-Based Echo Filter)
+
+/// Tracks expected `documentContextBeforeInput` across local keyboard edits so `textDidChange`
+/// ignores echoes of our own insertions/deletions while NEVER swallowing external edits (paste, host clear, cursor jump).
+public struct ContextSyncTracker: Equatable, Sendable {
+    private var expectedSuffix: String?
+    private var pendingLocalEditCount: Int = 0
+
+    public init() {}
+
+    /// Records the expected trailing context immediately after a local insertion or deletion.
+    public mutating func recordLocalEdit(expectedContextBeforeInput: String?) {
+        if let ctx = expectedContextBeforeInput {
+            expectedSuffix = String(ctx.suffix(48))
+        } else {
+            expectedSuffix = ""
+        }
+        pendingLocalEditCount = min(pendingLocalEditCount + 1, 8)
+    }
+
+    /// Evaluates whether a `textDidChange` callback is merely an echo of our own local edit (`true`)
+    /// or an external host change such as paste / field reset / cursor jump (`false`).
+    public mutating func consumeIfExpectedEcho(actualContextBeforeInput: String?) -> Bool {
+        guard pendingLocalEditCount > 0, let expected = expectedSuffix else {
+            return false
+        }
+        let actual = String((actualContextBeforeInput ?? "").suffix(48))
+        if actual == expected || (!expected.isEmpty && actual.hasSuffix(expected)) {
+            pendingLocalEditCount = max(0, pendingLocalEditCount - 1)
+            if pendingLocalEditCount == 0 {
+                expectedSuffix = nil
+            }
+            return true
+        }
+        // Context diverged from our local edit (e.g., paste or host auto-format) -> external change!
+        reset()
+        return false
+    }
+
+    public mutating func reset() {
+        expectedSuffix = nil
+        pendingLocalEditCount = 0
+    }
+}
+
+// MARK: - K5: Dynamic Hit-Target Character Bigram Model (FR + EN)
+
+/// Compact, zero-allocation FR/EN character bigram probability table for dynamic Voronoi hit-target weighting (K5).
+/// Gently expands effective touch targets for likely next letters in inter-key gaps without ever overriding a direct center tap.
+public enum CharacterBigramModel {
+    // High-probability next-letter sets per preceding base letter (0..25), separated for FR and EN.
+    // Tier 1 = strongest followers (weight 1.0), Tier 2 = common followers (weight 0.55).
+    private static let frTopFollowers: [String] = [
+        /* a */ "inurslvtcp",
+        /* b */ "oeiaurl",
+        /* c */ "ehoauirt",
+        /* d */ "eaiour",
+        /* e */ "snrtlmcdpu",
+        /* f */ "aeioru",
+        /* g */ "eaoiru",
+        /* h */ "eaiou",
+        /* i */ "ensrtolcm",
+        /* j */ "eoaul",
+        /* k */ "eiao",
+        /* l */ "eaiouls",
+        /* m */ "eaiopb",
+        /* n */ "teoisadnc",
+        /* o */ "unirsmtvp",
+        /* p */ "aeiorlu",
+        /* q */ "u",
+        /* r */ "eaiousrt",
+        /* s */ "eaioutsp",
+        /* t */ "eioarust",
+        /* u */ "rnsitloe",
+        /* v */ "eoaiair",
+        /* w */ "eaiho",
+        /* x */ "epti",
+        /* y */ "aeos",
+        /* z */ "eao",
+    ]
+
+    private static let enTopFollowers: [String] = [
+        /* a */ "ntrlsicdm",
+        /* b */ "eoyualr",
+        /* c */ "ehoaktir",
+        /* d */ "eioasru",
+        /* e */ "rnsdatlc",
+        /* f */ "oiearut",
+        /* g */ "ehoaoru",
+        /* h */ "eiaotru",
+        /* i */ "ntscnlrdo",
+        /* j */ "uoeai",
+        /* k */ "einsao",
+        /* l */ "eiyoaul",
+        /* m */ "eaoipbu",
+        /* n */ "dtgseoiac",
+        /* o */ "nruwmtfsl",
+        /* p */ "eorlaip",
+        /* q */ "u",
+        /* r */ "eoiastrd",
+        /* s */ "tehioaups",
+        /* t */ "heioarust",
+        /* u */ "rnsltpgc",
+        /* v */ "eioa",
+        /* w */ "hiaeonr",
+        /* x */ "ptciea",
+        /* y */ "oeasit",
+        /* z */ "eioa",
+    ]
+
+    private static let frStartLetters = "dclpqesmajntbrvf"
+    private static let enStartLetters = "tashwiofbcmprdnl"
+
+    /// Returns a normalized likelihood score in `[0.0, 1.0]` for `nextLetter` following `previousCharacter`,
+    /// weighted by the current dynamic `LanguageProbabilities` (P1 + K5).
+    public static func nextLetterScore(
+        candidate: String,
+        after previousCharacter: Character?,
+        languageProbabilities: LanguageProbabilities = LanguageProbabilities(french: 0.5)
+    ) -> Double {
+        guard let candASCII = CompactFrequencyDictionary.foldASCIIBytes(candidate).first,
+              candASCII >= 97 && candASCII <= 122 else {
+            return 0.0
+        }
+        let candScalar = Character(UnicodeScalar(candASCII))
+
+        let frScore: Double
+        let enScore: Double
+
+        if let prev = previousCharacter,
+           let prevASCII = CompactFrequencyDictionary.foldASCIIBytes(String(prev)).first,
+           prevASCII >= 97 && prevASCII <= 122 {
+            let idx = Int(prevASCII - 97)
+            frScore = rankScore(of: candScalar, in: frTopFollowers[idx])
+            enScore = rankScore(of: candScalar, in: enTopFollowers[idx])
+        } else {
+            // Start of word
+            frScore = rankScore(of: candScalar, in: frStartLetters) * 0.65
+            enScore = rankScore(of: candScalar, in: enStartLetters) * 0.65
+        }
+
+        return languageProbabilities.french * frScore + languageProbabilities.english * enScore
+    }
+
+    /// Converts bigram likelihood into a subtle point-distance bias (0..5.5 pt) for edge/gap Voronoi resolution.
+    public static func hitTargetBiasPoints(
+        candidate: String,
+        after previousCharacter: Character?,
+        languageProbabilities: LanguageProbabilities = LanguageProbabilities(french: 0.5),
+        maxBonusPoints: Double = 5.5
+    ) -> Double {
+        let s = nextLetterScore(
+            candidate: candidate,
+            after: previousCharacter,
+            languageProbabilities: languageProbabilities
+        )
+        return s * maxBonusPoints
+    }
+
+    private static func rankScore(of char: Character, in ranked: String) -> Double {
+        var pos = 0
+        for ch in ranked {
+            if ch == char {
+                switch pos {
+                case 0: return 1.0
+                case 1: return 0.85
+                case 2: return 0.70
+                case 3...5: return 0.50
+                default: return 0.30
+                }
+            }
+            pos += 1
+        }
+        return 0.0
+    }
+}
