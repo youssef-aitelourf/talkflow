@@ -406,13 +406,10 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     return isProminent ? .white : style.fgColor
                 }()
                 key.setColors(normal: bg, highlighted: hl)
-                if let title = returnKeyStyle.localizedTitle(locale: .current) {
-                    key.updateLabel(text: title, font: style.specialFont, fgColor: fg)
-                    key.accessibilityLabel = title
-                } else {
-                    key.updateSymbol(name: "return", config: style.symbolConfig, fgColor: fg)
-                    key.accessibilityLabel = "Retour"
-                }
+                // iOS 27 draws Go/Search/Send as a compact arrow, the same size as backspace — not a wide text key.
+                let symbolName = isProminent ? "arrow.right" : "return"
+                key.updateSymbol(name: symbolName, config: style.symbolConfig, fgColor: fg)
+                key.accessibilityLabel = returnKeyStyle.localizedTitle(locale: .current) ?? "Retour"
                 key.accessibilityIdentifier = "key_return"
                 var traits: UIAccessibilityTraits = .button
                 if !isReturnKeyEnabled {
@@ -540,46 +537,57 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         let accessories = fieldContext.bottomRowAccessoryKeys
         let hasAccessories = !accessories.isEmpty
         let hasExtraLeftKey = needsInputModeSwitchKey
-        let returnW: CGFloat = returnKeyStyle.localizedTitle(locale: .current) != nil
-            ? min(102, max(82, totalWidth * 0.25))
-            : min(94, max(76, totalWidth * 0.23))
+        // Same width as the backspace key above, so the right column stays symmetric.
+        let returnW = modifierWidth
         let toggleW: CGFloat = (hasExtraLeftKey || hasAccessories) ? 46 : min(94, max(78, totalWidth * 0.235))
         let leftAuxW: CGFloat = 40
 
-        var cursorX = leftX
-        var idx = 0
-        if idx < r3.count, r3[idx].action == .pageToggle {
-            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: toggleW, height: keyHeight)
-            cursorX += toggleW + hGap
-            idx += 1
-        }
-        if idx < r3.count, r3[idx].action == .globe {
-            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: leftAuxW, height: keyHeight)
-            cursorX += leftAuxW + hGap
-            idx += 1
-        }
-
         if fieldContext.showsSpaceBar {
-            // Reserve space on the right for Return + any bottom-row accessories (`@`/`.`, `.`, `@`/`#`)
+            var widths: [CGFloat] = []
+            var scan = 0
+            if scan < r3.count, r3[scan].action == .pageToggle {
+                widths.append(toggleW)
+                scan += 1
+            }
+            if scan < r3.count, r3[scan].action == .globe {
+                widths.append(leftAuxW)
+                scan += 1
+            }
             var accessoryWidths: [CGFloat] = []
             for acc in accessories {
                 accessoryWidths.append(acc.count >= 3 ? 48 : 38)
             }
-            let rightReserved = returnW + accessoryWidths.reduce(0, +) + CGFloat(accessoryWidths.count + 1) * hGap
-            let spaceW = max(56, (leftX + totalWidth) - cursorX - rightReserved)
+            let fixed = widths.reduce(0, +) + accessoryWidths.reduce(0, +) + returnW
+            let gapCount = CGFloat(max(0, r3.count - 1))
+            let rawSpace = max(56, totalWidth - fixed - gapCount * hGap)
+            let maxSpaceW = min(totalWidth * 0.42, letterW * 4.8)
+            let spaceW = min(rawSpace, max(56, maxSpaceW))
+            widths.append(spaceW)
+            widths.append(contentsOf: accessoryWidths)
+            widths.append(returnW)
 
-            if idx < r3.count, r3[idx].action == .space {
-                r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: spaceW, height: keyHeight)
-                cursorX += spaceW + hGap
-                idx += 1
-            }
-            for accW in accessoryWidths where idx < r3.count {
-                r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: accW, height: keyHeight)
-                cursorX += accW + hGap
-                idx += 1
+            let used = widths.reduce(0, +)
+            let extra = max(0, totalWidth - used - gapCount * hGap)
+            let gap = hGap + (gapCount > 0 ? extra / gapCount : 0)
+            var x = leftX
+            for (offset, width) in widths.enumerated() where offset < r3.count {
+                r3[offset].frame = CGRect(x: x, y: r3Y, width: width, height: keyHeight)
+                x += width + gap
             }
         } else {
-            // `.url` mode (K6.1): NO wide spacebar — `/` and `.` share the center cleanly between 123/(globe) and Return ("Aller")
+            // `.url` mode (K6.1): no wide space bar. `/` and `.` share the center, Return stays backspace-sized.
+            var cursorX = leftX
+            var idx = 0
+            if idx < r3.count, r3[idx].action == .pageToggle {
+                r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: toggleW, height: keyHeight)
+                cursorX += toggleW + hGap
+                idx += 1
+            }
+            if idx < r3.count, r3[idx].action == .globe {
+                r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: leftAuxW, height: keyHeight)
+                cursorX += leftAuxW + hGap
+                idx += 1
+            }
             let middleCount = max(1, r3.count - idx - 1)
             let availableMiddle = max(60, (leftX + totalWidth) - cursorX - returnW - hGap)
             let itemW = (availableMiddle - CGFloat(max(0, middleCount - 1)) * hGap) / CGFloat(middleCount)
@@ -588,10 +596,9 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 cursorX += itemW + hGap
                 idx += 1
             }
-        }
-
-        if idx < r3.count {
-            r3[idx].frame = CGRect(x: leftX + totalWidth - returnW, y: r3Y, width: returnW, height: keyHeight)
+            if idx < r3.count {
+                r3[idx].frame = CGRect(x: leftX + totalWidth - returnW, y: r3Y, width: returnW, height: keyHeight)
+            }
         }
     }
 

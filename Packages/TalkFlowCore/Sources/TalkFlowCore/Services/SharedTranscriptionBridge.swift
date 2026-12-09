@@ -98,6 +98,7 @@ public final class SharedTranscriptionBridge {
     private static let preferredStyleKey = "talkflow.bridge.preferredStyle.v1"
     private static let preferredLayoutKey = "talkflow.bridge.preferredLayout.v1"
     private static let keyboardHapticsKey = "talkflow.bridge.keyboardHaptics.v1"
+    private static let keyboardHapticsIntensityKey = "talkflow.bridge.keyboardHapticsIntensity.v1"
     private static let frenchSpacePunctuationKey = "talkflow.bridge.frenchSpacePunctuation.v1"
     private static let oneHandedModeKey = "talkflow.bridge.oneHandedMode.v1"
     private static let keyboardConfigKey = "talkflow.bridge.keyboardConfig.v1"
@@ -226,6 +227,22 @@ public final class SharedTranscriptionBridge {
             return nil
         }
         return defaults.bool(forKey: Self.keyboardHapticsKey)
+    }
+
+    public func saveKeyboardHapticsIntensity(_ intensity: Double) {
+        defaults?.set(
+            TranscriptionSettings.clampedKeyboardHapticsIntensity(intensity),
+            forKey: Self.keyboardHapticsIntensityKey
+        )
+    }
+
+    public func readKeyboardHapticsIntensity() -> Double? {
+        guard let defaults, defaults.object(forKey: Self.keyboardHapticsIntensityKey) != nil else {
+            return nil
+        }
+        return TranscriptionSettings.clampedKeyboardHapticsIntensity(
+            defaults.double(forKey: Self.keyboardHapticsIntensityKey)
+        )
     }
 
     public func saveFrenchSpaceBeforePunctuation(_ enabled: Bool) {
