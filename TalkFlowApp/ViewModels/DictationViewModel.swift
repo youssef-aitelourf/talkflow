@@ -45,6 +45,7 @@ final class DictationViewModel {
     private(set) var state: DictationState = .idle
     private(set) var history: [TranscriptionRecord]
     private(set) var pendingAudios: [PendingAudioRecord]
+    private(set) var learnedKeyboardWords: [KeyboardVocabularyStore.Entry] = []
     private(set) var retryingPendingID: UUID?
     var currentText: String = ""
     var errorMessage: String?
@@ -72,6 +73,7 @@ final class DictationViewModel {
     private let pendingAudioStore: PendingAudioStore
     private let settingsStore: TranscriptionSettingsStore
     private let sharedBridge: SharedTranscriptionBridge
+    private let keyboardVocabularyStore: KeyboardVocabularyStore
     private var copiedBannerTask: Task<Void, Never>?
 
     init(
@@ -81,7 +83,8 @@ final class DictationViewModel {
         historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
         pendingAudioStore: PendingAudioStore = PendingAudioStore(),
         settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
-        sharedBridge: SharedTranscriptionBridge = SharedTranscriptionBridge()
+        sharedBridge: SharedTranscriptionBridge = SharedTranscriptionBridge(),
+        keyboardVocabularyStore: KeyboardVocabularyStore = KeyboardVocabularyStore()
     ) {
         self.audioRecorder = audioRecorder
         self.secretStore = secretStore
@@ -90,9 +93,11 @@ final class DictationViewModel {
         self.pendingAudioStore = pendingAudioStore
         self.settingsStore = settingsStore
         self.sharedBridge = sharedBridge
+        self.keyboardVocabularyStore = keyboardVocabularyStore
         self.settings = settingsStore.load()
         self.history = historyStore.load()
         self.pendingAudios = pendingAudioStore.load()
+        self.learnedKeyboardWords = keyboardVocabularyStore.allLearnedEntries()
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         evaluateInitialOnboarding()
@@ -365,6 +370,17 @@ final class DictationViewModel {
 
     func removeDictionaryWord(_ word: String) {
         settings.customDictionary.removeAll { $0 == word }
+    }
+
+    func refreshLearnedKeyboardWords() {
+        keyboardVocabularyStore.reload()
+        learnedKeyboardWords = keyboardVocabularyStore.allLearnedEntries()
+    }
+
+    func removeLearnedKeyboardWord(_ word: String) {
+        keyboardVocabularyStore.removeLearnedWord(word)
+        UITextChecker.unlearnWord(word)
+        learnedKeyboardWords = keyboardVocabularyStore.allLearnedEntries()
     }
 
     func addSnippet(trigger: String, expansion: String) {

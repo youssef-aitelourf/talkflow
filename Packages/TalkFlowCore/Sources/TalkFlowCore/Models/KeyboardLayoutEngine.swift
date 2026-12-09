@@ -38,18 +38,57 @@ public struct KeyboardSuggestion: Equatable, Sendable, Identifiable {
     public let replacementText: String
     public let isKeepOriginal: Bool
     public let isAutoCorrection: Bool
+    /// Optional explicit character count to delete before cursor (e.g. for bigram replacements like `"ou est"` -> `"où est"`).
+    /// When `nil`, replaces the current word before cursor (or inserts directly after a space for next-word predictions).
+    public let replaceCharacterCount: Int?
 
     public init(
         displayTitle: String,
         replacementText: String,
         isKeepOriginal: Bool = false,
-        isAutoCorrection: Bool = false
+        isAutoCorrection: Bool = false,
+        replaceCharacterCount: Int? = nil
     ) {
         self.id = "\(isKeepOriginal ? "keep:" : "")\(isAutoCorrection ? "auto:" : "")\(replacementText)"
         self.displayTitle = displayTitle
         self.replacementText = replacementText
         self.isKeepOriginal = isKeepOriginal
         self.isAutoCorrection = isAutoCorrection
+        self.replaceCharacterCount = replaceCharacterCount
+    }
+}
+
+/// Platform-independent snapshot of the host text field's input traits (P7).
+public struct KeyboardFieldTraits: Equatable, Sendable {
+    public let autocorrectionDisabled: Bool
+    public let spellCheckingDisabled: Bool
+    public let isSecureTextEntry: Bool
+    public let isNonProseKeyboardType: Bool
+
+    public init(
+        autocorrectionDisabled: Bool = false,
+        spellCheckingDisabled: Bool = false,
+        isSecureTextEntry: Bool = false,
+        isNonProseKeyboardType: Bool = false
+    ) {
+        self.autocorrectionDisabled = autocorrectionDisabled
+        self.spellCheckingDisabled = spellCheckingDisabled
+        self.isSecureTextEntry = isSecureTextEntry
+        self.isNonProseKeyboardType = isNonProseKeyboardType
+    }
+
+    public static let standard = KeyboardFieldTraits()
+
+    public var shouldSuppressAutoCorrection: Bool {
+        autocorrectionDisabled || spellCheckingDisabled || isSecureTextEntry || isNonProseKeyboardType
+    }
+
+    public var shouldSuppressLearning: Bool {
+        isSecureTextEntry || isNonProseKeyboardType
+    }
+
+    public var shouldSuppressSuggestions: Bool {
+        isSecureTextEntry
     }
 }
 
@@ -202,90 +241,79 @@ public enum KeyboardLayoutEngine {
         return word.isEmpty ? nil : word
     }
 
-    /// High-confidence French contractions & unaccented words that `UITextChecker` often misses
-    /// (or falsely skips because of English collisions like `ca` / `meme`).
-    /// Always still shows the left `"original"` slot so the user can keep the literal spelling in 1 tap.
-    private static let frenchFastCorrections: [String: String] = [
-        "ca": "ça",
-        "cest": "c'est",
-        "cetait": "c'était",
-        "jai": "j'ai",
-        "javais": "j'avais",
-        "jen": "j'en",
-        "jy": "j'y",
-        "jaime": "j'aime",
-        "jsuis": "je suis",
-        "quil": "qu'il",
-        "quils": "qu'ils",
-        "quon": "qu'on",
-        "quest": "qu'est",
-        "daccord": "d'accord",
-        "aujourdhui": "aujourd'hui",
-        "quelquun": "quelqu'un",
-        "peutetre": "peut-être",
-        "aussitot": "aussitôt",
-        "bientot": "bientôt",
-        "plutot": "plutôt",
-        "tres": "très",
-        "deja": "déjà",
-        "voila": "voilà",
-        "apres": "après",
-        "etre": "être",
-        "ete": "été",
-        "meme": "même",
-        "memes": "mêmes",
-        "probleme": "problème",
-        "problemes": "problèmes",
-        "systeme": "système",
-        "reponse": "réponse",
-        "repondre": "répondre",
-        "telephone": "téléphone",
-        "numero": "numéro",
-        "desole": "désolé",
-        "desolee": "désolée",
-        "genial": "génial",
-        "idee": "idée",
-        "idees": "idées",
-        "verifie": "vérifie",
-        "verifier": "vérifier",
-        "reglages": "réglages",
-        "reglage": "réglage",
-        "dictee": "dictée",
-        "arrete": "arrête",
-        "arreter": "arrêter",
-        "fenetre": "fenêtre",
-        "fete": "fête",
-        "tete": "tête",
-        "pret": "prêt",
-        "prete": "prête",
-        "jusqua": "jusqu'à",
-        "lappli": "l'appli",
-        "lapplication": "l'application",
-        "lecran": "l'écran",
-        "loption": "l'option",
-        "dailleurs": "d'ailleurs",
-        "dabitude": "d'habitude",
-        "dhabitude": "d'habitude",
-        "nest": "n'est",
-        "sest": "s'est",
-        "cava": "ça va",
-    ]
-
+    /// Legacy helper kept for compatibility; looks up across both safe and colliding French fast corrections.
     public static func frenchFastCorrection(for word: String) -> String? {
         let lower = word.lowercased()
-        guard let replacement = frenchFastCorrections[lower] else { return nil }
-        guard let first = word.first else { return replacement }
-        if word == word.uppercased() && word.count > 1 {
-            return replacement.uppercased()
+        guard let replacement = BilingualFastCorrections.frenchSafe[lower]
+                ?? BilingualFastCorrections.frenchColliding[lower] else {
+            return nil
+        }
+        return matchCasing(of: replacement, to: word)
+    }
+
+    public static func matchCasing(of suggestion: String, to typed: String) -> String {
+        guard let first = typed.first else { return suggestion }
+        if typed == typed.uppercased() && typed.count > 1 {
+            return suggestion.uppercased()
         }
         if first.isUppercase {
-            return replacement.prefix(1).uppercased() + replacement.dropFirst()
+            return suggestion.prefix(1).uppercased() + suggestion.dropFirst()
         }
-        return replacement
+        return suggestion
     }
+
+    /// Returns `true` when the word or surrounding raw token should NEVER be auto-corrected (P4):
+    /// - Internal uppercase (`iPhone`, `OpenRouter`, `vLLM`, `macOS`)
+    /// - ALL CAPS acronyms (`API`, `HTML`)
+    /// - Digits (`v2`, `gpt4`)
+    /// - URLs, emails, `@mentions`, `#tags`, dotted domains (`example.com`), paths (`a/b`), snake_case (`foo_bar`)
+    public static func shouldExcludeFromAutoCorrection(word: String, rawToken: String?) -> Bool {
+        if word.count >= 2 && word == word.uppercased() {
+            return true
+        }
+        if word.contains(where: \.isNumber) {
+            return true
+        }
+        // Internal uppercase (CamelCase / mixed case like iPhone, vLLM, OpenRouter)
+        if word.count >= 2 {
+            var idx = word.index(after: word.startIndex)
+            while idx < word.endIndex {
+                if word[idx].isUppercase {
+                    return true
+                }
+                idx = word.index(after: idx)
+            }
+        }
+        if let raw = rawToken, !raw.isEmpty {
+            if raw.contains("@") || raw.contains("#") || raw.contains("/") || raw.contains("_") || raw.contains("://") {
+                return true
+            }
+            if raw.contains(where: \.isNumber) {
+                return true
+            }
+            // Internal dot (domains/versions like `google.com`, `v1.2`), ignoring leading/trailing punctuation
+            let trimmedDots = raw.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if trimmedDots.contains(".") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static let nonFrenchElisionTokens: Set<String> = [
+        "c'mon", "c’mon", "d'you", "d’you", "m'lady", "m’lady", "t'other", "t’other", "l'amore", "l’amore",
+    ]
 
     public static func splitFrenchElision(_ word: String) -> (prefix: String, stem: String)? {
         let lower = word.lowercased()
+        if nonFrenchElisionTokens.contains(lower) {
+            return nil
+        }
+        // Never split English contractions (e.g. don't, I'm, can't, wouldn't, they're)
+        let normalized = lower.replacingOccurrences(of: "\u{2019}", with: "'")
+        if normalized.hasSuffix("n't") || normalized.hasSuffix("'ve") || normalized.hasSuffix("'re") || normalized.hasSuffix("'ll") {
+            return nil
+        }
         let prefixes = ["qu'", "qu’", "l'", "l’", "d'", "d’", "j'", "j’", "c'", "c’", "n'", "n’", "s'", "s’", "t'", "t’", "m'", "m’"]
         for p in prefixes {
             if lower.hasPrefix(p), word.count > p.count + 1 {

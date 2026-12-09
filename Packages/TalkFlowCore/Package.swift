@@ -15,7 +15,10 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "TalkFlowCore"
+            name: "TalkFlowCore",
+            resources: [
+                .copy("Resources/Dictionaries"),
+            ]
         ),
         .testTarget(
             name: "TalkFlowCoreTests",

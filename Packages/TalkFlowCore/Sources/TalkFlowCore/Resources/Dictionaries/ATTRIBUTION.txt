@@ -1,0 +1,10 @@
+TalkFlow Bilingual Frequency Dictionaries Attribution
+=====================================================
+
+The binary dictionary files (`fr.tfd`, `en.tfd`) are generated from the
+`wordfreq` dataset via `scripts/build-dictionaries.py`.
+
+Source: Robyn Speer (2022). wordfreq: v3.0.
+URL: https://github.com/rspeer/wordfreq / https://pypi.org/project/wordfreq/
+Code License: Apache-2.0
+Data License: Creative Commons Attribution-ShareAlike 4.0 International (CC-BY-SA 4.0)

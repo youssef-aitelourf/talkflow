@@ -26,6 +26,7 @@ final class NativeKeyboardGridView: UIView {
     static let gridHeight: CGFloat = 4 * 43.0 + 3 * 11.5 // 206.5 pt
 
     var onCharacterTap: ((String) -> Void)?
+    var onCharacterTapWithPoint: ((String, KeyboardTouchPoint?) -> Void)?
     var onAccentReplace: ((String) -> Void)?
     var onShiftTap: (() -> Void)?
     var onSpaceTap: (() -> Void)?
@@ -411,14 +412,16 @@ final class NativeKeyboardGridView: UIView {
             // Capture shift & displayed character BEFORE firing action (which clears one-shot Shift!)
             let shiftBeforeTap = shift
             var displayChar: String?
+            var touchPoint: KeyboardTouchPoint?
             if case .character(let base) = key.action {
                 let char = page == .letters
                     ? KeyboardLayoutEngine.displayCharacter(base, shift: shiftBeforeTap)
                     : base
                 displayChar = char
+                touchPoint = normalizedTouchPoint(for: pt)
                 showKeyPopup(for: key, character: char, touchID: tid)
             }
-            fireKeyAction(key.action)
+            fireKeyAction(key.action, touchPoint: touchPoint)
             scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shiftBeforeTap, insertedChar: displayChar)
         }
     }
@@ -631,13 +634,34 @@ final class NativeKeyboardGridView: UIView {
         return bestKey
     }
 
-    private func fireKeyAction(_ action: NativeKeyAction) {
+    /// Converts a UIKit touch point into normalized key-unit coordinates for `SpatialKeyboardModel` (P3).
+    private func normalizedTouchPoint(for point: CGPoint) -> KeyboardTouchPoint? {
+        guard page == .letters,
+              let firstRow = rowKeys.first,
+              firstRow.count >= 2 else {
+            return nil
+        }
+        let origin = firstRow[0].center
+        let keyPitch = firstRow[1].center.x - origin.x
+        let rowPitch = keyHeight + vGap
+        guard keyPitch > 1.0, rowPitch > 1.0 else { return nil }
+        return KeyboardTouchPoint(
+            x: Double((point.x - origin.x) / keyPitch),
+            y: Double((point.y - origin.y) / rowPitch)
+        )
+    }
+
+    private func fireKeyAction(_ action: NativeKeyAction, touchPoint: KeyboardTouchPoint? = nil) {
         switch action {
         case .character(let base):
             let char = page == .letters
                 ? KeyboardLayoutEngine.displayCharacter(base, shift: shift)
                 : base
-            onCharacterTap?(char)
+            if let onCharacterTapWithPoint {
+                onCharacterTapWithPoint(char, touchPoint)
+            } else {
+                onCharacterTap?(char)
+            }
 
         case .shift:
             onShiftTap?()
