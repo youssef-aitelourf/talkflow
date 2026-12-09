@@ -6,7 +6,7 @@ Conçue pour dicter naturellement en **français**, **anglais** ou **franglais**
 
 ---
 
-## Architecture actuelle (100 % local / on-premise)
+## Architecture actuelle (100 % locale)
 
 - **`Packages/TalkFlowCore`** : Swift Package partagé (iOS 17+ / macOS 14+, 36 tests unitaires) :
   - `TranscriptionClient` : API native Google AI Studio (`gemini-3.8-flash`, `thinkingBudget: 0`, `includeThoughts: false`) et OpenRouter, nettoyage déterministe (zéro em-dash, zéro double espace).
@@ -43,12 +43,3 @@ swift test --package-path Packages/TalkFlowCore
 ```bash
 xcodegen generate --spec project.yml
 ```
-
----
-
-## Roadmap & Architecture Future
-
-Voir [**`docs/ROADMAP.md`**](docs/ROADMAP.md) pour la vision à venir :
-- Migration vers une **API hébergée** (traitement, parsing, prompts et synchro côté serveur).
-- Comparaison STT (**Gemini multimodal** vs **OpenAI Whisper Cloud** vs **Apple Speech on-device**) et compatibilité multi-OS éventuelle.
-- **Profil de ton auto-évolutif** (via export JSON de l'historique), **Darija marocaine native**, et **contexte Mac par app**.
