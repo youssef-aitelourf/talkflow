@@ -31,11 +31,17 @@ swift test --package-path Packages/TalkFlowCore
 xcodegen generate --spec project.yml
 ```
 
-Après un changement dans `TalkFlowCore`, lancer les tests du package. Ne pas lancer le workflow SideStore ni publier une release sans demande.
+Après un changement dans `TalkFlowCore`, lancer les tests du package.
+
+## Workflow feature, CI et merge
+
+- Pour chaque nouvelle feature, créer une branche dédiée (ex. `feat/<nom>`).
+- Une fois l’implémentation terminée : tout tester localement (tests `TalkFlowCore`, vérifications iOS/Mac), committer, pousser la branche, ouvrir une PR vers `main` et attendre la validation complète de la CI GitHub (tests core + tests UI simulateur iOS + build IPA SideStore).
+- Une fois la CI verte, demander le feu vert avant de merger dans `main` (le merge sur `main` déclenche la publication de la release `latest` pour SideStore).
 
 ## Règles de modification
 
 - Préserver le mode local direct, les accents flottants du clavier, et le durcissement déjà en place (serveur de session authentifié, config App Group chiffrée, protection des fichiers, presse-papiers Mac transitoire).
 - Ne pas committer `.env`, clés API, mots de passe, tokens ou captures audio.
 - Le clavier reste hors SwiftUI. Les prompts de style et le nettoyage de texte restent couverts par les tests de `TranscriptionClient`.
-- Ne pas élargir le diff au-delà de la demande. Pas de commit, push ou PR tant que ce n’est pas demandé.
+- Ne pas élargir le diff au-delà de la demande. Ne jamais merger dans `main` ni publier une release sans CI verte et feu vert explicite.
