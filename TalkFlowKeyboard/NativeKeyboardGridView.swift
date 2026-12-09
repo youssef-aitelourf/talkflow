@@ -16,19 +16,25 @@ enum NativeKeyAction: Equatable, Sendable {
 ///
 /// Key properties matching Apple's native `UIKeyboardImpl`:
 /// - Direct `UIView` touch routing (`isMultipleTouchEnabled = true`, `isExclusiveTouch = false`)
-///   tracking every simultaneous finger independently (`activeTouches`).
-/// - Voronoi nearest-key resolution: landing in any inter-key gap still hits the closest key
-///   (zero dead zones across the entire keyboard).
-/// - 0 ms `touchesBegan` highlight + key emission so rapid two-thumb roll-over never drops
-///   or reorders characters.
-/// - In-place UIKit label updates on Shift changes (~0.02 ms, zero SwiftUI view rebuilds).
-final class NativeKeyboardGridView: UIView {
+///   tracking every simultaneous finger independently (`activeTouches`, `pendingCommits`).
+/// - Release-commit with instant two-thumb rollover (K1): single-finger slide-to-correct,
+///   clean long-press accent insertion without flash, Shift chord/slide, and 123-to-digit slide.
+/// - Dynamic bigram-weighted Voronoi nearest-key resolution in inter-key gaps (K5).
+/// - Full host field traits: return key label/enabled state, email/URL/Twitter/numpad layouts, dark appearance (K2).
+/// - System-respecting input click audio via `UIInputViewAudioFeedback` (K5).
+final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
     static let gridHeight: CGFloat = 4 * 43.0 + 3 * 11.5 // 206.5 pt
+
+    /// Required by `UIInputViewAudioFeedback` so `UIDevice.current.playInputClick()` works when visible (K5).
+    var enableInputClicksWhenVisible: Bool { true }
+
+    var timings: KeyboardTimings = .default
 
     var onCharacterTap: ((String) -> Void)?
     var onCharacterTapWithPoint: ((String, KeyboardTouchPoint?) -> Void)?
     var onAccentReplace: ((String) -> Void)?
     var onShiftTap: (() -> Void)?
+    var onShiftChordEnd: (() -> Void)?
     var onSpaceTap: (() -> Void)?
     var onBackspaceTap: (() -> Void)?
     var onBackspaceHoldStart: (() -> Void)?
@@ -44,10 +50,36 @@ final class NativeKeyboardGridView: UIView {
     private(set) var page: KeyboardPage = .letters
     private(set) var shift: ShiftState = .once
     private(set) var needsInputModeSwitchKey: Bool = false
+    private(set) var inputProfile: KeyboardInputProfile = .standard
+    private(set) var returnKeyStyle: KeyboardReturnKeyStyle = .default
+    private(set) var isReturnKeyEnabled: Bool = true
+    private(set) var forcedAppearance: KeyboardColorAppearance = .default
+
+    /// Dynamic context for bigram-weighted Voronoi hit targets (K5).
+    private var previousCharacterForBias: Character?
+    private var languageProbabilitiesForBias = LanguageProbabilities(french: 0.5)
+
+    /// True while the user is physically holding the Shift key (enables Shift chord: Shift + a + b -> AB).
+    var isShiftKeyHeld: Bool {
+        activeShiftTouchID != nil
+    }
+
+    private struct PendingKeyTouch {
+        var key: KeyCapView
+        var touchPoint: KeyboardTouchPoint?
+        var shiftAtTouch: ShiftState
+        var sequence: UInt64
+    }
 
     private var rowKeys: [[KeyCapView]] = []
     private var allKeys: [KeyCapView] = []
     private var activeTouches: [ObjectIdentifier: KeyCapView] = [:]
+    private var pendingCommits: [ObjectIdentifier: PendingKeyTouch] = [:]
+    private var touchSequenceCounter: UInt64 = 0
+    private var activeShiftTouchID: ObjectIdentifier?
+    private var shiftChordUsedLetter = false
+    private var activePageToggleTouchID: ObjectIdentifier?
+    private var pageToggleWasDraggedToKey = false
     private var activePopups: [ObjectIdentifier: KeyPressPopupView] = [:]
     private var popupPool: [KeyPressPopupView] = []
     private var accentCalloutPopup: AccentCalloutPopupView?
@@ -101,27 +133,54 @@ final class NativeKeyboardGridView: UIView {
         layoutMode: KeyboardLayoutMode,
         page: KeyboardPage,
         shift: ShiftState,
-        needsInputModeSwitchKey: Bool
+        needsInputModeSwitchKey: Bool,
+        inputProfile: KeyboardInputProfile = .standard,
+        returnKeyStyle: KeyboardReturnKeyStyle = .default,
+        isReturnKeyEnabled: Bool = true,
+        appearance: KeyboardColorAppearance = .default
     ) {
         let structureChanged =
             self.layoutMode != layoutMode ||
             self.page != page ||
-            self.needsInputModeSwitchKey != needsInputModeSwitchKey
+            self.needsInputModeSwitchKey != needsInputModeSwitchKey ||
+            self.inputProfile != inputProfile
 
         let shiftChanged = self.shift != shift
+        let chromeChanged =
+            self.returnKeyStyle != returnKeyStyle ||
+            self.isReturnKeyEnabled != isReturnKeyEnabled ||
+            self.forcedAppearance != appearance
 
         self.layoutMode = layoutMode
         self.page = page
         self.shift = shift
         self.needsInputModeSwitchKey = needsInputModeSwitchKey
+        self.inputProfile = inputProfile
+        self.returnKeyStyle = returnKeyStyle
+        self.isReturnKeyEnabled = isReturnKeyEnabled
+        self.forcedAppearance = appearance
+
+        switch appearance {
+        case .dark: overrideUserInterfaceStyle = .dark
+        case .light: overrideUserInterfaceStyle = .light
+        case .default: overrideUserInterfaceStyle = .unspecified
+        }
 
         if structureChanged {
             cancelAllActiveTouches()
             rebuildKeys()
             setNeedsLayout()
+        } else if chromeChanged {
+            applyThemeAndFontsToAllKeys()
         } else if shiftChanged {
             updateShiftAppearanceInPlace()
         }
+    }
+
+    /// Updates dynamic hit-target context (previous character + FR/EN probabilities) for Voronoi weighting (K5).
+    func updateHitTargetContext(previousCharacter: Character?, languageProbabilities: LanguageProbabilities) {
+        self.previousCharacterForBias = previousCharacter
+        self.languageProbabilitiesForBias = languageProbabilities
     }
 
     func setShift(_ newShift: ShiftState) {
@@ -138,6 +197,27 @@ final class NativeKeyboardGridView: UIView {
         setNeedsLayout()
     }
 
+    private func switchPagePreservingToggleTouch(_ newPage: KeyboardPage, toggleTouchID: ObjectIdentifier) {
+        guard page != newPage else { return }
+        page = newPage
+        // Dismiss any popups/timers except the active 123 slide touch
+        for (tid, timer) in longPressTimers where tid != toggleTouchID {
+            timer.invalidate()
+        }
+        longPressTimers = longPressTimers.filter { $0.key == toggleTouchID }
+        for tid in Array(activePopups.keys) where tid != toggleTouchID {
+            dismissKeyPopup(for: tid, immediate: true)
+        }
+        pendingCommits.removeValue(forKey: toggleTouchID)
+        rebuildKeys()
+        layoutIfNeeded()
+        setNeedsLayout()
+        if let toggleKey = allKeys.first(where: { $0.action == .pageToggle }) {
+            activeTouches[toggleTouchID] = toggleKey
+            toggleKey.setHighlighted(true)
+        }
+    }
+
     // MARK: - Key Construction & In-Place Shift Updates
 
     private func rebuildKeys() {
@@ -146,6 +226,32 @@ final class NativeKeyboardGridView: UIView {
         }
         rowKeys.removeAll()
         allKeys.removeAll()
+
+        if inputProfile.isNumericPad {
+            let padRows = KeyboardLayoutEngine.numericPadRows(for: inputProfile)
+            let r0 = padRows[0].map { makeKey(action: .character($0)) }
+            let r1 = padRows[1].map { makeKey(action: .character($0)) }
+            let r2 = padRows[2].map { makeKey(action: .character($0)) }
+            var r3: [KeyCapView] = []
+            if needsInputModeSwitchKey {
+                r3.append(makeKey(action: .globe))
+            }
+            let bottomLeft = padRows[3][0]
+            if !bottomLeft.isEmpty {
+                r3.append(makeKey(action: .character(bottomLeft)))
+            }
+            r3.append(makeKey(action: .character("0")))
+            r3.append(makeKey(action: .backspace))
+
+            rowKeys = [r0, r1, r2, r3]
+            allKeys = r0 + r1 + r2 + r3
+            for key in allKeys {
+                addSubview(key)
+            }
+            accessibilityElements = allKeys
+            applyThemeAndFontsToAllKeys()
+            return
+        }
 
         let rows = KeyboardLayoutEngine.rows(for: page, layout: layoutMode)
 
@@ -158,12 +264,15 @@ final class NativeKeyboardGridView: UIView {
         r2.append(makeKey(action: page == .letters ? .shift : .symbolSubpage))
         r2.append(contentsOf: rows[2].map { makeKey(action: .character($0)) })
         r2.append(makeKey(action: .backspace))
-        // Row 3
+        // Row 3 (standard or email/URL/Twitter accessories, K2)
         var r3: [KeyCapView] = [makeKey(action: .pageToggle)]
         if needsInputModeSwitchKey {
             r3.append(makeKey(action: .globe))
         }
         r3.append(makeKey(action: .space))
+        for accessory in inputProfile.bottomRowAccessoryKeys {
+            r3.append(makeKey(action: .character(accessory)))
+        }
         r3.append(makeKey(action: .returnKey))
 
         rowKeys = [r0, r1, r2, r3]
@@ -270,11 +379,29 @@ final class NativeKeyboardGridView: UIView {
                 key.accessibilityTraits = .keyboardKey
 
             case .returnKey:
-                key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
-                key.updateSymbol(name: "return", config: style.symbolConfig, fgColor: style.fgColor)
-                key.accessibilityLabel = "Retour"
+                let isProminent = returnKeyStyle.isProminentAction && isReturnKeyEnabled
+                let bg = isProminent ? UIColor.systemBlue : style.specialColor
+                let hl = isProminent ? UIColor.systemBlue.withAlphaComponent(0.75) : style.highlightColor
+                let fg: UIColor = {
+                    if !isReturnKeyEnabled {
+                        return style.fgColor.withAlphaComponent(0.35)
+                    }
+                    return isProminent ? .white : style.fgColor
+                }()
+                key.setColors(normal: bg, highlighted: hl)
+                if let title = returnKeyStyle.localizedTitle {
+                    key.updateLabel(text: title, font: style.specialFont, fgColor: fg)
+                    key.accessibilityLabel = title
+                } else {
+                    key.updateSymbol(name: "return", config: style.symbolConfig, fgColor: fg)
+                    key.accessibilityLabel = "Retour"
+                }
                 key.accessibilityIdentifier = "key_return"
-                key.accessibilityTraits = .button
+                var traits: UIAccessibilityTraits = .button
+                if !isReturnKeyEnabled {
+                    traits.insert(.notEnabled)
+                }
+                key.accessibilityTraits = traits
             }
         }
     }
@@ -310,6 +437,42 @@ final class NativeKeyboardGridView: UIView {
         let leftX = contentInsets.left
         let topY = contentInsets.top
         let totalWidth = max(240, bounds.width - contentInsets.left - contentInsets.right)
+
+        // Dedicated 3-column numeric keypad layout for .numberPad / .decimalPad / .phonePad (K2)
+        if inputProfile.isNumericPad {
+            let colW = (totalWidth - 2 * hGap) / 3.0
+            for rowIdx in 0..<3 {
+                let y = topY + CGFloat(rowIdx) * (keyHeight + vGap)
+                for (colIdx, key) in rowKeys[rowIdx].enumerated() {
+                    key.frame = CGRect(
+                        x: leftX + CGFloat(colIdx) * (colW + hGap),
+                        y: y,
+                        width: colW,
+                        height: keyHeight
+                    )
+                }
+            }
+            let r3 = rowKeys[3]
+            let r3Y = topY + 3 * (keyHeight + vGap)
+            // Bottom row: [optional globe, optional left symbol, "0", backspace]
+            if r3.count == 4 {
+                let halfLeft = (colW - hGap) / 2.0
+                r3[0].frame = CGRect(x: leftX, y: r3Y, width: halfLeft, height: keyHeight)
+                r3[1].frame = CGRect(x: leftX + halfLeft + hGap, y: r3Y, width: halfLeft, height: keyHeight)
+                r3[2].frame = CGRect(x: leftX + colW + hGap, y: r3Y, width: colW, height: keyHeight)
+                r3[3].frame = CGRect(x: leftX + 2 * (colW + hGap), y: r3Y, width: colW, height: keyHeight)
+            } else if r3.count == 3 {
+                r3[0].frame = CGRect(x: leftX, y: r3Y, width: colW, height: keyHeight)
+                r3[1].frame = CGRect(x: leftX + colW + hGap, y: r3Y, width: colW, height: keyHeight)
+                r3[2].frame = CGRect(x: leftX + 2 * (colW + hGap), y: r3Y, width: colW, height: keyHeight)
+            } else if r3.count == 2 {
+                // Only "0" (centered) and Backspace (right)
+                r3[0].frame = CGRect(x: leftX + colW + hGap, y: r3Y, width: colW, height: keyHeight)
+                r3[1].frame = CGRect(x: leftX + 2 * (colW + hGap), y: r3Y, width: colW, height: keyHeight)
+            }
+            return
+        }
+
         let letterW = max(24, (totalWidth - 9 * hGap) / 10.0)
 
         // Row 0: 10 uniform keys
@@ -353,25 +516,50 @@ final class NativeKeyboardGridView: UIView {
             }
         }
 
-        // Row 3: Symmetrical Wispr Flow / iOS 27 bottom bar (123 — TalkFlow — Return)
+        // Row 3: Symmetrical bottom bar + optional email/URL/Twitter accessory keys (K2)
         let r3 = rowKeys[3]
         let r3Y = topY + 3 * (keyHeight + vGap)
-        let sideW = min(94, max(78, totalWidth * 0.235))
-        if needsInputModeSwitchKey, r3.count == 4 {
-            let toggleW: CGFloat = 48
-            let globeW: CGFloat = 42
-            let spaceX = leftX + toggleW + hGap + globeW + hGap
-            let spaceW = max(60, totalWidth - (toggleW + hGap + globeW + hGap) - hGap - sideW)
-            r3[0].frame = CGRect(x: leftX, y: r3Y, width: toggleW, height: keyHeight)
-            r3[1].frame = CGRect(x: leftX + toggleW + hGap, y: r3Y, width: globeW, height: keyHeight)
-            r3[2].frame = CGRect(x: spaceX, y: r3Y, width: spaceW, height: keyHeight)
-            r3[3].frame = CGRect(x: leftX + totalWidth - sideW, y: r3Y, width: sideW, height: keyHeight)
-        } else if r3.count == 3 {
-            let spaceX = leftX + sideW + hGap
-            let spaceW = max(80, totalWidth - 2 * sideW - 2 * hGap)
-            r3[0].frame = CGRect(x: leftX, y: r3Y, width: sideW, height: keyHeight)
-            r3[1].frame = CGRect(x: spaceX, y: r3Y, width: spaceW, height: keyHeight)
-            r3[2].frame = CGRect(x: leftX + totalWidth - sideW, y: r3Y, width: sideW, height: keyHeight)
+        let accessories = inputProfile.bottomRowAccessoryKeys
+        let hasAccessories = !accessories.isEmpty
+        let returnW: CGFloat = returnKeyStyle.localizedTitle != nil
+            ? min(102, max(82, totalWidth * 0.25))
+            : min(94, max(76, totalWidth * 0.23))
+        let toggleW: CGFloat = (needsInputModeSwitchKey || hasAccessories) ? 46 : min(94, max(78, totalWidth * 0.235))
+        let globeW: CGFloat = 40
+
+        var cursorX = leftX
+        var idx = 0
+        if idx < r3.count {
+            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: toggleW, height: keyHeight)
+            cursorX += toggleW + hGap
+            idx += 1
+        }
+        if needsInputModeSwitchKey, idx < r3.count {
+            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: globeW, height: keyHeight)
+            cursorX += globeW + hGap
+            idx += 1
+        }
+
+        // Reserve space on the right for Return + any bottom-row accessories (`@`/`.`, `/`/`.com`, `@`/`#`)
+        var accessoryWidths: [CGFloat] = []
+        for acc in accessories {
+            accessoryWidths.append(acc.count >= 3 ? 46 : 36)
+        }
+        let rightReserved = returnW + accessoryWidths.reduce(0, +) + CGFloat(accessoryWidths.count + 1) * hGap
+        let spaceW = max(60, (leftX + totalWidth) - cursorX - rightReserved)
+
+        if idx < r3.count {
+            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: spaceW, height: keyHeight)
+            cursorX += spaceW + hGap
+            idx += 1
+        }
+        for accW in accessoryWidths where idx < r3.count {
+            r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: accW, height: keyHeight)
+            cursorX += accW + hGap
+            idx += 1
+        }
+        if idx < r3.count {
+            r3[idx].frame = CGRect(x: leftX + totalWidth - returnW, y: r3Y, width: returnW, height: keyHeight)
         }
     }
 
@@ -389,40 +577,77 @@ final class NativeKeyboardGridView: UIView {
         for touch in touches {
             let pt = touch.location(in: self)
             guard let key = nearestKey(to: pt) else { continue }
+            if key.action == .returnKey && !isReturnKeyEnabled { continue }
             let tid = ObjectIdentifier(touch)
 
-            // Fast two-thumb roll-over: if user pressed Space and tapped next letter before lifting Space,
-            // flush Space immediately so typing order is 100% preserved with zero lag!
-            if key.action != .space, let pendingID = pendingSpaceTouchID {
-                flushPendingSpace(touchID: pendingID)
+            // Fast two-thumb rollover (K1): when a second finger touches down (not Shift / 123),
+            // commit all pending touches in chronological order so rapid typing never drops or reorders characters!
+            if key.action != .shift && key.action != .pageToggle {
+                commitAllPendingTouches(excluding: tid)
+                if key.action != .space, let pendingID = pendingSpaceTouchID {
+                    flushPendingSpace(touchID: pendingID)
+                }
             }
 
             activeTouches[tid] = key
             key.setHighlighted(true)
 
-            if key.action == .space {
+            switch key.action {
+            case .space:
                 pendingSpaceTouchID = tid
                 spaceBeganX = pt.x
                 trackpadLastX = pt.x
                 trackpadResidualX = 0
                 scheduleSpaceTrackpadTimer(touchID: tid)
-                continue
-            }
 
-            // Capture shift & displayed character BEFORE firing action (which clears one-shot Shift!)
-            let shiftBeforeTap = shift
-            var displayChar: String?
-            var touchPoint: KeyboardTouchPoint?
-            if case .character(let base) = key.action {
+            case .backspace:
+                // Backspace fires immediately on touch down (native iOS behavior, K1)
+                UIDevice.current.playInputClick()
+                onBackspaceTap?()
+                scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shift, insertedChar: nil)
+
+            case .shift:
+                // Shift fires immediately on touch down and supports chord + slide-to-letter (K1)
+                UIDevice.current.playInputClick()
+                activeShiftTouchID = tid
+                shiftChordUsedLetter = false
+                onShiftTap?()
+
+            case .pageToggle:
+                // Switch immediately on touch down so the user can slide onto a digit/symbol and release to return (K1)
+                UIDevice.current.playInputClick()
+                let next: KeyboardPage = (page == .letters) ? .numbers : .letters
+                activePageToggleTouchID = tid
+                pageToggleWasDraggedToKey = false
+                switchPagePreservingToggleTouch(next, toggleTouchID: tid)
+                onPageChange?(next)
+
+            case .character(let base):
+                // K1: highlight + key popup on touch down; actual character emission happens on release or rollover
+                let shiftAtTouch = shift
                 let char = page == .letters
-                    ? KeyboardLayoutEngine.displayCharacter(base, shift: shiftBeforeTap)
+                    ? KeyboardLayoutEngine.displayCharacter(base, shift: shiftAtTouch)
                     : base
-                displayChar = char
-                touchPoint = normalizedTouchPoint(for: pt)
+                let touchPoint = normalizedTouchPoint(for: pt)
+                touchSequenceCounter &+= 1
+                pendingCommits[tid] = PendingKeyTouch(
+                    key: key,
+                    touchPoint: touchPoint,
+                    shiftAtTouch: shiftAtTouch,
+                    sequence: touchSequenceCounter
+                )
                 showKeyPopup(for: key, character: char, touchID: tid)
+                scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shiftAtTouch, insertedChar: char)
+
+            case .symbolSubpage, .globe, .returnKey:
+                touchSequenceCounter &+= 1
+                pendingCommits[tid] = PendingKeyTouch(
+                    key: key,
+                    touchPoint: nil,
+                    shiftAtTouch: shift,
+                    sequence: touchSequenceCounter
+                )
             }
-            fireKeyAction(key.action, touchPoint: touchPoint)
-            scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shiftBeforeTap, insertedChar: displayChar)
         }
     }
 
@@ -450,11 +675,115 @@ final class NativeKeyboardGridView: UIView {
                     trackpadResidualX -= CGFloat(steps) * stepWidth
                     onTrackpadMove?(steps)
                 }
-            } else if pendingSpaceTouchID == tid {
+                continue
+            }
+
+            if pendingSpaceTouchID == tid {
                 trackpadLastX = pt.x
                 // Deliberate horizontal slide on Space (>22 pt) enters trackpad immediately
                 if abs(pt.x - spaceBeganX) >= 22.0 {
                     activateTrackpadMode(for: tid, currentX: pt.x)
+                }
+                continue
+            }
+
+            // K1: Shift -> drag onto letter (slide-to-uppercase)
+            if activeShiftTouchID == tid {
+                let targetKey = pt.y < -28 ? nil : nearestKey(to: pt)
+                if let targetKey, case .character(let base) = targetKey.action {
+                    if pendingCommits[tid]?.key !== targetKey {
+                        updateHighlightedKey(for: tid, to: targetKey)
+                        let char = page == .letters
+                            ? KeyboardLayoutEngine.displayCharacter(base, shift: shift)
+                            : base
+                        touchSequenceCounter &+= 1
+                        pendingCommits[tid] = PendingKeyTouch(
+                            key: targetKey,
+                            touchPoint: normalizedTouchPoint(for: pt),
+                            shiftAtTouch: shift,
+                            sequence: touchSequenceCounter
+                        )
+                        shiftChordUsedLetter = true
+                        showKeyPopup(for: targetKey, character: char, touchID: tid)
+                    }
+                } else if targetKey == nil {
+                    pendingCommits.removeValue(forKey: tid)
+                    dismissKeyPopup(for: tid, immediate: true)
+                }
+                continue
+            }
+
+            // K1: 123 -> drag onto digit/symbol (commits & auto-returns to letters on release)
+            if activePageToggleTouchID == tid {
+                let targetKey = pt.y < -28 ? nil : nearestKey(to: pt)
+                if let targetKey, case .character(let base) = targetKey.action {
+                    if pendingCommits[tid]?.key !== targetKey {
+                        updateHighlightedKey(for: tid, to: targetKey)
+                        touchSequenceCounter &+= 1
+                        pendingCommits[tid] = PendingKeyTouch(
+                            key: targetKey,
+                            touchPoint: nil,
+                            shiftAtTouch: .off,
+                            sequence: touchSequenceCounter
+                        )
+                        pageToggleWasDraggedToKey = true
+                        showKeyPopup(for: targetKey, character: base, touchID: tid)
+                    }
+                } else if targetKey == nil || targetKey?.action == .pageToggle {
+                    pendingCommits.removeValue(forKey: tid)
+                    dismissKeyPopup(for: tid, immediate: true)
+                    if let targetKey {
+                        updateHighlightedKey(for: tid, to: targetKey)
+                    }
+                }
+                continue
+            }
+
+            // K1: Slide-to-correct on pending character/action keys
+            if let existing = pendingCommits[tid] {
+                if pt.y < -28 {
+                    // Dragged far above keyboard -> cancel tap cleanly
+                    longPressTimers[tid]?.invalidate()
+                    longPressTimers[tid] = nil
+                    pendingCommits.removeValue(forKey: tid)
+                    dismissKeyPopup(for: tid, immediate: true)
+                    updateHighlightedKey(for: tid, to: nil)
+                    continue
+                }
+
+                guard let newKey = nearestKey(to: pt) else { continue }
+                if newKey !== existing.key {
+                    // Do not slide a character tap into Shift/Backspace/Space accidentally if user slides off;
+                    // allow retargeting cleanly across character keys or back onto original action key.
+                    longPressTimers[tid]?.invalidate()
+                    longPressTimers[tid] = nil
+                    updateHighlightedKey(for: tid, to: newKey)
+
+                    if case .character(let base) = newKey.action {
+                        let shiftNow = existing.shiftAtTouch
+                        let char = page == .letters
+                            ? KeyboardLayoutEngine.displayCharacter(base, shift: shiftNow)
+                            : base
+                        pendingCommits[tid] = PendingKeyTouch(
+                            key: newKey,
+                            touchPoint: normalizedTouchPoint(for: pt),
+                            shiftAtTouch: shiftNow,
+                            sequence: existing.sequence
+                        )
+                        showKeyPopup(for: newKey, character: char, touchID: tid)
+                        scheduleLongPressIfNeeded(for: newKey, touchID: tid, shiftAtTouch: shiftNow, insertedChar: char)
+                    } else if newKey.action == .returnKey && isReturnKeyEnabled || newKey.action == .symbolSubpage || newKey.action == .globe {
+                        pendingCommits[tid] = PendingKeyTouch(
+                            key: newKey,
+                            touchPoint: nil,
+                            shiftAtTouch: existing.shiftAtTouch,
+                            sequence: existing.sequence
+                        )
+                        dismissKeyPopup(for: tid, immediate: true)
+                    } else {
+                        pendingCommits.removeValue(forKey: tid)
+                        dismissKeyPopup(for: tid, immediate: true)
+                    }
                 }
             }
         }
@@ -472,18 +801,89 @@ final class NativeKeyboardGridView: UIView {
         }
     }
 
+    private func updateHighlightedKey(for tid: ObjectIdentifier, to newKey: KeyCapView?) {
+        if let oldKey = activeTouches[tid], oldKey !== newKey {
+            activeTouches.removeValue(forKey: tid)
+            if !activeTouches.values.contains(where: { $0 === oldKey }) {
+                oldKey.setHighlighted(false)
+            }
+        }
+        if let newKey {
+            activeTouches[tid] = newKey
+            newKey.setHighlighted(true)
+        }
+    }
+
+    private func commitAllPendingTouches(excluding excludedTID: ObjectIdentifier) {
+        let toCommit = pendingCommits
+            .filter { $0.key != excludedTID && $0.key != activeShiftTouchID && $0.key != activePageToggleTouchID }
+            .sorted { $0.value.sequence < $1.value.sequence }
+
+        for (tid, pending) in toCommit {
+            pendingCommits.removeValue(forKey: tid)
+            longPressTimers[tid]?.invalidate()
+            longPressTimers[tid] = nil
+            dismissKeyPopup(for: tid, immediate: true)
+            commitPendingKey(pending, fromTouchID: tid)
+        }
+    }
+
+    private func commitPendingKey(_ pending: PendingKeyTouch, fromTouchID tid: ObjectIdentifier) {
+        if pending.key.action == .returnKey && !isReturnKeyEnabled {
+            return
+        }
+        UIDevice.current.playInputClick()
+        if case .character = pending.key.action,
+           activeShiftTouchID != nil,
+           tid != activeShiftTouchID {
+            shiftChordUsedLetter = true
+        }
+        fireKeyAction(pending.key.action, touchPoint: pending.touchPoint, shiftOverride: pending.shiftAtTouch)
+    }
+
     private func finishTouch(_ tid: ObjectIdentifier, cancelled: Bool) {
         longPressTimers[tid]?.invalidate()
         longPressTimers[tid] = nil
         dismissKeyPopup(for: tid, immediate: false)
 
+        // K1: Accent callout inserts the chosen character directly on release (no prior unaccented letter was inserted!)
         if accentTouchID == tid {
             let chosen = accentCalloutPopup?.selectedCharacter
-            let original = accentOriginalChar
+            pendingCommits.removeValue(forKey: tid)
             dismissAccentCallout()
-            if !cancelled, let chosen, chosen != original {
-                onAccentReplace?(chosen)
+            if !cancelled, let chosen {
+                UIDevice.current.playInputClick()
+                if activeShiftTouchID != nil && tid != activeShiftTouchID {
+                    shiftChordUsedLetter = true
+                }
+                if let onCharacterTapWithPoint {
+                    onCharacterTapWithPoint(chosen, nil)
+                } else {
+                    onCharacterTap?(chosen)
+                }
             }
+        } else if let pending = pendingCommits.removeValue(forKey: tid) {
+            if !cancelled {
+                commitPendingKey(pending, fromTouchID: tid)
+                if tid == activePageToggleTouchID && pageToggleWasDraggedToKey {
+                    setPage(.letters)
+                    onPageChange?(.letters)
+                }
+            }
+        }
+
+        if tid == activeShiftTouchID {
+            activeShiftTouchID = nil
+            let usedChord = shiftChordUsedLetter
+            shiftChordUsedLetter = false
+            if usedChord && shift != .capsLock {
+                onShiftChordEnd?()
+            }
+        }
+
+        if tid == activePageToggleTouchID {
+            activePageToggleTouchID = nil
+            pageToggleWasDraggedToKey = false
         }
 
         if trackpadTouchID == tid {
@@ -494,6 +894,7 @@ final class NativeKeyboardGridView: UIView {
         } else if pendingSpaceTouchID == tid {
             pendingSpaceTouchID = nil
             if !cancelled {
+                UIDevice.current.playInputClick()
                 onSpaceTap?()
             }
         }
@@ -514,6 +915,11 @@ final class NativeKeyboardGridView: UIView {
             timer.invalidate()
         }
         longPressTimers.removeAll()
+        pendingCommits.removeAll()
+        activeShiftTouchID = nil
+        shiftChordUsedLetter = false
+        activePageToggleTouchID = nil
+        pageToggleWasDraggedToKey = false
         pendingSpaceTouchID = nil
         if trackpadTouchID != nil {
             trackpadTouchID = nil
@@ -537,7 +943,7 @@ final class NativeKeyboardGridView: UIView {
 
     private func scheduleSpaceTrackpadTimer(touchID: ObjectIdentifier) {
         longPressTimers[touchID]?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: timings.spaceTrackpadHoldDelay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.pendingSpaceTouchID == touchID else { return }
                 self.activateTrackpadMode(for: touchID, currentX: self.trackpadLastX)
@@ -561,6 +967,7 @@ final class NativeKeyboardGridView: UIView {
         longPressTimers[touchID]?.invalidate()
         longPressTimers[touchID] = nil
         pendingSpaceTouchID = nil
+        UIDevice.current.playInputClick()
         onSpaceTap?()
     }
 
@@ -573,6 +980,14 @@ final class NativeKeyboardGridView: UIView {
         }
     }
 
+    private var effectiveIsDark: Bool {
+        switch forcedAppearance {
+        case .dark: return true
+        case .light: return false
+        case .default: return traitCollection.userInterfaceStyle == .dark
+        }
+    }
+
     private func showKeyPopup(for key: KeyCapView, character: String, touchID: ObjectIdentifier) {
         dismissKeyPopup(for: touchID, immediate: true)
         let popup: KeyPressPopupView
@@ -582,7 +997,7 @@ final class NativeKeyboardGridView: UIView {
             popup = KeyPressPopupView()
             addSubview(popup)
         }
-        let isDark = traitCollection.userInterfaceStyle == .dark
+        let isDark = effectiveIsDark
         let isBold = traitCollection.legibilityWeight == .bold
         popup.present(
             character: character,
@@ -608,26 +1023,48 @@ final class NativeKeyboardGridView: UIView {
         }
     }
 
-    /// Unbounded full-surface Voronoi key resolution:
-    /// A tap ANYWHERE between two keys or in the outer margins ALWAYS resolves to the closest key
-    /// (zero dead pixels across the entire keyboard, with slight priority for letter keys over modifiers in gaps).
+    /// Dynamic bigram-weighted Voronoi key resolution (K5):
+    /// - A direct tap inside a key's inner core ALWAYS resolves deterministically to that key.
+    /// - In edge / inter-key gap zones, probable next letters (FR/EN character bigrams weighted by P(lang))
+    ///   receive a subtle target expansion bonus so rapid mobile typing hits the intended letter more often.
     private func nearestKey(to point: CGPoint) -> KeyCapView? {
-        for key in allKeys where key.frame.contains(point) {
-            return key
+        // 1. Direct inner-core hit (inset by 4 pt horizontally/vertically): never overridden by bigram bias
+        for key in allKeys {
+            let core = key.frame.insetBy(dx: 4, dy: 4)
+            if !core.isNull && core.contains(point) {
+                return key
+            }
         }
+
+        // 2. Edge / gap resolution with dynamic FR/EN character bigram weighting (letters page only)
+        let applyBigramBias = (page == .letters && !inputProfile.isNumericPad)
         var bestKey: KeyCapView?
         var bestScore: CGFloat = .greatestFiniteMagnitude
+
         for key in allKeys {
             let f = key.frame
             let dx = max(f.minX - point.x, 0, point.x - f.maxX)
             let dy = max(f.minY - point.y, 0, point.y - f.maxY)
-            // Primary metric: Euclidean distance to key rect; subtle -2pt favor for letters in gaps
-            var dist = hypot(dx, dy)
-            if case .character = key.action {
-                dist = max(0, dist - 2.0)
+            var score = hypot(dx, dy)
+
+            if case .character(let base) = key.action {
+                score = max(0, score - 2.0)
+                if applyBigramBias && base.count == 1 {
+                    // Use distance to center slightly when comparing two adjacent edges
+                    let centerDist = hypot(point.x - f.midX, point.y - f.midY)
+                    let bias = CGFloat(
+                        CharacterBigramModel.hitTargetBiasPoints(
+                            candidate: base,
+                            after: previousCharacterForBias,
+                            languageProbabilities: languageProbabilitiesForBias,
+                            maxBonusPoints: 5.5
+                        )
+                    )
+                    score = score + centerDist * 0.12 - bias
+                }
             }
-            if dist < bestScore {
-                bestScore = dist
+            if score < bestScore {
+                bestScore = score
                 bestKey = key
             }
         }
@@ -637,6 +1074,7 @@ final class NativeKeyboardGridView: UIView {
     /// Converts a UIKit touch point into normalized key-unit coordinates for `SpatialKeyboardModel` (P3).
     private func normalizedTouchPoint(for point: CGPoint) -> KeyboardTouchPoint? {
         guard page == .letters,
+              !inputProfile.isNumericPad,
               let firstRow = rowKeys.first,
               firstRow.count >= 2 else {
             return nil
@@ -651,11 +1089,16 @@ final class NativeKeyboardGridView: UIView {
         )
     }
 
-    private func fireKeyAction(_ action: NativeKeyAction, touchPoint: KeyboardTouchPoint? = nil) {
+    private func fireKeyAction(
+        _ action: NativeKeyAction,
+        touchPoint: KeyboardTouchPoint? = nil,
+        shiftOverride: ShiftState? = nil
+    ) {
         switch action {
         case .character(let base):
-            let char = page == .letters
-                ? KeyboardLayoutEngine.displayCharacter(base, shift: shift)
+            let activeShift = shiftOverride ?? shift
+            let char = (page == .letters && !inputProfile.isNumericPad)
+                ? KeyboardLayoutEngine.displayCharacter(base, shift: activeShift)
                 : base
             if let onCharacterTapWithPoint {
                 onCharacterTapWithPoint(char, touchPoint)
@@ -686,7 +1129,9 @@ final class NativeKeyboardGridView: UIView {
             onSpaceTap?()
 
         case .returnKey:
-            onReturnTap?()
+            if isReturnKeyEnabled {
+                onReturnTap?()
+            }
         }
     }
 
@@ -720,7 +1165,7 @@ final class NativeKeyboardGridView: UIView {
             defaultIndex = 0
         }
 
-        let isDark = traitCollection.userInterfaceStyle == .dark
+        let isDark = effectiveIsDark
         let isBold = traitCollection.legibilityWeight == .bold
         callout.present(
             options: orderedItems,
@@ -754,7 +1199,7 @@ final class NativeKeyboardGridView: UIView {
         case .character(let base):
             let variants = KeyboardLayoutEngine.longPressVariants(for: base, page: page, shift: shiftAtTouch)
             guard !variants.isEmpty, let insertedChar else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: timings.accentLongPressDelay, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, let activeKey = self.activeTouches[touchID], activeKey.action == action else { return }
                     self.presentAccentCallout(
@@ -768,7 +1213,7 @@ final class NativeKeyboardGridView: UIView {
             longPressTimers[touchID] = timer
 
         case .backspace:
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.34, repeats: false) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: timings.backspaceHoldDelay, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeTouches[touchID]?.action == .backspace else { return }
                     self.backspaceLongPressActive = true
@@ -802,7 +1247,7 @@ final class NativeKeyboardGridView: UIView {
     }
 
     private func currentVisualStyle() -> VisualStyle {
-        let isDark = traitCollection.userInterfaceStyle == .dark
+        let isDark = effectiveIsDark
         let isBold = traitCollection.legibilityWeight == .bold
         let highContrast = traitCollection.accessibilityContrast == .high
 

@@ -58,23 +58,38 @@ public struct KeyboardSuggestion: Equatable, Sendable, Identifiable {
     }
 }
 
-/// Platform-independent snapshot of the host text field's input traits (P7).
+/// Platform-independent snapshot of the host text field's input traits (P7 + K2).
 public struct KeyboardFieldTraits: Equatable, Sendable {
     public let autocorrectionDisabled: Bool
     public let spellCheckingDisabled: Bool
     public let isSecureTextEntry: Bool
     public let isNonProseKeyboardType: Bool
+    public let autocapitalization: KeyboardAutoCapitalizationMode
+    public let returnKeyStyle: KeyboardReturnKeyStyle
+    public let enablesReturnKeyAutomatically: Bool
+    public let inputProfile: KeyboardInputProfile
+    public let appearance: KeyboardColorAppearance
 
     public init(
         autocorrectionDisabled: Bool = false,
         spellCheckingDisabled: Bool = false,
         isSecureTextEntry: Bool = false,
-        isNonProseKeyboardType: Bool = false
+        isNonProseKeyboardType: Bool = false,
+        autocapitalization: KeyboardAutoCapitalizationMode = .sentences,
+        returnKeyStyle: KeyboardReturnKeyStyle = .default,
+        enablesReturnKeyAutomatically: Bool = false,
+        inputProfile: KeyboardInputProfile = .standard,
+        appearance: KeyboardColorAppearance = .default
     ) {
         self.autocorrectionDisabled = autocorrectionDisabled
         self.spellCheckingDisabled = spellCheckingDisabled
         self.isSecureTextEntry = isSecureTextEntry
         self.isNonProseKeyboardType = isNonProseKeyboardType
+        self.autocapitalization = autocapitalization
+        self.returnKeyStyle = returnKeyStyle
+        self.enablesReturnKeyAutomatically = enablesReturnKeyAutomatically
+        self.inputProfile = inputProfile
+        self.appearance = appearance
     }
 
     public static let standard = KeyboardFieldTraits()
@@ -88,7 +103,7 @@ public struct KeyboardFieldTraits: Equatable, Sendable {
     }
 
     public var shouldSuppressSuggestions: Bool {
-        isSecureTextEntry
+        isSecureTextEntry || inputProfile.isNumericPad
     }
 }
 
@@ -169,21 +184,59 @@ public enum KeyboardLayoutEngine {
         return shift.isUppercased ? variants.map { $0.uppercased() } : variants
     }
 
-    public static func shouldAutoCapitalize(contextBeforeInput: String?) -> Bool {
-        guard let context = contextBeforeInput, !context.isEmpty else {
-            return true
-        }
-        if context.hasSuffix("\n") {
-            return true
-        }
-        let trimmedTrailingSpaces = context.replacingOccurrences(of: #" +$"#, with: "", options: .regularExpression)
-        guard trimmedTrailingSpaces.count < context.count else {
+    public static func shouldAutoCapitalize(
+        contextBeforeInput: String?,
+        mode: KeyboardAutoCapitalizationMode = .sentences
+    ) -> Bool {
+        switch mode {
+        case .none:
             return false
-        }
-        guard let lastNonSpace = trimmedTrailingSpaces.last else {
+        case .allCharacters:
             return true
+        case .words:
+            guard let context = contextBeforeInput, !context.isEmpty else {
+                return true
+            }
+            guard let last = context.last else { return true }
+            return !last.isLetter && !last.isNumber
+        case .sentences:
+            guard let context = contextBeforeInput, !context.isEmpty else {
+                return true
+            }
+            if context.hasSuffix("\n") {
+                return true
+            }
+            let trimmedTrailingSpaces = context.replacingOccurrences(of: #" +$"#, with: "", options: .regularExpression)
+            guard trimmedTrailingSpaces.count < context.count else {
+                return false
+            }
+            guard let lastNonSpace = trimmedTrailingSpaces.last else {
+                return true
+            }
+            return lastNonSpace == "." || lastNonSpace == "!" || lastNonSpace == "?"
         }
-        return lastNonSpace == "." || lastNonSpace == "!" || lastNonSpace == "?"
+    }
+
+    /// Returns `true` when typing `character` on the numbers/symbols page should automatically switch back to letters (K5).
+    public static func shouldReturnToLettersAfterTyping(_ character: String, currentPage: KeyboardPage) -> Bool {
+        guard currentPage != .letters else { return false }
+        return character == "'" || character == "\u{2019}"
+    }
+
+    /// 3-column numeric keypad rows for `.numberPad`, `.decimalPad`, and `.phonePad` (K2).
+    public static func numericPadRows(for profile: KeyboardInputProfile) -> [[String]] {
+        let bottomLeft: String
+        switch profile {
+        case .decimalPad: bottomLeft = ","
+        case .phonePad: bottomLeft = "+"
+        default: bottomLeft = ""
+        }
+        return [
+            ["1", "2", "3"],
+            ["4", "5", "6"],
+            ["7", "8", "9"],
+            [bottomLeft, "0"],
+        ]
     }
 
     public static func shouldInsertPeriodOnDoubleSpace(contextBeforeInput: String?) -> Bool {
