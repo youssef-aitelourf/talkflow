@@ -18,6 +18,7 @@ public enum KeyboardTextContentType: String, Equatable, Sendable {
     case addressState
     case organizationName
     case username
+    case sensitive // passwords, oneTimeCode, creditCardNumber, etc. (never learn!)
 }
 
 /// Personal user info stored locally in the encrypted App Group container for homemade AutoFill (K6.4).
@@ -130,6 +131,9 @@ public enum UserProfileAutofillEngine {
         let lowerPrefix = trimmedPrefix.lowercased()
         let replaceLen: Int? = trimmedPrefix.isEmpty ? 0 : trimmedPrefix.count
 
+        // Never suggest autofill on sensitive system fields (passwords, OTP, credit cards)
+        guard contentType != .sensitive else { return [] }
+
         // 1. Explicit textContentType match -> show immediately on focus (even when field is empty!)
         if contentType != .none {
             var values: [(text: String, icon: String)] = []
@@ -183,7 +187,7 @@ public enum UserProfileAutofillEngine {
                 case .organizationName:
                     let org = profile.organization.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !org.isEmpty { values.append((org, "building.2.fill")) }
-                case .none:
+                case .none, .sensitive:
                     break
                 }
             }

@@ -11,6 +11,8 @@ struct SettingsView: View {
     @State private var newSnippetTrigger: String = ""
     @State private var newSnippetExpansion: String = ""
     @State private var keychainFeedback: String?
+    @State private var showResetCorrectorAlert: Bool = false
+    @State private var correctorResetFeedback: String?
 
     var body: some View {
         NavigationStack {
@@ -44,6 +46,15 @@ struct SettingsView: View {
                 syncDraftsForCurrentProvider()
                 viewModel.connectionTestState = .idle
                 keychainFeedback = nil
+            }
+            .alert("Réinitialiser le correcteur ?", isPresented: $showResetCorrectorAlert) {
+                Button("Annuler", role: .cancel) {}
+                Button("Réinitialiser", role: .destructive) {
+                    viewModel.resetKeyboardCorrectorDictionary()
+                    correctorResetFeedback = "Dictionnaire du correcteur réinitialisé."
+                }
+            } message: {
+                Text("Tous les mots et prédictions appris automatiquement par le clavier seront effacés (ton dictionnaire personnel et tes snippets sont conservés).")
             }
         }
     }
@@ -362,10 +373,22 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            Button(role: .destructive) {
+                showResetCorrectorAlert = true
+            } label: {
+                Label("Réinitialiser le dictionnaire du correcteur", systemImage: "arrow.counterclockwise")
+            }
+
+            if let correctorResetFeedback {
+                Text(correctorResetFeedback)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         } header: {
             Text("Mots appris par le clavier")
         } footer: {
-            Text("Glisse vers la gauche pour oublier un mot (supprimé aussi du correcteur système iOS).")
+            Text("Glisse vers la gauche pour oublier un mot, ou réinitialise tout l’apprentissage du clavier (supprimé aussi du correcteur système iOS).")
         }
     }
 

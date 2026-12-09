@@ -155,6 +155,7 @@ final class KeyboardViewController: UIInputViewController {
     private let textCheckerBacking = UITextCheckerBacking()
     private let correctionEngine = BilingualCorrectionEngine()
     private let vocabularyStore = KeyboardVocabularyStore()
+    private let clipboardTracker = ClipboardOfferTracker()
     private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
     private let selectionGenerator = UISelectionFeedbackGenerator()
     private var lastTrackpadHapticTime: CFTimeInterval = 0
@@ -179,6 +180,7 @@ final class KeyboardViewController: UIInputViewController {
     private var shift: ShiftState = .once
     private var selectedStyle: DictationStyle = .natural
     private var showLetterKeys: Bool = true
+    private var isPrivateMode: Bool = false
     private var oneHandedMode: KeyboardOneHandedMode = .full
     private var frenchSpaceBeforePunctuation: Bool = false
     private var dictationMode: KeyboardDictationMode = .idle
@@ -194,6 +196,10 @@ final class KeyboardViewController: UIInputViewController {
     private var lastSmartInsertedSuggestionSpace: Bool = false
     private var heightConstraint: NSLayoutConstraint?
     private var contextSyncTracker = ContextSyncTracker()
+    private var hasManualShiftOverride = false
+    private var hasTypedInCurrentPresentation = false
+    private var lastSelectionContextBeforeInput: String?
+    private var lastAppliedResetTimestamp: TimeInterval = 0
     private var lastSpaceTapDate: Date = .distantPast
     private var lastShiftTapDate: Date = .distantPast
     private var backspaceRepeatTask: Task<Void, Never>?
@@ -238,7 +244,9 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.onCloseAccents = { [weak self] in self?.setActiveAccents([]) }
         topBarView.onInsertAvailableText = { [weak self] text in self?.insertDictatedText(text) }
         topBarView.onPasteTap = { [weak self] in self?.handlePasteTap() }
+        topBarView.onDismissPasteTap = { [weak self] in self?.handleDismissPasteTap() }
         topBarView.onCycleOneHandedMode = { [weak self] in self?.cycleOneHandedMode() }
+        topBarView.onTogglePrivateMode = { [weak self] in self?.togglePrivateMode() }
         contentContainerView.addSubview(topBarView)
 
         // 2. Pure UIKit 120 Hz Edge-to-Edge Multi-Touch Voronoi Grid (zero dead zones in outer margins or gaps!)
@@ -331,6 +339,10 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         contextSyncTracker.reset()
+        hasManualShiftOverride = false
+        hasTypedInCurrentPresentation = false
+        lastSelectionContextBeforeInput = textDocumentProxy.documentContextBeforeInput
+        clipboardTracker.beginNewFieldSession()
         refreshFieldTraitsAndSync(forceAutoCapReset: true)
 
         if hasFullAccess {
@@ -348,6 +360,10 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidAppear(animated)
         // K5: Re-assert fixed height after initial presentation (works around iOS 27 height/17pt strip bugs)
         reassertKeyboardHeight()
+        // Resync late-arriving host field traits & auto-cap before the user begins typing
+        if !hasTypedInCurrentPresentation && !hasManualShiftOverride {
+            refreshFieldTraitsAndSync(forceAutoCapReset: true)
+        }
     }
 
     @objc private func handleHostWillEnterForeground() {
@@ -355,6 +371,7 @@ final class KeyboardViewController: UIInputViewController {
         if hasFullAccess {
             userProfile = bridge.readUserProfile()
         }
+        clipboardTracker.beginNewFieldSession()
         refreshClipboardBannerState()
         refreshFieldTraitsAndSync(forceAutoCapReset: false)
     }
@@ -459,31 +476,50 @@ final class KeyboardViewController: UIInputViewController {
 
     override func selectionDidChange(_ textInput: (any UITextInput)?) {
         super.selectionDidChange(textInput)
-        // K4: Always resync auto-cap, field traits, hit-target bias, and suggestions when cursor moves
-        contextSyncTracker.reset()
-        currentWordTouchPoints.removeAll(keepingCapacity: true)
-        lastAutoCorrection = nil
-        cachedAutoCorrectCheck = nil
-        refreshFieldTraitsAndSync(forceAutoCapReset: true)
-        scheduleSuggestionUpdate(delayMs: 35)
-    }
-
-    override func textDidChange(_ textInput: (any UITextInput)?) {
-        super.textDidChange(textInput)
-        // K4: Compare actual host context against expected local edit instead of a brittle 0.14s timer
         let actualContext = textDocumentProxy.documentContextBeforeInput
-        if contextSyncTracker.consumeIfExpectedEcho(actualContextBeforeInput: actualContext) {
-            refreshReturnKeyEnabledStateOnly()
-            return
+        let contextMoved = actualContext != lastSelectionContextBeforeInput
+        lastSelectionContextBeforeInput = actualContext
+        // K4: Always resync auto-cap, field traits, hit-target bias, and suggestions when cursor moves,
+        // while respecting a manual Shift tap if the cursor hasn't actually moved.
+        contextSyncTracker.reset()
+        if contextMoved {
+            hasManualShiftOverride = false
         }
         currentWordTouchPoints.removeAll(keepingCapacity: true)
         lastAutoCorrection = nil
         cachedAutoCorrectCheck = nil
-        refreshFieldTraitsAndSync(forceAutoCapReset: true)
+        refreshFieldTraitsAndSync(forceAutoCapReset: true, respectManualOverride: !contextMoved)
+        scheduleSuggestionUpdate(delayMs: 35)
+    }
+
+    override func textWillChange(_ textInput: (any UITextInput)?) {
+        super.textWillChange(textInput)
+    }
+
+    override func textDidChange(_ textInput: (any UITextInput)?) {
+        super.textDidChange(textInput)
+        // K4: Compare actual host context against our queued expected local edits (bridging IPC lag)
+        let actualContext = textDocumentProxy.documentContextBeforeInput
+        if contextSyncTracker.consumeIfExpectedEcho(actualContextBeforeInput: actualContext) {
+            lastSelectionContextBeforeInput = actualContext
+            refreshReturnKeyEnabledStateOnly()
+            return
+        }
+        let contextChanged = actualContext != lastSelectionContextBeforeInput
+        lastSelectionContextBeforeInput = actualContext
+        if contextChanged {
+            hasManualShiftOverride = false
+            clipboardTracker.beginNewFieldSession()
+            refreshClipboardBannerState()
+        }
+        currentWordTouchPoints.removeAll(keepingCapacity: true)
+        lastAutoCorrection = nil
+        cachedAutoCorrectCheck = nil
+        refreshFieldTraitsAndSync(forceAutoCapReset: true, respectManualOverride: !contextChanged)
         scheduleSuggestionUpdate(delayMs: 40)
     }
 
-    private func refreshFieldTraitsAndSync(forceAutoCapReset: Bool) {
+    private func refreshFieldTraitsAndSync(forceAutoCapReset: Bool, respectManualOverride: Bool = true) {
         let nextTraits = currentFieldTraits()
         let profileChanged = nextTraits.inputProfile != lastAppliedInputProfile
         fieldTraits = nextTraits
@@ -491,6 +527,7 @@ final class KeyboardViewController: UIInputViewController {
 
         // K6.1: `.numbersAndPunctuation` opens directly on page 123 (user can still switch back to ABC)
         if profileChanged {
+            hasManualShiftOverride = false
             if nextTraits.fieldContext.startsOnNumbersPage {
                 page = .numbers
             } else if page != .letters && !nextTraits.inputProfile.isNumericPad {
@@ -500,7 +537,10 @@ final class KeyboardViewController: UIInputViewController {
 
         isReturnKeyEnabled = !fieldTraits.enablesReturnKeyAutomatically || textDocumentProxy.hasText
         applyForcedAppearance(fieldTraits.appearance)
-        syncAutoCapitalization(allowDeactivate: forceAutoCapReset)
+        syncAutoCapitalization(
+            allowDeactivate: forceAutoCapReset,
+            respectManualOverride: respectManualOverride
+        )
         updateHitTargetBias()
         syncViewsState()
     }
@@ -538,6 +578,7 @@ final class KeyboardViewController: UIInputViewController {
     private func syncViewsState() {
         topBarView.setSelectedStyle(selectedStyle)
         topBarView.setOneHandedMode(oneHandedMode)
+        topBarView.setPrivateMode(isPrivateMode)
         topBarView.setTypingMode(showLetterKeys: showLetterKeys, hasFullAccess: hasFullAccess)
         topBarView.setMode(dictationMode, recordingSeconds: recordingSeconds)
 
@@ -736,21 +777,42 @@ final class KeyboardViewController: UIInputViewController {
         triggerKeyHaptic(strong: false)
     }
 
-    /// K6.6: Checks ONLY `UIPasteboard.general.hasStrings` (never reads `.string` automatically, zero iOS paste banner).
+    /// Checks ONLY `UIPasteboard.general.changeCount` + `hasStrings` via `ClipboardOfferTracker`
+    /// (never reads `.string` automatically, zero iOS paste banner, auto-expires after 2 min).
     private func refreshClipboardBannerState() {
         guard hasFullAccess else {
             topBarView.setClipboardAvailable(false)
             return
         }
-        topBarView.setClipboardAvailable(UIPasteboard.general.hasStrings)
+        let offer = clipboardTracker.shouldOfferPaste(
+            changeCount: UIPasteboard.general.changeCount,
+            hasStrings: UIPasteboard.general.hasStrings
+        )
+        topBarView.setClipboardAvailable(offer)
+    }
+
+    private func dismissClipboardForTypingSession() {
+        clipboardTracker.hideForCurrentTypingSession()
+        topBarView.setClipboardAvailable(false)
+    }
+
+    private func handleDismissPasteTap() {
+        clipboardTracker.markConsumedOrDismissed(changeCount: UIPasteboard.general.changeCount)
+        topBarView.setClipboardAvailable(false)
+        triggerKeyHaptic(strong: false)
     }
 
     private func handlePasteTap() {
+        let changeCount = UIPasteboard.general.changeCount
+        clipboardTracker.markConsumedOrDismissed(changeCount: changeCount)
+        topBarView.setClipboardAvailable(false)
+
         guard hasFullAccess, let pasted = UIPasteboard.general.string, !pasted.isEmpty else {
-            topBarView.setClipboardAvailable(false)
             return
         }
-        let before = textDocumentProxy.documentContextBeforeInput
+        hasManualShiftOverride = false
+        hasTypedInCurrentPresentation = true
+        let before = contextSyncTracker.effectiveContextBeforeInput(proxyContext: textDocumentProxy.documentContextBeforeInput)
         recordExpectedLocalEdit(contextBefore: before, inserted: pasted)
         textDocumentProxy.insertText(pasted)
         lastAutoCorrection = nil
@@ -758,9 +820,20 @@ final class KeyboardViewController: UIInputViewController {
         cachedAutoCorrectCheck = nil
         currentWordTouchPoints.removeAll(keepingCapacity: true)
         refreshReturnKeyEnabledStateOnly()
-        syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + pasted)
+        syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + pasted, respectManualOverride: false)
         scheduleSuggestionUpdate(delayMs: 50)
         triggerKeyHaptic(strong: false)
+    }
+
+    private func togglePrivateMode() {
+        isPrivateMode.toggle()
+        topBarView.setPrivateMode(isPrivateMode)
+        triggerKeyHaptic(strong: false)
+        flashStatus(isPrivateMode ? "Mode privé actif (apprentissage en pause)" : "Mode privé désactivé")
+    }
+
+    private var isLearningAllowed: Bool {
+        !isPrivateMode && !fieldTraits.shouldSuppressLearning
     }
 
     private func setDictationMode(_ mode: KeyboardDictationMode) {
@@ -846,38 +919,58 @@ final class KeyboardViewController: UIInputViewController {
 
     private func syncUnlearnedWordsFromHostApp() {
         vocabularyStore.reload()
-        let unlearned = vocabularyStore.drainPendingUnlearnWords()
-        guard !unlearned.isEmpty else { return }
-        for word in unlearned {
-            UITextChecker.unlearnWord(word)
-            let lower = word.lowercased()
-            knownVocabulary.removeValue(forKey: lower)
-            ignoredWords.remove(lower)
-            learnedWordsList.removeAll { $0.caseInsensitiveCompare(word) == .orderedSame }
+        let resetTimestamp = vocabularyStore.lastResetTimestamp
+        let didFullReset = resetTimestamp > 0 && resetTimestamp > lastAppliedResetTimestamp
+        if didFullReset {
+            lastAppliedResetTimestamp = resetTimestamp
+            for word in learnedWordsList {
+                UITextChecker.unlearnWord(word)
+            }
+            knownVocabulary.removeAll()
+            ignoredWords.removeAll()
+            learnedWordsList.removeAll()
+            UserDefaults.standard.removeObject(forKey: Self.learnedWordsStorageKey)
         }
-        UserDefaults.standard.set(learnedWordsList, forKey: Self.learnedWordsStorageKey)
-        correctionEngine.clearCache()
+
+        let unlearned = vocabularyStore.drainPendingUnlearnWords()
+        if !unlearned.isEmpty {
+            for word in unlearned {
+                UITextChecker.unlearnWord(word)
+                let lower = word.lowercased()
+                knownVocabulary.removeValue(forKey: lower)
+                ignoredWords.remove(lower)
+                learnedWordsList.removeAll { $0.caseInsensitiveCompare(word) == .orderedSame }
+            }
+            UserDefaults.standard.set(learnedWordsList, forKey: Self.learnedWordsStorageKey)
+        }
+        if didFullReset || !unlearned.isEmpty {
+            correctionEngine.clearCache()
+        }
     }
 
     private func rememberUserWord(_ word: String) {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return }
         let lower = trimmed.lowercased()
+        // Always stop auto-correcting this word for the rest of the current typing session
         ignoredWords.insert(lower)
-        // Don't permanently suppress explicit iOS Text Replacement shortcuts across sessions
+        // Don't permanently learn in Private Mode, search/URL/no-autocorrect fields, or if blocked by filter
+        guard isLearningAllowed else { return }
         guard lexiconReplacements[lower] == nil else { return }
+        guard VocabularyLearningFilter.isEligibleForLearning(trimmed, explicit: true) else { return }
+
         knownVocabulary[lower] = trimmed
         let probs = correctionEngine.languageModel.currentProbabilities
         let inferredLang: BilingualLanguage? = probs.french >= 0.60 ? .french : (probs.english >= 0.60 ? .english : nil)
-        vocabularyStore.protectExplicitWord(trimmed, language: inferredLang)
-        UITextChecker.learnWord(trimmed)
-
-        learnedWordsList.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-        learnedWordsList.append(trimmed)
-        if learnedWordsList.count > 500 {
-            learnedWordsList.removeFirst(learnedWordsList.count - 500)
+        if vocabularyStore.protectExplicitWord(trimmed, language: inferredLang) {
+            UITextChecker.learnWord(trimmed)
+            learnedWordsList.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+            learnedWordsList.append(trimmed)
+            if learnedWordsList.count > 500 {
+                learnedWordsList.removeFirst(learnedWordsList.count - 500)
+            }
+            UserDefaults.standard.set(learnedWordsList, forKey: Self.learnedWordsStorageKey)
         }
-        UserDefaults.standard.set(learnedWordsList, forKey: Self.learnedWordsStorageKey)
         correctionEngine.clearCache()
     }
 
@@ -1405,6 +1498,10 @@ final class KeyboardViewController: UIInputViewController {
         case .addressState: return .addressState
         case .organizationName: return .organizationName
         case .username: return .username
+        case .password, .newPassword, .oneTimeCode,
+             .creditCardNumber, .creditCardSecurityCode, .creditCardName,
+             .creditCardType, .creditCardExpiration, .creditCardExpirationMonth, .creditCardExpirationYear:
+            return .sensitive
         default: return .none
         }
     }
@@ -1564,8 +1661,8 @@ final class KeyboardViewController: UIInputViewController {
         let inferredLang: BilingualLanguage? = probs.french >= 0.60 ? .french : (probs.english >= 0.60 ? .english : nil)
 
         guard let finalCorrection = corrected else {
-            // P6 safe learning: only learn passively after >= 3 uses AND never if near a frequent dictionary word
-            if !traits.shouldSuppressLearning {
+            // P6 safe learning: only learn passively after >= 3 uses AND never if near a frequent word / private / blocked
+            if isLearningAllowed {
                 let isNearFrequent = correctionEngine.isNearFrequentWord(currentWord)
                 if vocabularyStore.recordTypedWord(
                     currentWord,
@@ -1595,12 +1692,13 @@ final class KeyboardViewController: UIInputViewController {
             return currentWord
         }()
 
+        recordExpectedLocalEdit(contextBefore: resolvedContext, deletedCount: deleteLen, inserted: finalCorrection)
         for _ in 0..<deleteLen {
             textDocumentProxy.deleteBackward()
         }
         textDocumentProxy.insertText(finalCorrection)
 
-        if !traits.shouldSuppressLearning {
+        if isLearningAllowed {
             vocabularyStore.recordTypedWord(finalCorrection, language: inferredLang, isNearFrequentWord: false)
             if let prevWord, replaceCount == nil {
                 vocabularyStore.recordBigram(previousWord: prevWord, nextWord: finalCorrection)
@@ -1655,7 +1753,7 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.insertText(toInsert)
             lastSmartInsertedSuggestionSpace = traits.smartInsertDeleteEnabled && smart.addedTrailingSpace
 
-            if !traits.shouldSuppressLearning && !suggestion.isAutofill {
+            if isLearningAllowed && !suggestion.isAutofill {
                 let probs = correctionEngine.languageModel.currentProbabilities
                 let inferredLang: BilingualLanguage? = probs.french >= 0.60 ? .french : (probs.english >= 0.60 ? .english : nil)
                 vocabularyStore.recordTypedWord(suggestion.replacementText, language: inferredLang, isNearFrequentWord: false)
@@ -1684,7 +1782,7 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.insertText(toInsert)
             lastSmartInsertedSuggestionSpace = traits.smartInsertDeleteEnabled && appendTrailingSpace
 
-            if !traits.shouldSuppressLearning && !suggestion.isAutofill {
+            if isLearningAllowed && !suggestion.isAutofill {
                 let probs = correctionEngine.languageModel.currentProbabilities
                 let inferredLang: BilingualLanguage? = probs.french >= 0.60 ? .french : (probs.english >= 0.60 ? .english : nil)
                 vocabularyStore.recordTypedWord(suggestion.replacementText, language: inferredLang, isNearFrequentWord: false)
@@ -1694,12 +1792,15 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
 
+        hasManualShiftOverride = false
+        hasTypedInCurrentPresentation = true
+        dismissClipboardForTypingSession()
         currentWordTouchPoints.removeAll(keepingCapacity: true)
         cachedAutoCorrectCheck = nil
         lastAutoCorrection = nil
         topBarView.setSuggestions([])
         refreshReturnKeyEnabledStateOnly()
-        syncAutoCapitalization(allowDeactivate: true)
+        syncAutoCapitalization(allowDeactivate: true, respectManualOverride: false)
         scheduleSuggestionUpdate(delayMs: 30)
         triggerKeyHaptic(strong: false)
     }
@@ -1709,6 +1810,9 @@ final class KeyboardViewController: UIInputViewController {
     /// Inserts a literal string (TLD `.com`, `@`, `#`, `/`, or numeric digit) without smart typography rewriting (K6.1).
     private func handleLiteralStringInsert(_ text: String) {
         topBarView.closeStyleMenuIfOpen()
+        dismissClipboardForTypingSession()
+        hasManualShiftOverride = false
+        hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
             setActiveAccents([])
         }
@@ -1716,7 +1820,7 @@ final class KeyboardViewController: UIInputViewController {
         lastSmartInsertedSuggestionSpace = false
         currentWordTouchPoints.removeAll(keepingCapacity: true)
 
-        let before = textDocumentProxy.documentContextBeforeInput
+        let before = contextSyncTracker.effectiveContextBeforeInput(proxyContext: textDocumentProxy.documentContextBeforeInput)
         recordExpectedLocalEdit(contextBefore: before, inserted: text)
         textDocumentProxy.insertText(text)
         triggerKeyHaptic(strong: false)
@@ -1728,20 +1832,28 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleCharacterTap(_ char: String, touchPoint: KeyboardTouchPoint? = nil) {
         topBarView.closeStyleMenuIfOpen()
+        dismissClipboardForTypingSession()
+        hasManualShiftOverride = false
+        hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
             setActiveAccents([])
         }
         lastAutoCorrection = nil
 
+        let contextBeforeAutoCorrect = contextSyncTracker.effectiveContextBeforeInput(
+            proxyContext: textDocumentProxy.documentContextBeforeInput
+        )
         if char == "." || char == "," || char == "!" || char == "?" || char == ";" || char == ":" {
-            _ = applyAutoCorrectionIfNeeded(suffix: char)
+            _ = applyAutoCorrectionIfNeeded(suffix: char, context: contextBeforeAutoCorrect)
         } else if let ch = char.first, ch.isLetter || ch == "'" || ch == "\u{2019}" || ch == "-" {
             currentWordTouchPoints.append(touchPoint)
         } else {
             currentWordTouchPoints.removeAll(keepingCapacity: true)
         }
 
-        let contextBeforeInsert = textDocumentProxy.documentContextBeforeInput
+        let contextBeforeInsert = contextSyncTracker.effectiveContextBeforeInput(
+            proxyContext: textDocumentProxy.documentContextBeforeInput
+        )
         let transformed = SmartPunctuationEngine.transformTypedCharacter(
             char,
             contextBeforeInput: contextBeforeInsert,
@@ -1771,8 +1883,13 @@ final class KeyboardViewController: UIInputViewController {
             gridView.setPage(.letters)
         }
 
-        // K1: Keep Shift active while physically held (Shift chord: Shift + a + b -> AB)
-        if shift == .once && !gridView.isShiftKeyHeld && fieldTraits.autocapitalization != .allCharacters {
+        // Apple-faithful Shift consumption:
+        // - Keep Shift active while physically held (Shift chord: Shift + a + b -> AB)
+        // - Keep Shift armed after opening quotes/brackets/dashes (`"`, `« `, `(`, `-`) so the first letter is capitalized!
+        if shift == .once
+            && !gridView.isShiftKeyHeld
+            && fieldTraits.autocapitalization != .allCharacters
+            && KeyboardLayoutEngine.shouldDeactivateShiftAfterTyping(transformed.insertText) {
             shift = .off
             gridView.setShift(.off)
         } else if fieldTraits.autocapitalization == .allCharacters && shift == .off {
@@ -1807,6 +1924,7 @@ final class KeyboardViewController: UIInputViewController {
         let now = Date()
         let isDoubleTap = now.timeIntervalSince(lastShiftTapDate) < timings.doubleTapWindow
         lastShiftTapDate = now
+        hasManualShiftOverride = true
 
         if isDoubleTap {
             shift = (shift == .capsLock) ? .off : .capsLock
@@ -1824,11 +1942,15 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleShiftChordEnd() {
         guard shift != .capsLock, fieldTraits.autocapitalization != .allCharacters else { return }
+        hasManualShiftOverride = false
         shift = .off
         gridView.setShift(.off)
     }
 
     private func handleSpaceTap() {
+        dismissClipboardForTypingSession()
+        hasManualShiftOverride = false
+        hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
             setActiveAccents([])
         }
@@ -1836,20 +1958,26 @@ final class KeyboardViewController: UIInputViewController {
         let isDoubleTap = now.timeIntervalSince(lastSpaceTapDate) < timings.doubleTapWindow
         lastSpaceTapDate = now
 
-        let context = textDocumentProxy.documentContextBeforeInput
+        let context = contextSyncTracker.effectiveContextBeforeInput(
+            proxyContext: textDocumentProxy.documentContextBeforeInput
+        )
         if isDoubleTap && KeyboardLayoutEngine.shouldInsertPeriodOnDoubleSpace(contextBeforeInput: context) {
             lastAutoCorrection = nil
             currentWordTouchPoints.removeAll(keepingCapacity: true)
+            let predicted = (context.map { String($0.dropLast()) } ?? "") + ". "
             recordExpectedLocalEdit(contextBefore: context, deletedCount: 1, inserted: ". ")
             textDocumentProxy.deleteBackward()
             textDocumentProxy.insertText(". ")
-            syncAutoCapitalization(allowDeactivate: false, contextOverride: (context.map { String($0.dropLast()) } ?? "") + ". ")
+            syncAutoCapitalization(allowDeactivate: true, contextOverride: predicted, respectManualOverride: false)
         } else {
             _ = applyAutoCorrectionIfNeeded(suffix: " ", context: context)
-            let postCorrectionContext = textDocumentProxy.documentContextBeforeInput
+            let postCorrectionContext = contextSyncTracker.effectiveContextBeforeInput(
+                proxyContext: textDocumentProxy.documentContextBeforeInput
+            )
+            let predicted = (postCorrectionContext ?? "") + " "
             recordExpectedLocalEdit(contextBefore: postCorrectionContext, inserted: " ")
             textDocumentProxy.insertText(" ")
-            syncAutoCapitalization(allowDeactivate: false, contextOverride: (postCorrectionContext ?? "") + " ")
+            syncAutoCapitalization(allowDeactivate: true, contextOverride: predicted, respectManualOverride: false)
         }
 
         if page != .letters {
@@ -1901,12 +2029,17 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleBackspace() {
+        hasManualShiftOverride = false
+        hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
             setActiveAccents([])
         }
 
+        let effectiveBefore = contextSyncTracker.effectiveContextBeforeInput(
+            proxyContext: textDocumentProxy.documentContextBeforeInput
+        )
         if let pendingRevert = lastAutoCorrection,
-           let before = textDocumentProxy.documentContextBeforeInput,
+           let before = effectiveBefore,
            before.hasSuffix(pendingRevert.corrected + pendingRevert.suffix) {
             let deleteCount = pendingRevert.corrected.count + pendingRevert.suffix.count
             for _ in 0..<deleteCount {
@@ -1918,7 +2051,8 @@ final class KeyboardViewController: UIInputViewController {
             currentWordTouchPoints.removeAll(keepingCapacity: true)
             lastAutoCorrection = nil
             refreshReturnKeyEnabledStateOnly()
-            syncAutoCapitalization(allowDeactivate: true)
+            let revertedContext = String(before.dropLast(min(before.count, deleteCount))) + pendingRevert.original
+            syncAutoCapitalization(allowDeactivate: true, contextOverride: revertedContext, respectManualOverride: false)
             scheduleSuggestionUpdate(delayMs: 40)
             triggerKeyHaptic(strong: true)
             return
@@ -1928,7 +2062,7 @@ final class KeyboardViewController: UIInputViewController {
         if !currentWordTouchPoints.isEmpty {
             currentWordTouchPoints.removeLast()
         }
-        let before = textDocumentProxy.documentContextBeforeInput
+        let before = effectiveBefore
         // K6.3: Smart delete right after a suggestion insertion removes the added trailing space as well
         let deleteCount: Int
         if lastSmartInsertedSuggestionSpace,
@@ -1945,7 +2079,8 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.deleteBackward()
         }
         refreshReturnKeyEnabledStateOnly()
-        syncAutoCapitalization(allowDeactivate: true, contextOverride: before.map { String($0.dropLast(min($0.count, deleteCount))) })
+        let postDeleteContext = before.map { String($0.dropLast(min($0.count, deleteCount))) }
+        syncAutoCapitalization(allowDeactivate: true, contextOverride: postDeleteContext, respectManualOverride: false)
         scheduleSuggestionUpdate(delayMs: 75)
         triggerKeyHaptic(strong: true)
     }
@@ -1994,14 +2129,22 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleReturnTap() {
         guard isReturnKeyEnabled else { return }
+        dismissClipboardForTypingSession()
+        hasManualShiftOverride = false
+        hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
             setActiveAccents([])
         }
-        _ = applyAutoCorrectionIfNeeded(suffix: "\n")
+        let contextBeforeAutoCorrect = contextSyncTracker.effectiveContextBeforeInput(
+            proxyContext: textDocumentProxy.documentContextBeforeInput
+        )
+        _ = applyAutoCorrectionIfNeeded(suffix: "\n", context: contextBeforeAutoCorrect)
         lastAutoCorrection = nil
         cachedAutoCorrectCheck = nil
         currentWordTouchPoints.removeAll(keepingCapacity: true)
-        let before = textDocumentProxy.documentContextBeforeInput
+        let before = contextSyncTracker.effectiveContextBeforeInput(
+            proxyContext: textDocumentProxy.documentContextBeforeInput
+        )
         recordExpectedLocalEdit(contextBefore: before, inserted: "\n")
         textDocumentProxy.insertText("\n")
         if page != .letters {
@@ -2010,16 +2153,26 @@ final class KeyboardViewController: UIInputViewController {
         }
         topBarView.setSuggestions([])
         refreshReturnKeyEnabledStateOnly()
-        syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + "\n")
+        syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + "\n", respectManualOverride: false)
         triggerKeyHaptic(strong: true)
     }
 
-    private func syncAutoCapitalization(allowDeactivate: Bool = false, contextOverride: String? = nil) {
+    private func syncAutoCapitalization(
+        allowDeactivate: Bool = false,
+        contextOverride: String? = nil,
+        respectManualOverride: Bool = true
+    ) {
         guard shift != .capsLock else { return }
         guard !gridView.isShiftKeyHeld else { return }
-        let context = contextOverride ?? textDocumentProxy.documentContextBeforeInput
+        if respectManualOverride && hasManualShiftOverride { return }
+        let context = contextOverride ?? contextSyncTracker.effectiveContextBeforeInput(
+            proxyContext: textDocumentProxy.documentContextBeforeInput
+        )
+        let effectiveHasText: Bool? = contextOverride == nil ? textDocumentProxy.hasText : !(context?.isEmpty ?? true)
         let shouldCap = KeyboardLayoutEngine.shouldAutoCapitalize(
             contextBeforeInput: context,
+            contextAfterInput: contextOverride == nil ? textDocumentProxy.documentContextAfterInput : nil,
+            hasText: effectiveHasText,
             mode: fieldTraits.autocapitalization
         )
         if shouldCap {

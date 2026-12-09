@@ -57,6 +57,7 @@ public final class KeyboardVocabularyStore {
     private static let storageKey = "talkflow.keyboard.dailyVocabulary.v1"
     private static let bigramsStorageKey = "talkflow.keyboard.userBigrams.v1"
     private static let pendingUnlearnStorageKey = "talkflow.keyboard.pendingUnlearn.v1"
+    private static let resetTimestampStorageKey = "talkflow.keyboard.resetTimestamp.v1"
 
     private let defaults: UserDefaults
     private let maxEntries: Int
@@ -111,8 +112,7 @@ public final class KeyboardVocabularyStore {
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> Bool {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, trimmed.count <= 32 else { return false }
-        guard trimmed.contains(where: \.isLetter), !trimmed.contains(where: \.isNumber) else { return false }
+        guard VocabularyLearningFilter.isEligibleForLearning(trimmed, explicit: false) else { return false }
 
         let key = trimmed.lowercased()
         let wasPromoted = entries[key]?.isPromoted ?? false
@@ -150,13 +150,15 @@ public final class KeyboardVocabularyStore {
     }
 
     /// Immediately protects a word validated by a strong user signal (`"word"` tap or Backspace undo).
+    /// Returns `true` if the word passed `VocabularyLearningFilter` and was persisted.
+    @discardableResult
     public func protectExplicitWord(
         _ word: String,
         language: BilingualLanguage? = nil,
         now: TimeInterval = Date().timeIntervalSince1970
-    ) {
+    ) -> Bool {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, trimmed.count <= 32 else { return }
+        guard VocabularyLearningFilter.isEligibleForLearning(trimmed, explicit: true) else { return false }
         let key = trimmed.lowercased()
         let existing = entries[key]
         entries[key] = Entry(
@@ -169,6 +171,7 @@ public final class KeyboardVocabularyStore {
         )
         trimIfNeeded()
         flush()
+        return true
     }
 
     /// Returns `true` when the word has been promoted through explicit confirmation or >= 3 safe uses.
@@ -213,6 +216,39 @@ public final class KeyboardVocabularyStore {
         }
     }
 
+    /// Wipes ALL learned words and user bigrams (like Apple's "Reset Keyboard Dictionary"),
+    /// queues all previously learned words for `UITextChecker.unlearnWord`, and records a reset timestamp
+    /// so the keyboard extension clears its in-memory caches on next activation.
+    @discardableResult
+    public func resetAllLearnedData(now: TimeInterval = Date().timeIntervalSince1970) -> [String] {
+        let wordsToUnlearn = Array(Set(entries.values.map(\.display)))
+        entries.removeAll()
+        bigrams.removeAll()
+        unsavedMutations = 0
+        defaults.removeObject(forKey: Self.storageKey)
+        defaults.removeObject(forKey: Self.bigramsStorageKey)
+        defaults.set(now, forKey: Self.resetTimestampStorageKey)
+
+        if !wordsToUnlearn.isEmpty {
+            var pending = defaults.stringArray(forKey: Self.pendingUnlearnStorageKey) ?? []
+            for word in wordsToUnlearn {
+                if !pending.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
+                    pending.append(word)
+                }
+            }
+            if pending.count > 1000 {
+                pending.removeFirst(pending.count - 1000)
+            }
+            defaults.set(pending, forKey: Self.pendingUnlearnStorageKey)
+        }
+        return wordsToUnlearn
+    }
+
+    /// Timestamp of the last full dictionary reset initiated from Settings (0 if never reset).
+    public var lastResetTimestamp: TimeInterval {
+        defaults.double(forKey: Self.resetTimestampStorageKey)
+    }
+
     /// Drains words deleted from the host app so the keyboard extension can call `UITextChecker.unlearnWord`.
     public func drainPendingUnlearnWords() -> [String] {
         guard let pending = defaults.stringArray(forKey: Self.pendingUnlearnStorageKey), !pending.isEmpty else {
@@ -228,7 +264,10 @@ public final class KeyboardVocabularyStore {
         guard lower.count >= 2, limit > 0 else { return [] }
 
         let matches = entries.values.filter { entry in
-            entry.isPromoted && entry.display.lowercased().hasPrefix(lower) && entry.display.lowercased() != lower
+            entry.isPromoted
+                && !VocabularyLearningFilter.isBlockedSensitiveTerm(entry.display)
+                && entry.display.lowercased().hasPrefix(lower)
+                && entry.display.lowercased() != lower
         }
         guard !matches.isEmpty else { return [] }
 
@@ -247,6 +286,11 @@ public final class KeyboardVocabularyStore {
         guard prev.count >= 1, prev.count <= 24, next.count >= 1, next.count <= 24 else { return }
         guard prev.contains(where: \.isLetter), next.contains(where: \.isLetter) else { return }
         guard !next.contains(where: \.isNumber) else { return }
+        guard !VocabularyLearningFilter.isBlockedSensitiveTerm(prev),
+              !VocabularyLearningFilter.isBlockedSensitiveTerm(next) else { return }
+        if next.count >= 2 && !VocabularyLearningFilter.isEligibleForLearning(next, explicit: true) {
+            return
+        }
 
         var followers = bigrams[prev] ?? [:]
         let nextLower = next.lowercased()

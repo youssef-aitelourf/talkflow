@@ -134,7 +134,21 @@ public struct KeyboardFieldTraits: Equatable, Sendable {
     }
 
     public var shouldSuppressLearning: Bool {
-        isSecureTextEntry || isNonProseKeyboardType || inputProfile == .email || inputProfile == .url || inputProfile.isNumericPad
+        if isSecureTextEntry || autocorrectionDisabled || spellCheckingDisabled || isNonProseKeyboardType {
+            return true
+        }
+        switch inputProfile {
+        case .email, .url, .webSearch, .twitter, .numberPad, .decimalPad, .phonePad:
+            return true
+        case .standard, .numbersAndPunctuation:
+            break
+        }
+        switch textContentType {
+        case .username, .emailAddress, .telephoneNumber, .sensitive:
+            return true
+        default:
+            return false
+        }
     }
 
     public var shouldSuppressSuggestions: Bool {
@@ -219,8 +233,15 @@ public enum KeyboardLayoutEngine {
         return shift.isUppercased ? variants.map { $0.uppercased() } : variants
     }
 
+    /// Evaluates Apple-faithful auto-capitalization for the current cursor context.
+    /// - Walks past opening quotes, brackets, hyphens, and French non-breaking spaces (`"`, `«`, `“`, `'`, `‘`, `(`, `[`, `{`, `-`, `—`, `\u{00A0}`)
+    ///   so `"Bonjour`, `«\u{00A0}Bonjour`, `(Salut`, and `Salut. "Oui` keep capitalization active.
+    /// - Guards against host-app IPC quirks where `contextBeforeInput == nil` even though `hasText == true`
+    ///   and `contextAfterInput == nil` (rich-text/WebView fields mid-document).
     public static func shouldAutoCapitalize(
         contextBeforeInput: String?,
+        contextAfterInput: String? = nil,
+        hasText: Bool? = nil,
         mode: KeyboardAutoCapitalizationMode = .sentences
     ) -> Bool {
         switch mode {
@@ -229,27 +250,104 @@ public enum KeyboardLayoutEngine {
         case .allCharacters:
             return true
         case .words:
+            if contextBeforeInput == nil && contextAfterInput == nil && hasText == true {
+                return false
+            }
             guard let context = contextBeforeInput, !context.isEmpty else {
                 return true
             }
             guard let last = context.last else { return true }
             return !last.isLetter && !last.isNumber
         case .sentences:
-            guard let context = contextBeforeInput, !context.isEmpty else {
-                return true
-            }
-            if context.hasSuffix("\n") {
-                return true
-            }
-            let trimmedTrailingSpaces = context.replacingOccurrences(of: #" +$"#, with: "", options: .regularExpression)
-            guard trimmedTrailingSpaces.count < context.count else {
+            if contextBeforeInput == nil && contextAfterInput == nil && hasText == true {
                 return false
             }
-            guard let lastNonSpace = trimmedTrailingSpaces.last else {
+            guard let rawContext = contextBeforeInput, !rawContext.isEmpty else {
                 return true
             }
-            return lastNonSpace == "." || lastNonSpace == "!" || lastNonSpace == "?"
+            if rawContext.hasSuffix("\n") || rawContext.hasSuffix("\r") {
+                return true
+            }
+
+            // Strip any trailing opening wrappers (quotes, brackets, hyphens, NBSP) right before the cursor
+            // so `«\u{00A0}`, `(`, `"`, `“`, `- ` at start of document/sentence preserve auto-capitalization.
+            let openingWrappers: Set<Character> = [
+                "\"", "\u{201C}", "«", "'", "\u{2018}", "(", "[", "{", "-", "\u{2013}", "\u{2014}", "\u{00A0}",
+            ]
+            let spacedWrapperStarters: Set<Character> = ["«", "-", "\u{2013}", "\u{2014}"]
+            var idx = rawContext.endIndex
+            while idx > rawContext.startIndex {
+                let prev = rawContext.index(before: idx)
+                let ch = rawContext[prev]
+                if openingWrappers.contains(ch) {
+                    idx = prev
+                } else if ch == " ", prev > rawContext.startIndex {
+                    let beforeSpace = rawContext[rawContext.index(before: prev)]
+                    if spacedWrapperStarters.contains(beforeSpace) {
+                        idx = prev
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            let effective = String(rawContext[..<idx])
+            if effective.isEmpty || effective.hasSuffix("\n") || effective.hasSuffix("\r") {
+                return true
+            }
+
+            // Must have at least one space/NBSP after terminal punctuation (`. `, `! `, `? `)
+            var trimEnd = effective.endIndex
+            while trimEnd > effective.startIndex {
+                let prev = effective.index(before: trimEnd)
+                let ch = effective[prev]
+                if ch == " " || ch == "\u{00A0}" || ch == "\t" {
+                    trimEnd = prev
+                } else {
+                    break
+                }
+            }
+            // If no trailing space was present before the wrapper (unless we stripped a wrapper right after space), no sentence break
+            guard trimEnd < effective.endIndex else {
+                return false
+            }
+            let beforeSpaces = effective[..<trimEnd]
+            guard let lastNonSpace = beforeSpaces.last else {
+                // Only spaces before cursor (start of field/line)
+                return true
+            }
+            if lastNonSpace == "\n" || lastNonSpace == "\r" {
+                return true
+            }
+            // Walk past optional closing quote/bracket immediately after terminal punctuation (e.g. `He said "Hi." `)
+            let closingWrappers: Set<Character> = ["\"", "\u{201D}", "»", "'", "\u{2019}", ")", "]", "}"]
+            var punctIdx = beforeSpaces.endIndex
+            while punctIdx > beforeSpaces.startIndex {
+                let prev = beforeSpaces.index(before: punctIdx)
+                if closingWrappers.contains(beforeSpaces[prev]) {
+                    punctIdx = prev
+                } else {
+                    break
+                }
+            }
+            guard punctIdx > beforeSpaces.startIndex else { return false }
+            let terminal = beforeSpaces[beforeSpaces.index(before: punctIdx)]
+            return terminal == "." || terminal == "!" || terminal == "?" || terminal == "…"
         }
+    }
+
+    /// Returns `true` when typing `character` should consume a single-use `.once` Shift state (Apple iOS behavior).
+    /// Opening quotes, brackets, and leading dashes keep Shift armed for the first actual letter.
+    public static func shouldDeactivateShiftAfterTyping(_ character: String) -> Bool {
+        guard let first = character.first else { return false }
+        let keepShiftChars: Set<Character> = [
+            "\"", "\u{201C}", "«", "'", "\u{2018}", "(", "[", "{", "-", "\u{2013}", "\u{2014}", " ", "\u{00A0}",
+        ]
+        if keepShiftChars.contains(first) {
+            return false
+        }
+        return true
     }
 
     /// Returns `true` when typing `character` on the numbers/symbols page should automatically switch back to letters (K5).

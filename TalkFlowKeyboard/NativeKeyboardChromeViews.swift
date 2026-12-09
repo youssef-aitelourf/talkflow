@@ -25,7 +25,9 @@ final class NativeKeyboardTopBarView: UIView {
     var onCloseAccents: (() -> Void)?
     var onInsertAvailableText: ((String) -> Void)?
     var onPasteTap: (() -> Void)?
+    var onDismissPasteTap: (() -> Void)?
     var onCycleOneHandedMode: (() -> Void)?
+    var onTogglePrivateMode: (() -> Void)?
 
     // Idle bar container
     private let idleStack = UIStackView()
@@ -34,7 +36,9 @@ final class NativeKeyboardTopBarView: UIView {
     private let suggestionsStack = UIStackView()
     private let statusLabel = UILabel()
     private let insertPillButton = UIButton(type: .system)
+    private let pastePillContainer = UIStackView()
     private let pastePillButton = UIButton(type: .system)
+    private let pasteDismissButton = UIButton(type: .system)
     private let micButton = UIButton(type: .system)
 
     // Recording bar container
@@ -61,6 +65,7 @@ final class NativeKeyboardTopBarView: UIView {
     private var currentAccents: [String] = []
     private var currentAvailableText: String?
     private var currentClipboardAvailable = false
+    private var currentPrivateMode = false
     private var currentOneHandedMode: KeyboardOneHandedMode = .full
     private var currentShowLetterKeys = true
     private var currentHasFullAccess = true
@@ -127,21 +132,37 @@ final class NativeKeyboardTopBarView: UIView {
         insertPillButton.addTarget(self, action: #selector(handleInsertPillTap), for: .touchUpInside)
         centerContainer.addSubview(insertPillButton)
 
-        // K6.6: Subtle "Coller" button shown ONLY when UIPasteboard.general.hasStrings == true (reads string strictly on tap!)
+        // Ephemeral "Coller | ×" pill shown ONLY for a fresh copy (changeCount + 2 min TTL; reads string strictly on tap!)
+        pastePillContainer.axis = .horizontal
+        pastePillContainer.alignment = .center
+        pastePillContainer.spacing = 2
+        pastePillContainer.layer.cornerRadius = 15
+        pastePillContainer.layer.cornerCurve = .continuous
+        pastePillContainer.translatesAutoresizingMaskIntoConstraints = false
+        pastePillContainer.isHidden = true
+
         var pasteCfg = UIButton.Configuration.plain()
         pasteCfg.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
         pasteCfg.title = "Coller"
         pasteCfg.imagePadding = 5
-        pasteCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)
+        pasteCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 6)
         pastePillButton.configuration = pasteCfg
-        pastePillButton.layer.cornerRadius = 15
-        pastePillButton.layer.cornerCurve = .continuous
-        pastePillButton.translatesAutoresizingMaskIntoConstraints = false
-        pastePillButton.isHidden = true
         pastePillButton.accessibilityIdentifier = "pasteClipboardButton"
         pastePillButton.accessibilityLabel = "Coller le presse-papiers"
         pastePillButton.addTarget(self, action: #selector(handlePasteTap), for: .touchUpInside)
-        centerContainer.addSubview(pastePillButton)
+
+        pasteDismissButton.setImage(
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)),
+            for: .normal
+        )
+        pasteDismissButton.translatesAutoresizingMaskIntoConstraints = false
+        pasteDismissButton.accessibilityIdentifier = "dismissPasteClipboardButton"
+        pasteDismissButton.accessibilityLabel = "Masquer Coller"
+        pasteDismissButton.addTarget(self, action: #selector(handleDismissPasteTap), for: .touchUpInside)
+
+        pastePillContainer.addArrangedSubview(pastePillButton)
+        pastePillContainer.addArrangedSubview(pasteDismissButton)
+        centerContainer.addSubview(pastePillContainer)
 
         micButton.translatesAutoresizingMaskIntoConstraints = false
         micButton.layer.cornerRadius = 21
@@ -257,9 +278,11 @@ final class NativeKeyboardTopBarView: UIView {
             insertPillButton.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
             insertPillButton.heightAnchor.constraint(equalToConstant: 36),
 
-            pastePillButton.centerXAnchor.constraint(equalTo: centerContainer.centerXAnchor),
-            pastePillButton.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
-            pastePillButton.heightAnchor.constraint(equalToConstant: 32),
+            pastePillContainer.centerXAnchor.constraint(equalTo: centerContainer.centerXAnchor),
+            pastePillContainer.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
+            pastePillContainer.heightAnchor.constraint(equalToConstant: 32),
+            pasteDismissButton.widthAnchor.constraint(equalToConstant: 26),
+            pasteDismissButton.heightAnchor.constraint(equalToConstant: 30),
 
             micButton.widthAnchor.constraint(equalToConstant: 42),
             micButton.heightAnchor.constraint(equalToConstant: 42),
@@ -336,15 +359,38 @@ final class NativeKeyboardTopBarView: UIView {
     func setTypingMode(showLetterKeys: Bool, hasFullAccess: Bool) {
         currentShowLetterKeys = showLetterKeys
         currentHasFullAccess = hasFullAccess
-        let iconName = showLetterKeys ? "slider.horizontal.3" : "keyboard"
-        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        modeToggleButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
-        modeToggleButton.accessibilityLabel = showLetterKeys ? "Ton et mode clavier" : "Afficher le clavier"
+        updateModeToggleButtonAppearance()
         micButton.isHidden = !(hasFullAccess && showLetterKeys)
         if isStyleMenuOpen {
             rebuildStyleMenu()
         }
         refreshCenterContent()
+    }
+
+    func setPrivateMode(_ enabled: Bool) {
+        guard currentPrivateMode != enabled else { return }
+        currentPrivateMode = enabled
+        updateModeToggleButtonAppearance()
+        if isStyleMenuOpen {
+            rebuildStyleMenu()
+        }
+    }
+
+    private func updateModeToggleButtonAppearance() {
+        let iconName: String
+        if !currentShowLetterKeys {
+            iconName = "keyboard"
+        } else if currentPrivateMode {
+            iconName = "eye.slash.fill"
+        } else {
+            iconName = "slider.horizontal.3"
+        }
+        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        modeToggleButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
+        modeToggleButton.tintColor = (currentPrivateMode && currentShowLetterKeys) ? .systemIndigo : .secondaryLabel
+        modeToggleButton.accessibilityLabel = !currentShowLetterKeys
+            ? "Afficher le clavier"
+            : (currentPrivateMode ? "Mode privé actif (apprentissage en pause)" : "Ton et mode clavier")
     }
 
     func setStatusMessage(_ message: String?) {
@@ -396,41 +442,43 @@ final class NativeKeyboardTopBarView: UIView {
     }
 
     private func refreshCenterContent() {
+        let hasAutofill = currentSuggestions.contains(where: \.isAutofill)
         if let status = currentStatusMessage, !status.isEmpty {
             statusLabel.text = status
             statusLabel.textColor = .secondaryLabel
             statusLabel.isHidden = false
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
-            pastePillButton.isHidden = true
+            pastePillContainer.isHidden = true
+        } else if currentClipboardAvailable && !hasAutofill {
+            // Fresh clipboard offer (< 2 min, not yet pasted/dismissed/typed over) takes clean priority over generic starters
+            statusLabel.isHidden = true
+            suggestionsStack.isHidden = true
+            insertPillButton.isHidden = true
+            pastePillContainer.isHidden = false
         } else if !currentSuggestions.isEmpty {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = false
             insertPillButton.isHidden = true
-            pastePillButton.isHidden = true
+            pastePillContainer.isHidden = true
         } else if let text = currentAvailableText, !text.isEmpty {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = true
             insertPillButton.setTitle("  \(text)  ", for: .normal)
             insertPillButton.isHidden = false
-            pastePillButton.isHidden = true
+            pastePillContainer.isHidden = true
         } else if !currentHasFullAccess {
             statusLabel.text = "Active « Accès complet » dans Réglages"
             statusLabel.textColor = .systemOrange
             statusLabel.isHidden = false
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
-            pastePillButton.isHidden = true
-        } else if currentClipboardAvailable {
-            statusLabel.isHidden = true
-            suggestionsStack.isHidden = true
-            insertPillButton.isHidden = true
-            pastePillButton.isHidden = false
+            pastePillContainer.isHidden = true
         } else {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
-            pastePillButton.isHidden = true
+            pastePillContainer.isHidden = true
         }
     }
 
@@ -610,6 +658,28 @@ final class NativeKeyboardTopBarView: UIView {
         oneHandBtn.addTarget(self, action: #selector(handleOneHandedFromMenu), for: .touchUpInside)
         styleMenuStack.addArrangedSubview(oneHandBtn)
 
+        // Private / Incognito learning pause button (covers Safari Private Browsing where iOS exposes no API)
+        let privateBtn = UIButton(type: .system)
+        privateBtn.setImage(
+            UIImage(
+                systemName: currentPrivateMode ? "eye.slash.fill" : "eye.slash",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            ),
+            for: .normal
+        )
+        privateBtn.tintColor = currentPrivateMode ? .white : fg
+        privateBtn.backgroundColor = currentPrivateMode ? .systemIndigo : bg
+        privateBtn.layer.cornerRadius = 15
+        privateBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            privateBtn.widthAnchor.constraint(equalToConstant: 30),
+            privateBtn.heightAnchor.constraint(equalToConstant: 30),
+        ])
+        privateBtn.accessibilityIdentifier = "togglePrivateModeButton"
+        privateBtn.accessibilityLabel = currentPrivateMode ? "Désactiver le mode privé" : "Activer le mode privé (ne rien apprendre)"
+        privateBtn.addTarget(self, action: #selector(handlePrivateModeFromMenu), for: .touchUpInside)
+        styleMenuStack.addArrangedSubview(privateBtn)
+
         // Quick Voice-Only / Typing-Keyboard toggle right beside the tones
         let padBtn = UIButton(type: .system)
         padBtn.setImage(
@@ -653,7 +723,7 @@ final class NativeKeyboardTopBarView: UIView {
         let keyCapBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
         let fg: UIColor = isDark ? .white : .black
 
-        modeToggleButton.tintColor = .secondaryLabel
+        modeToggleButton.tintColor = (currentPrivateMode && currentShowLetterKeys) ? .systemIndigo : .secondaryLabel
         micButton.backgroundColor = isDark ? .white : .black
         micButton.tintColor = isDark ? .black : .white
         micButton.setImage(
@@ -668,7 +738,8 @@ final class NativeKeyboardTopBarView: UIView {
         transcribingLabel.textColor = .secondaryLabel
         insertPillButton.backgroundColor = keyCapBg
         insertPillButton.setTitleColor(fg, for: .normal)
-        pastePillButton.backgroundColor = keyCapBg
+        pastePillContainer.backgroundColor = keyCapBg
+        pasteDismissButton.tintColor = .secondaryLabel
         if var pasteCfg = pastePillButton.configuration {
             pasteCfg.baseForegroundColor = fg
             pastePillButton.configuration = pasteCfg
@@ -716,8 +787,18 @@ final class NativeKeyboardTopBarView: UIView {
         onCycleOneHandedMode?()
     }
 
+    @objc private func handlePrivateModeFromMenu() {
+        isStyleMenuOpen = false
+        refreshVisibility()
+        onTogglePrivateMode?()
+    }
+
     @objc private func handlePasteTap() {
         onPasteTap?()
+    }
+
+    @objc private func handleDismissPasteTap() {
+        onDismissPasteTap?()
     }
 
     @objc private func handleCloseStyleMenuTap() {

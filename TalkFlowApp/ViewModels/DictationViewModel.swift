@@ -387,6 +387,14 @@ final class DictationViewModel {
         learnedKeyboardWords = keyboardVocabularyStore.allLearnedEntries()
     }
 
+    func resetKeyboardCorrectorDictionary() {
+        let removedWords = keyboardVocabularyStore.resetAllLearnedData()
+        for word in removedWords {
+            UITextChecker.unlearnWord(word)
+        }
+        learnedKeyboardWords = []
+    }
+
     func saveUserProfile(_ profile: UserProfileInfo) {
         userProfile = profile
         sharedBridge.saveUserProfile(profile)
