@@ -146,7 +146,6 @@ final class KeyboardViewController: UIInputViewController {
     private let gridView = NativeKeyboardGridView()
     private var voicePadView: NativeVoicePadView?
     private var numberPadView: NativeNumberPadView?
-    private var emojiPanelView: NativeEmojiPanelView?
 
     private let bridge = SharedTranscriptionBridge()
     private let pendingAudioStore = PendingAudioStore()
@@ -180,7 +179,6 @@ final class KeyboardViewController: UIInputViewController {
     private var shift: ShiftState = .once
     private var selectedStyle: DictationStyle = .natural
     private var showLetterKeys: Bool = true
-    private var showEmojiPanel: Bool = false
     private var oneHandedMode: KeyboardOneHandedMode = .full
     private var frenchSpaceBeforePunctuation: Bool = false
     private var dictationMode: KeyboardDictationMode = .idle
@@ -240,14 +238,12 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.onCloseAccents = { [weak self] in self?.setActiveAccents([]) }
         topBarView.onInsertAvailableText = { [weak self] text in self?.insertDictatedText(text) }
         topBarView.onPasteTap = { [weak self] in self?.handlePasteTap() }
-        topBarView.onEmojiTap = { [weak self] in self?.toggleEmojiPanel() }
         topBarView.onCycleOneHandedMode = { [weak self] in self?.cycleOneHandedMode() }
         contentContainerView.addSubview(topBarView)
 
         // 2. Pure UIKit 120 Hz Edge-to-Edge Multi-Touch Voronoi Grid (zero dead zones in outer margins or gaps!)
         gridView.translatesAutoresizingMaskIntoConstraints = false
         gridView.timings = timings
-        gridView.showBottomEmojiKey = true
         gridView.contentInsets = UIEdgeInsets(top: 10, left: 6.5, bottom: 4, right: 6.5)
         gridView.onCharacterTap = { [weak self] char in self?.handleCharacterTap(char, touchPoint: nil) }
         gridView.onCharacterTapWithPoint = { [weak self] char, point in self?.handleCharacterTap(char, touchPoint: point) }
@@ -262,7 +258,6 @@ final class KeyboardViewController: UIInputViewController {
         gridView.onReturnTap = { [weak self] in self?.handleReturnTap() }
         gridView.onNextKeyboard = { [weak self] in self?.advanceToNextInputMode() }
         gridView.onGlobeLongPress = { [weak self] sender, event in self?.handleInputModeList(from: sender, with: event) }
-        gridView.onEmojiTap = { [weak self] in self?.toggleEmojiPanel() }
         gridView.onPageChange = { [weak self] next in self?.page = next }
         gridView.onTrackpadStart = { [weak self] in self?.handleTrackpadStart() }
         gridView.onTrackpadMove = { [weak self] delta in self?.handleTrackpadMove(delta) }
@@ -501,9 +496,6 @@ final class KeyboardViewController: UIInputViewController {
             } else if page != .letters && !nextTraits.inputProfile.isNumericPad {
                 page = .letters
             }
-            if nextTraits.inputProfile.isNumericPad {
-                showEmojiPanel = false
-            }
         }
 
         isReturnKeyEnabled = !fieldTraits.enablesReturnKeyAutomatically || textDocumentProxy.hasText
@@ -549,9 +541,8 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.setTypingMode(showLetterKeys: showLetterKeys, hasFullAccess: hasFullAccess)
         topBarView.setMode(dictationMode, recordingSeconds: recordingSeconds)
 
-        let isNumPad = fieldTraits.inputProfile.isNumericPad && showLetterKeys && !showEmojiPanel
-        let isEmoji = showEmojiPanel && showLetterKeys
-        let isGrid = showLetterKeys && !isNumPad && !isEmoji
+        let isNumPad = fieldTraits.inputProfile.isNumericPad && showLetterKeys
+        let isGrid = showLetterKeys && !isNumPad
 
         gridView.isHidden = !isGrid
         gridView.updateConfiguration(
@@ -577,16 +568,6 @@ final class KeyboardViewController: UIInputViewController {
             contentContainerView.bringSubviewToFront(pad)
         } else {
             numberPadView?.isHidden = true
-        }
-
-        if isEmoji {
-            let panel = ensureEmojiPanelView()
-            panel.isHidden = false
-            panel.updateAppearance(fieldTraits.appearance)
-            panel.refreshRecents()
-            contentContainerView.bringSubviewToFront(panel)
-        } else {
-            emojiPanelView?.isHidden = true
         }
 
         if !showLetterKeys {
@@ -624,27 +605,6 @@ final class KeyboardViewController: UIInputViewController {
         return pad
     }
 
-    private func ensureEmojiPanelView() -> NativeEmojiPanelView {
-        if let existing = emojiPanelView { return existing }
-        let panel = NativeEmojiPanelView()
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        panel.onSelectEmoji = { [weak self] emoji in self?.handleLiteralStringInsert(emoji) }
-        panel.onClose = { [weak self] in
-            self?.showEmojiPanel = false
-            self?.syncViewsState()
-        }
-        panel.onBackspaceTap = { [weak self] in self?.handleBackspace() }
-        contentContainerView.addSubview(panel)
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor),
-            panel.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor),
-            panel.topAnchor.constraint(equalTo: topBarView.bottomAnchor),
-            panel.bottomAnchor.constraint(equalTo: contentContainerView.bottomAnchor),
-        ])
-        emojiPanelView = panel
-        return panel
-    }
-
     private func ensureVoicePadView() -> NativeVoicePadView {
         if let existing = voicePadView { return existing }
         let pad = NativeVoicePadView()
@@ -667,7 +627,7 @@ final class KeyboardViewController: UIInputViewController {
         return pad
     }
 
-    // MARK: - K6.8 One-Handed Mode & K6.6 Clipboard & K6.9 Emoji
+    // MARK: - K6.8 One-Handed Mode & K6.6 Clipboard
 
     private func setupOneHandedGutter() {
         oneHandedGutterView.translatesAutoresizingMaskIntoConstraints = false
@@ -772,15 +732,6 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func handleOneHandedFlipTap() {
         oneHandedMode = (oneHandedMode == .left) ? .right : .left
         bridge.saveOneHandedMode(oneHandedMode)
-        syncViewsState()
-        triggerKeyHaptic(strong: false)
-    }
-
-    private func toggleEmojiPanel() {
-        showEmojiPanel.toggle()
-        if showEmojiPanel {
-            showLetterKeys = true
-        }
         syncViewsState()
         triggerKeyHaptic(strong: false)
     }
@@ -1755,7 +1706,7 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Zero-Latency 120 Hz Typing Hot Path
 
-    /// Inserts a literal string (TLD `.com`, `@`, `#`, `/`, numeric digit, or emoji) without smart typography rewriting (K6.1 / K6.9).
+    /// Inserts a literal string (TLD `.com`, `@`, `#`, `/`, or numeric digit) without smart typography rewriting (K6.1).
     private func handleLiteralStringInsert(_ text: String) {
         topBarView.closeStyleMenuIfOpen()
         if !activeAccents.isEmpty {

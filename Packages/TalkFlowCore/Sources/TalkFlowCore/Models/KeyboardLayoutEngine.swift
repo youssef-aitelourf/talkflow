@@ -276,18 +276,15 @@ public enum KeyboardLayoutEngine {
         return tlds
     }
 
-    /// Logical bottom-row key tokens for a given `KeyboardFieldContext` (K6.1 + K6.9).
+    /// Logical bottom-row key tokens for a given `KeyboardFieldContext` (K6.1).
     public static func bottomRowTokens(
         for context: KeyboardFieldContext,
-        needsGlobe: Bool,
-        includeEmojiKey: Bool = false
+        needsGlobe: Bool
     ) -> [String] {
         guard !context.isNumericPad else { return [] }
         var row: [String] = ["123"]
         if needsGlobe {
             row.append("globe")
-        } else if includeEmojiKey && context == .standard {
-            row.append("emoji")
         }
         if context.showsSpaceBar {
             row.append("space")
