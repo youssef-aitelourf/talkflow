@@ -37,11 +37,11 @@ Après un changement dans `TalkFlowCore`, lancer les tests du package.
 
 - Pour chaque nouvelle feature, créer une branche dédiée (ex. `feat/<nom>`).
 - Une fois l’implémentation terminée : tout tester localement (tests `TalkFlowCore`, vérifications iOS/Mac), committer, pousser la branche, ouvrir une PR vers `main` et attendre la validation complète de la CI GitHub (tests core + tests UI simulateur iOS + build IPA SideStore).
-- Une fois la CI verte, demander le feu vert avant de merger dans `main` (le merge sur `main` déclenche la publication de la release `latest` pour SideStore).
+- Si la CI passe au vert et qu’il n’y a pas de conflit, merger directement la branche dans `main` (le merge sur `main` déclenche automatiquement la publication de la release `latest` pour SideStore).
 
 ## Règles de modification
 
 - Préserver le mode local direct, les accents flottants du clavier, et le durcissement déjà en place (serveur de session authentifié, config App Group chiffrée, protection des fichiers, presse-papiers Mac transitoire).
 - Ne pas committer `.env`, clés API, mots de passe, tokens ou captures audio.
 - Le clavier reste hors SwiftUI. Les prompts de style et le nettoyage de texte restent couverts par les tests de `TranscriptionClient`.
-- Ne pas élargir le diff au-delà de la demande. Ne jamais merger dans `main` ni publier une release sans CI verte et feu vert explicite.
+- Ne pas élargir le diff au-delà de la demande. Ne jamais merger dans `main` sans CI verte et absence de conflit.
