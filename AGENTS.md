@@ -19,7 +19,7 @@ Le comportement courant est dans le code et dans [`README.md`](README.md).
 | `TalkFlowKeyboard` | Extension clavier | **UIKit uniquement.** Zéro `import SwiftUI` |
 | `TalkFlowMac` | App barre des menus + pilule flottante | Build local, pas la CI iOS |
 | `scripts/` | `build-mac-app.sh`, `build-ipa.sh`, `generate-source.py` | — |
-| `.github/workflows/build-ipa.yml` | Tests core + IPA SideStore sur `main`, PR et tags `v*` | — |
+| `.github/workflows/build-ipa.yml` | Build IPA SideStore sur `main` et tags `v*` (tests cloud uniquement sur `workflow_dispatch` manuel) | — |
 
 Pipeline audio actuel : WAV 16 kHz mono → garde silence / RMS → `TranscriptionClient` → Gemini `generateContent` en JSON structuré (`thinkingBudget: 0`, `includeThoughts: false`). Au-dessus de 10 Mo, Files API ; plafond 50 Mo. Le fournisseur (Google AI Studio ou OpenRouter) se choisit dans les réglages. Le nettoyage déterministe interdit le tiret cadratin et les doubles espaces. Styles : Naturel, Message, Pro, Brut.
 
@@ -33,15 +33,15 @@ xcodegen generate --spec project.yml
 
 Après un changement dans `TalkFlowCore`, lancer les tests du package.
 
-## Workflow feature, CI et merge
+## Workflow feature, tests locaux et merge
 
 - Pour chaque nouvelle feature, créer une branche dédiée (ex. `feat/<nom>`).
-- Une fois l’implémentation terminée : tout tester localement (tests `TalkFlowCore`, vérifications iOS/Mac), committer, pousser la branche, ouvrir une PR vers `main` et attendre la validation complète de la CI GitHub (tests core + tests UI simulateur iOS + build IPA SideStore).
-- Si la CI passe au vert et qu’il n’y a pas de conflit, merger directement la branche dans `main` (le merge sur `main` déclenche automatiquement la publication de la release `latest` pour SideStore).
+- **Tous les tests se font en local sur le Mac** par défaut : tests unitaires `TalkFlowCore` (`swift test`), vérifications Swift 6 iOS/Mac, tests UI simulateur iOS (`xcodebuild test -scheme TalkFlow`), et build `TalkFlowMac`. Ne pas lancer les tests en cloud sur GitHub Actions sauf demande explicite de l’utilisateur (« offload en cloud » via `workflow_dispatch`).
+- Une fois tous les tests locaux au vert et en l’absence de conflit, merger la branche dans `main` (le push sur `main` déclenche automatiquement le build et la publication de l’IPA `latest` pour SideStore, sans relancer les tests en cloud).
 
 ## Règles de modification
 
 - Préserver le mode local direct, les accents flottants du clavier, et le durcissement déjà en place (serveur de session authentifié, config App Group chiffrée, protection des fichiers, presse-papiers Mac transitoire).
 - Ne pas committer `.env`, clés API, mots de passe, tokens ou captures audio.
 - Le clavier reste hors SwiftUI. Les prompts de style et le nettoyage de texte restent couverts par les tests de `TranscriptionClient`.
-- Ne pas élargir le diff au-delà de la demande. Ne jamais merger dans `main` sans CI verte et absence de conflit.
+- Ne pas élargir le diff au-delà de la demande. Ne jamais merger dans `main` sans que tous les tests locaux (unitaires + simulateur iOS) soient au vert et sans absence de conflit.

@@ -25,6 +25,7 @@ struct SettingsView: View {
                 snippetsSection
                 behaviorSection
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Réglages")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -447,12 +448,23 @@ struct SettingsView: View {
     private func addWord() {
         viewModel.addDictionaryWord(newWordDraft)
         newWordDraft = ""
+        dismissKeyboard()
     }
 
     private func addSnippet() {
         viewModel.addSnippet(trigger: newSnippetTrigger, expansion: newSnippetExpansion)
         newSnippetTrigger = ""
         newSnippetExpansion = ""
+        dismissKeyboard()
+    }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
     }
 
     private func saveKey() {

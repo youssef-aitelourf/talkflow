@@ -1,4 +1,4 @@
-name: Test, Build & Publish SideStore Source
+name: Build & Publish SideStore Source
 
 on:
   push:
@@ -6,11 +6,15 @@ on:
       - main
     tags:
       - "v*"
-  pull_request:
   workflow_dispatch:
     inputs:
+      run_core_tests:
+        description: "Offload TalkFlowCore unit tests to cloud"
+        required: false
+        default: true
+        type: boolean
       run_ui_tests:
-        description: "Run full iOS Simulator UI tests + screenshot export (~12 min)"
+        description: "Offload full iOS Simulator UI tests + screenshot export to cloud"
         required: false
         default: false
         type: boolean
@@ -35,7 +39,8 @@ jobs:
           sudo xcode-select -s "${XCODE_APP}"
           xcodebuild -version
 
-      - name: Run TalkFlowCore unit tests
+      - name: Run TalkFlowCore unit tests (cloud offload only)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_core_tests
         run: swift test --package-path Packages/TalkFlowCore
 
       - name: Install XcodeGen
@@ -44,8 +49,8 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate --spec project.yml
 
-      - name: Run iOS Simulator UI tests (TalkFlow + TalkFlowKeyboard)
-        if: github.event_name == 'pull_request' || github.event.inputs.run_ui_tests == 'true'
+      - name: Run iOS Simulator UI tests (cloud offload only)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_ui_tests
         run: |
           SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c '
           import json, sys
@@ -77,7 +82,7 @@ jobs:
             test
 
       - name: Export Simulator screenshots from xcresult
-        if: always() && (github.event_name == 'pull_request' || github.event.inputs.run_ui_tests == 'true')
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.run_ui_tests
         run: |
           if [ -d build/TestResults.xcresult ]; then
             mkdir -p build/screenshots
@@ -86,7 +91,7 @@ jobs:
           fi
 
       - name: Upload Simulator screenshots
-        if: always() && (github.event_name == 'pull_request' || github.event.inputs.run_ui_tests == 'true')
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.run_ui_tests
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Simulator-Screenshots
