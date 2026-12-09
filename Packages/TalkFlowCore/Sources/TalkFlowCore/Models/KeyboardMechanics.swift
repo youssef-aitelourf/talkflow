@@ -206,43 +206,59 @@ public enum KeyboardColorAppearance: Equatable, Sendable {
 /// Tracks expected `documentContextBeforeInput` across local keyboard edits so `textDidChange`
 /// ignores echoes of our own insertions/deletions while NEVER swallowing external edits (paste, host clear, cursor jump).
 public struct ContextSyncTracker: Equatable, Sendable {
-    private var expectedSuffix: String?
-    private var pendingLocalEditCount: Int = 0
+    private var expectedSuffixQueue: [String] = []
+    /// Most recent predicted trailing context (up to 64 chars) from our own local edits,
+    /// used to bridge 1-frame UIKit IPC lag in `textDocumentProxy.documentContextBeforeInput`
+    /// during rapid typing (e.g. `.` followed immediately by `Space`, or rapid Backspace).
+    public private(set) var predictedContextBeforeInput: String?
 
     public init() {}
 
     /// Records the expected trailing context immediately after a local insertion or deletion.
     public mutating func recordLocalEdit(expectedContextBeforeInput: String?) {
-        if let ctx = expectedContextBeforeInput {
-            expectedSuffix = String(ctx.suffix(48))
-        } else {
-            expectedSuffix = ""
+        let suffix = String((expectedContextBeforeInput ?? "").suffix(48))
+        predictedContextBeforeInput = expectedContextBeforeInput.map { String($0.suffix(64)) } ?? ""
+        expectedSuffixQueue.append(suffix)
+        if expectedSuffixQueue.count > 12 {
+            expectedSuffixQueue.removeFirst(expectedSuffixQueue.count - 12)
         }
-        pendingLocalEditCount = min(pendingLocalEditCount + 1, 8)
+    }
+
+    /// Returns the most up-to-date context before input by preferring `predictedContextBeforeInput`
+    /// while local IPC echoes are still in flight, falling back to the host proxy context otherwise.
+    public func effectiveContextBeforeInput(proxyContext: String?) -> String? {
+        if !expectedSuffixQueue.isEmpty, let predicted = predictedContextBeforeInput {
+            return predicted
+        }
+        return proxyContext
     }
 
     /// Evaluates whether a `textDidChange` callback is merely an echo of our own local edit (`true`)
     /// or an external host change such as paste / field reset / cursor jump (`false`).
+    /// Matches ANY queued intermediate or final echo so rapid `.` + ` ` never drops auto-capitalization!
     public mutating func consumeIfExpectedEcho(actualContextBeforeInput: String?) -> Bool {
-        guard pendingLocalEditCount > 0, let expected = expectedSuffix else {
+        guard !expectedSuffixQueue.isEmpty else {
             return false
         }
         let actual = String((actualContextBeforeInput ?? "").suffix(48))
-        if actual == expected || (!expected.isEmpty && actual.hasSuffix(expected)) {
-            pendingLocalEditCount = max(0, pendingLocalEditCount - 1)
-            if pendingLocalEditCount == 0 {
-                expectedSuffix = nil
+        // Match from oldest to newest; if a newer coalesced echo arrives, drop all older ones too.
+        if let matchIndex = expectedSuffixQueue.lastIndex(where: { expected in
+            actual == expected || (!expected.isEmpty && actual.hasSuffix(expected))
+        }) {
+            expectedSuffixQueue.removeFirst(matchIndex + 1)
+            if expectedSuffixQueue.isEmpty {
+                predictedContextBeforeInput = nil
             }
             return true
         }
-        // Context diverged from our local edit (e.g., paste or host auto-format) -> external change!
+        // Context diverged from all queued local edits (e.g., external paste, Send/clear, cursor jump) -> external change!
         reset()
         return false
     }
 
     public mutating func reset() {
-        expectedSuffix = nil
-        pendingLocalEditCount = 0
+        expectedSuffixQueue.removeAll()
+        predictedContextBeforeInput = nil
     }
 }
 
