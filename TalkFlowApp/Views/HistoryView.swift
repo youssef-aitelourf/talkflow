@@ -4,6 +4,7 @@ import TalkFlowCore
 struct HistoryView: View {
     @Bindable var viewModel: DictationViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -106,8 +107,16 @@ struct HistoryView: View {
             }
             .navigationTitle("Historique")
             .navigationBarTitleDisplayMode(.inline)
+            .refreshable {
+                viewModel.syncKeyboardHistory()
+            }
             .onAppear {
                 viewModel.syncKeyboardHistory()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    viewModel.syncKeyboardHistory()
+                }
             }
             .toolbar {
                 if !viewModel.history.isEmpty {

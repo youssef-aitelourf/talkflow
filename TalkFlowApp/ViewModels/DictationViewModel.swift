@@ -109,12 +109,18 @@ final class DictationViewModel {
         syncKeyboardHistory()
     }
 
-    /// Imports dictations completed directly in the keyboard extension into TalkFlow's History & Stats.
+    /// Imports dictations completed directly in the keyboard extension into TalkFlow's History & Stats
+    /// and refreshes any write-ahead / failed pending audio recordings from the shared App Group container.
     func syncKeyboardHistory() {
+        history = historyStore.load()
         let imported = sharedBridge.drainKeyboardHistoryRecords()
         if !imported.isEmpty {
-            for record in imported {
+            let existingIDs = Set(history.map(\.id))
+            for record in imported where !existingIDs.contains(record.id) {
                 history = historyStore.append(record)
+            }
+            if currentText.isEmpty, let newest = imported.last {
+                currentText = newest.text
             }
         }
         pendingAudios = pendingAudioStore.load()
@@ -254,6 +260,17 @@ final class DictationViewModel {
         let prompt = settings.effectiveSystemPrompt
 
         let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        // Write-ahead save so an iOS kill or background suspend mid-inference NEVER loses this recording
+        let writeAheadRecord = pendingAudioStore.save(
+            audioData: audio.data,
+            durationSeconds: audio.durationSeconds,
+            style: style,
+            audioFormat: "wav",
+            lastError: "Transcription interrompue — appuie sur Réessayer",
+            sourceWasKeyboard: true
+        )
+        pendingAudios = pendingAudioStore.load()
+
         do {
             let text = try await client.transcribe(
                 audioData: audio.data,
@@ -263,6 +280,9 @@ final class DictationViewModel {
                 apiKey: apiKey,
                 systemPrompt: prompt
             )
+            if let savedID = writeAheadRecord?.id {
+                pendingAudios = pendingAudioStore.delete(id: savedID)
+            }
             currentText = text
             lastRecordedAudio = nil
             state = .idle
@@ -281,15 +301,19 @@ final class DictationViewModel {
             resetIdleShutdownTimer()
             return FlowActionResponse(ok: true, text: text)
         } catch {
-            pendingAudioStore.save(
-                audioData: audio.data,
-                durationSeconds: audio.durationSeconds,
-                style: style,
-                audioFormat: "wav",
-                lastError: error.localizedDescription,
-                sourceWasKeyboard: true
-            )
-            pendingAudios = pendingAudioStore.load()
+            if let savedID = writeAheadRecord?.id {
+                pendingAudios = pendingAudioStore.updateError(id: savedID, message: error.localizedDescription)
+            } else {
+                pendingAudioStore.save(
+                    audioData: audio.data,
+                    durationSeconds: audio.durationSeconds,
+                    style: style,
+                    audioFormat: "wav",
+                    lastError: error.localizedDescription,
+                    sourceWasKeyboard: true
+                )
+                pendingAudios = pendingAudioStore.load()
+            }
             state = .idle
             errorMessage = error.localizedDescription
             resetIdleShutdownTimer()
@@ -583,6 +607,17 @@ final class DictationViewModel {
             return
         }
 
+        // Write-ahead save BEFORE API upload so even an app kill or lock mid-inference never loses the audio
+        let writeAheadRecord = pendingAudioStore.save(
+            audioData: audio.data,
+            durationSeconds: audio.durationSeconds,
+            style: style,
+            audioFormat: "wav",
+            lastError: "Transcription interrompue — appuie sur Réessayer",
+            sourceWasKeyboard: fromKeyboard
+        )
+        pendingAudios = pendingAudioStore.load()
+
         do {
             let text = try await client.transcribe(
                 audioData: audio.data,
@@ -593,6 +628,9 @@ final class DictationViewModel {
                 systemPrompt: prompt
             )
 
+            if let savedID = writeAheadRecord?.id {
+                pendingAudios = pendingAudioStore.delete(id: savedID)
+            }
             currentText = text
             lastRecordedAudio = nil
             state = .idle
@@ -626,15 +664,19 @@ final class DictationViewModel {
                 isKeyboardSession = false
             }
         } catch {
-            pendingAudioStore.save(
-                audioData: audio.data,
-                durationSeconds: audio.durationSeconds,
-                style: style,
-                audioFormat: "wav",
-                lastError: error.localizedDescription,
-                sourceWasKeyboard: fromKeyboard
-            )
-            pendingAudios = pendingAudioStore.load()
+            if let savedID = writeAheadRecord?.id {
+                pendingAudios = pendingAudioStore.updateError(id: savedID, message: error.localizedDescription)
+            } else {
+                pendingAudioStore.save(
+                    audioData: audio.data,
+                    durationSeconds: audio.durationSeconds,
+                    style: style,
+                    audioFormat: "wav",
+                    lastError: error.localizedDescription,
+                    sourceWasKeyboard: fromKeyboard
+                )
+                pendingAudios = pendingAudioStore.load()
+            }
             state = .idle
             errorMessage = "\(error.localizedDescription) (Audio sauvegardé dans Historique)"
             triggerErrorHaptic()

@@ -2,51 +2,74 @@ import Foundation
 import Testing
 @testable import TalkFlowCore
 
-@Suite("Clipboard Ephemeral Offers, Learning Filter, Corrector Reset & Apple Auto-Cap")
+@Suite("Learning Filter, Corrector Reset, Atomic History Bridge & Apple Auto-Cap")
 struct ClipboardLearningAutoCapTests {
-    // MARK: - Volet 1: Ephemeral Clipboard Offer Tracker
+    // MARK: - Atomic Shared History Queue & Write-Ahead Audio Persistence
 
-    @Test("ClipboardOfferTracker ignores stale baseline, offers fresh copies, expires after 2 min, and stays dismissed")
-    func clipboardOfferLifecycle() {
-        let suite = "talkflow.test.clipboard.\(UUID().uuidString)"
+    @Test("SharedTranscriptionBridge persists keyboard history & payloads atomically on disk and deduplicates")
+    func atomicBridgeHistoryQueueAndPayload() throws {
+        let suite = "talkflow.test.atomicbridge.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("talkflow-bridge-test-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
 
-        let tracker = ClipboardOfferTracker(defaults: defaults, ttlSeconds: 120)
-        let t0: TimeInterval = 1_700_000_000
+        let writerBridge = SharedTranscriptionBridge(defaults: defaults, appGroupID: "group.test", containerDir: tempDir)
+        let readerBridge = SharedTranscriptionBridge(defaults: defaults, appGroupID: "group.test", containerDir: tempDir)
 
-        // 1. First launch ever with an already-populated clipboard -> treated as stale baseline (NOT offered)
-        #expect(tracker.shouldOfferPaste(changeCount: 10, hasStrings: true, now: t0) == false)
+        let r1 = TranscriptionRecord(
+            text: "Premier enregistrement clavier",
+            durationSeconds: 12,
+            provider: .googleAIStudio,
+            model: "gemini-3.1-flash-lite-preview",
+            style: .message
+        )
+        let r2 = TranscriptionRecord(
+            text: "Long audio de deux minutes cinquante",
+            durationSeconds: 170,
+            provider: .googleAIStudio,
+            model: "gemini-3.1-flash-lite-preview",
+            style: .natural
+        )
 
-        // 2. User copies a brand new text in another app (changeCount -> 11) -> offered immediately!
-        #expect(tracker.shouldOfferPaste(changeCount: 11, hasStrings: true, now: t0 + 5) == true)
+        writerBridge.appendKeyboardHistoryRecord(r1)
+        writerBridge.appendKeyboardHistoryRecord(r1) // duplicate ID must be ignored
+        writerBridge.appendKeyboardHistoryRecord(r2)
 
-        // 3. Still offered 60s later if untouched
-        #expect(tracker.shouldOfferPaste(changeCount: 11, hasStrings: true, now: t0 + 65) == true)
+        let drained = readerBridge.drainKeyboardHistoryRecords()
+        #expect(drained.count == 2)
+        #expect(drained.map(\.id) == [r1.id, r2.id])
+        #expect(readerBridge.drainKeyboardHistoryRecords().isEmpty)
 
-        // 4. Hiding when user starts typing suppresses offer in current field, resumes in next field if still < 2 min
-        tracker.hideForCurrentTypingSession()
-        #expect(tracker.shouldOfferPaste(changeCount: 11, hasStrings: true, now: t0 + 70) == false)
-        tracker.beginNewFieldSession()
-        #expect(tracker.shouldOfferPaste(changeCount: 11, hasStrings: true, now: t0 + 75) == true)
+        // Atomic payload survives cross-instance reads cleanly
+        let payload = SharedDictationPayload(text: r2.text, style: .natural, sourceWasKeyboard: true)
+        writerBridge.publish(payload)
+        let readBack = readerBridge.readLatestPayload()
+        #expect(readBack?.id == payload.id)
+        #expect(readBack?.text == r2.text)
 
-        // 5. After 2 minutes (120s), offer auto-expires permanently for changeCount 11
-        #expect(tracker.shouldOfferPaste(changeCount: 11, hasStrings: true, now: t0 + 130) == false)
-        tracker.beginNewFieldSession()
-        #expect(tracker.shouldOfferPaste(changeCount: 11, hasStrings: true, now: t0 + 135) == false)
-
-        // 6. Another new copy (changeCount -> 12) -> offered again, then consumed/dismissed permanently
-        #expect(tracker.shouldOfferPaste(changeCount: 12, hasStrings: true, now: t0 + 200) == true)
-        tracker.markConsumedOrDismissed(changeCount: 12, now: t0 + 205)
-        #expect(tracker.shouldOfferPaste(changeCount: 12, hasStrings: true, now: t0 + 206) == false)
-
-        // 7. Persisted across extension reload: changeCount 12 stays dismissed!
-        let reloaded = ClipboardOfferTracker(defaults: defaults, ttlSeconds: 120)
-        #expect(reloaded.shouldOfferPaste(changeCount: 12, hasStrings: true, now: t0 + 210) == false)
-        // Only a genuinely new copy (changeCount 13) re-enables the button
-        #expect(reloaded.shouldOfferPaste(changeCount: 13, hasStrings: true, now: t0 + 215) == true)
-        // Empty / non-string pasteboard never offers paste
-        #expect(reloaded.shouldOfferPaste(changeCount: 14, hasStrings: false, now: t0 + 220) == false)
+        // Write-ahead PendingAudioStore recovery lifecycle
+        let pendingStore = PendingAudioStore(directoryURL: tempDir.appendingPathComponent("Pending"))
+        let wav = WAVEncoder.encodePCM16Mono(pcmData: Data(repeating: 0x10, count: 6400), sampleRate: 16_000)
+        let saved = pendingStore.save(
+            audioData: wav,
+            durationSeconds: 170,
+            style: .natural,
+            lastError: "Transcription interrompue — appuie sur Réessayer",
+            sourceWasKeyboard: true
+        )
+        #expect(saved != nil)
+        #expect(pendingStore.load().count == 1)
+        if let id = saved?.id {
+            let updated = pendingStore.updateError(id: id, message: "Timeout réseau")
+            #expect(updated.first?.lastError == "Timeout réseau")
+            #expect(pendingStore.readAudioData(for: id) == wav)
+            let afterDelete = pendingStore.delete(id: id)
+            #expect(afterDelete.isEmpty)
+        }
     }
 
     // MARK: - Volet 2: Learning Filter, Field Suppression & Corrector Reset
