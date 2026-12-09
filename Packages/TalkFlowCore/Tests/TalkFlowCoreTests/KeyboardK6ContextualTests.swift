@@ -2,20 +2,20 @@ import Foundation
 import Testing
 @testable import TalkFlowCore
 
-@Suite("Keyboard K6 Contextual Extras (K6.1–K6.9)")
+@Suite("Keyboard K6 Contextual Extras (K6.1–K6.8)")
 @MainActor
 struct KeyboardK6ContextualTests {
     // MARK: - K6.1: Contextual Layouts & TLD Callout
 
     @Test("K6.1: Field contexts produce exact bottom-row tokens, TLD variants, and locale decimal separators")
     func contextualLayoutsAndTLDs() {
-        // Standard with emoji key (no globe) vs with globe
+        // Standard without globe vs with globe
         #expect(
-            KeyboardLayoutEngine.bottomRowTokens(for: .standard, needsGlobe: false, includeEmojiKey: true)
-                == ["123", "emoji", "space", "return"]
+            KeyboardLayoutEngine.bottomRowTokens(for: .standard, needsGlobe: false)
+                == ["123", "space", "return"]
         )
         #expect(
-            KeyboardLayoutEngine.bottomRowTokens(for: .standard, needsGlobe: true, includeEmojiKey: true)
+            KeyboardLayoutEngine.bottomRowTokens(for: .standard, needsGlobe: true)
                 == ["123", "globe", "space", "return"]
         )
 
@@ -226,10 +226,10 @@ struct KeyboardK6ContextualTests {
         #expect(enClauseWords == ["and", "but", "I"])
     }
 
-    // MARK: - K6.8 & K6.9: One-Handed Mode & Emoji Catalog
+    // MARK: - K6.8: One-Handed Mode & French Punctuation Persistence
 
-    @Test("K6.8 & K6.9: One-handed mode persists and emoji catalog supports FR/EN search & MRU recents")
-    func oneHandedAndEmojiCatalog() {
+    @Test("K6.8: One-handed mode and French NBSP preference persist via SharedTranscriptionBridge")
+    func oneHandedAndFrenchNBSPPersistence() {
         let suite = "talkflow.test.k6.extras.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -239,22 +239,5 @@ struct KeyboardK6ContextualTests {
         bridge.saveFrenchSpaceBeforePunctuation(true)
         #expect(bridge.readOneHandedMode() == .right)
         #expect(bridge.readFrenchSpaceBeforePunctuation() == true)
-
-        // FR and EN emoji keyword search
-        let frHearts = EmojiCatalog.search("coeur")
-        let enHearts = EmojiCatalog.search("heart")
-        #expect(frHearts.contains("❤️"))
-        #expect(enHearts.contains("❤️"))
-        #expect(EmojiCatalog.search("cafe").contains("☕"))
-
-        // Persisted MRU recents
-        let recents = EmojiRecentsStore(defaults: defaults, maxCount: 10)
-        recents.record("🚀")
-        recents.record("🔥")
-        recents.record("🚀") // promoted back to top
-        #expect(recents.recents.prefix(2) == ["🚀", "🔥"])
-
-        let reloaded = EmojiRecentsStore(defaults: defaults, maxCount: 10)
-        #expect(reloaded.recents.prefix(2) == ["🚀", "🔥"])
     }
 }

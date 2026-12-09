@@ -25,7 +25,6 @@ final class NativeKeyboardTopBarView: UIView {
     var onCloseAccents: (() -> Void)?
     var onInsertAvailableText: ((String) -> Void)?
     var onPasteTap: (() -> Void)?
-    var onEmojiTap: (() -> Void)?
     var onCycleOneHandedMode: (() -> Void)?
 
     // Idle bar container
@@ -588,24 +587,6 @@ final class NativeKeyboardTopBarView: UIView {
             styleMenuStack.addArrangedSubview(btn)
         }
 
-        // K6.9: Quick Emoji panel button
-        let emojiBtn = UIButton(type: .system)
-        emojiBtn.setImage(
-            UIImage(systemName: "face.smiling", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)),
-            for: .normal
-        )
-        emojiBtn.tintColor = fg
-        emojiBtn.backgroundColor = bg
-        emojiBtn.layer.cornerRadius = 15
-        emojiBtn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            emojiBtn.widthAnchor.constraint(equalToConstant: 30),
-            emojiBtn.heightAnchor.constraint(equalToConstant: 30),
-        ])
-        emojiBtn.accessibilityLabel = "Panneau emoji"
-        emojiBtn.addTarget(self, action: #selector(handleEmojiFromMenu), for: .touchUpInside)
-        styleMenuStack.addArrangedSubview(emojiBtn)
-
         // K6.8: One-handed mode cycle button (full -> right -> left -> full)
         let oneHandIcon: String = switch currentOneHandedMode {
         case .full: "rectangle.compress.vertical"
@@ -727,12 +708,6 @@ final class NativeKeyboardTopBarView: UIView {
         isStyleMenuOpen = false
         refreshVisibility()
         onToggleTypingMode?()
-    }
-
-    @objc private func handleEmojiFromMenu() {
-        isStyleMenuOpen = false
-        refreshVisibility()
-        onEmojiTap?()
     }
 
     @objc private func handleOneHandedFromMenu() {

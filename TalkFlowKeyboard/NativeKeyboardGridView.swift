@@ -9,7 +9,6 @@ enum NativeKeyAction: Equatable, Sendable {
     case backspace
     case pageToggle
     case globe
-    case emojiToggle
     case space
     case returnKey
 }
@@ -45,21 +44,10 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
     var onReturnTap: (() -> Void)?
     var onNextKeyboard: (() -> Void)?
     var onGlobeLongPress: ((UIView, UIEvent) -> Void)?
-    var onEmojiTap: (() -> Void)?
     var onPageChange: ((KeyboardPage) -> Void)?
     var onTrackpadStart: (() -> Void)?
     var onTrackpadMove: ((Int) -> Void)?
     var onTrackpadEnd: (() -> Void)?
-
-    /// When true, places a compact emoji toggle key in the bottom row on standard layout when no Globe key is needed (K6.9).
-    var showBottomEmojiKey: Bool = false {
-        didSet {
-            if oldValue != showBottomEmojiKey {
-                rebuildKeys()
-                setNeedsLayout()
-            }
-        }
-    }
 
     private(set) var layoutMode: KeyboardLayoutMode = .azerty
     private(set) var page: KeyboardPage = .letters
@@ -280,19 +268,17 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         r2.append(makeKey(action: page == .letters ? .shift : .symbolSubpage))
         r2.append(contentsOf: rows[2].map { makeKey(action: .character($0)) })
         r2.append(makeKey(action: .backspace))
-        // Row 3: Contextual bottom bar driven by KeyboardFieldContext (K6.1 + K6.9)
+        // Row 3: Contextual bottom bar driven by KeyboardFieldContext (K6.1)
         let fieldContext = inputProfile.fieldContext
         let bottomTokens = KeyboardLayoutEngine.bottomRowTokens(
             for: fieldContext,
-            needsGlobe: needsInputModeSwitchKey,
-            includeEmojiKey: showBottomEmojiKey
+            needsGlobe: needsInputModeSwitchKey
         )
         var r3: [KeyCapView] = []
         for token in bottomTokens {
             switch token {
             case "123": r3.append(makeKey(action: .pageToggle))
             case "globe": r3.append(makeKey(action: .globe))
-            case "emoji": r3.append(makeKey(action: .emojiToggle))
             case "space": r3.append(makeKey(action: .space))
             case "return": r3.append(makeKey(action: .returnKey))
             default: r3.append(makeKey(action: .insertString(token)))
@@ -327,19 +313,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     key.updateLabel(text: display, font: font, fgColor: style.fgColor)
                     key.accessibilityLabel = display
                 }
-            case .insertString(let value):
-            if let onInsertString {
-                onInsertString(value)
-            } else if let onCharacterTapWithPoint {
-                onCharacterTapWithPoint(value, nil)
-            } else {
-                onCharacterTap?(value)
-            }
-
-        case .emojiToggle:
-            onEmojiTap?()
-
-        case .shift:
+            case .shift:
                 configureShiftKey(key, style: style)
             default:
                 break
@@ -376,13 +350,6 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 key.accessibilityLabel = value
                 key.accessibilityIdentifier = "key_\(value)"
                 key.accessibilityTraits = .keyboardKey
-
-            case .emojiToggle:
-                key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
-                key.updateSymbol(name: "face.smiling", config: style.symbolConfig, fgColor: style.fgColor)
-                key.accessibilityLabel = "Emoji"
-                key.accessibilityIdentifier = "key_emoji"
-                key.accessibilityTraits = .button
 
             case .shift:
                 configureShiftKey(key, style: style)
@@ -572,7 +539,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         let fieldContext = inputProfile.fieldContext
         let accessories = fieldContext.bottomRowAccessoryKeys
         let hasAccessories = !accessories.isEmpty
-        let hasExtraLeftKey = needsInputModeSwitchKey || (showBottomEmojiKey && fieldContext == .standard)
+        let hasExtraLeftKey = needsInputModeSwitchKey
         let returnW: CGFloat = returnKeyStyle.localizedTitle(locale: .current) != nil
             ? min(102, max(82, totalWidth * 0.25))
             : min(94, max(76, totalWidth * 0.23))
@@ -586,7 +553,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             cursorX += toggleW + hGap
             idx += 1
         }
-        if idx < r3.count, (r3[idx].action == .globe || r3[idx].action == .emojiToggle) {
+        if idx < r3.count, r3[idx].action == .globe {
             r3[idx].frame = CGRect(x: cursorX, y: r3Y, width: leftAuxW, height: keyHeight)
             cursorX += leftAuxW + hGap
             idx += 1
@@ -725,7 +692,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 )
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shift, insertedChar: nil, event: event)
 
-            case .symbolSubpage, .emojiToggle, .returnKey:
+            case .symbolSubpage, .returnKey:
                 touchSequenceCounter &+= 1
                 pendingCommits[tid] = PendingKeyTouch(
                     key: key,
@@ -1205,9 +1172,6 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             } else {
                 onCharacterTap?(value)
             }
-
-        case .emojiToggle:
-            onEmojiTap?()
 
         case .shift:
             onShiftTap?()
