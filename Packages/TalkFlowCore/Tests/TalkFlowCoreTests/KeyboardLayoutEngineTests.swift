@@ -133,34 +133,52 @@ struct KeyboardLayoutEngineTests {
         #expect(KeyboardLayoutEngine.correctionDistanceScore(typed: "cest", candidate: "c'est") == 1)
     }
 
-    @Test("KeyboardVocabularyStore learns daily words after 2 uses, ranks completions by frequency, and persists")
+    @Test("KeyboardVocabularyStore learns safe words after 3 uses, rejects near-dictionary typos, tracks language & unlearn")
     func dailyVocabularyStoreLearning() {
         let suiteName = "talkflow.test.vocab.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = KeyboardVocabularyStore(defaults: defaults, maxEntries: 100)
-        // 1st use is recorded but not yet auto-protected
-        #expect(store.recordTypedWord("Nessus", now: 100) == false)
+        // 1st and 2nd passive uses do NOT promote yet (P6: requires >= 3 safe uses)
+        #expect(store.recordTypedWord("Nessus", language: .english, isNearFrequentWord: false, now: 100) == false)
         #expect(store.isKnownWord("nessus") == false)
-        // 2nd use promotes it to known vocabulary
-        #expect(store.recordTypedWord("Nessus", now: 200) == true)
+        #expect(store.recordTypedWord("Nessus", language: .english, isNearFrequentWord: false, now: 200) == false)
+        #expect(store.isKnownWord("nessus") == false)
+        // 3rd safe use promotes it & retains its associated language
+        #expect(store.recordTypedWord("Nessus", language: .english, isNearFrequentWord: false, now: 250) == true)
         #expect(store.isKnownWord("nessus") == true)
+        #expect(store.learnedLanguage(for: "nessus") == .english)
 
-        // Frequency ranking for prefix completions ("ta" -> "talkflow" > "tableau")
-        store.recordTypedWord("tableau", now: 100)
-        store.recordTypedWord("tableau", now: 110)
-        store.recordTypedWord("TalkFlow", now: 120)
-        store.recordTypedWord("TalkFlow", now: 130)
-        store.recordTypedWord("TalkFlow", now: 140)
+        // Typo within edit distance <= 1 of a frequent word is NEVER passively promoted
+        for step in 1...5 {
+            #expect(store.recordTypedWord("bonjoir", language: .french, isNearFrequentWord: true, now: Double(step * 10)) == false)
+        }
+        #expect(store.isKnownWord("bonjoir") == false)
+
+        // Frequency ranking for prefix completions ("ta" -> "TalkFlow" > "tableau")
+        for t in [100.0, 110.0, 115.0] {
+            store.recordTypedWord("tableau", language: .french, isNearFrequentWord: false, now: t)
+        }
+        for t in [120.0, 130.0, 140.0, 150.0] {
+            store.recordTypedWord("TalkFlow", language: .english, isNearFrequentWord: false, now: t)
+        }
         let completions = store.topCompletions(for: "ta", limit: 2)
         #expect(completions == ["TalkFlow", "tableau"])
 
         // Explicit keep protects immediately & flushes to persistence
-        store.protectExplicitWord("franglais", now: 300)
+        store.protectExplicitWord("franglais", language: .french, now: 300)
         let reloaded = KeyboardVocabularyStore(defaults: defaults, maxEntries: 100)
         #expect(reloaded.isKnownWord("franglais") == true)
         #expect(reloaded.isKnownWord("nessus") == true)
+        #expect(reloaded.learnedLanguage(for: "franglais") == .french)
+
+        // Removing a learned word deletes it and queues it for UITextChecker.unlearnWord
+        reloaded.removeLearnedWord("franglais")
+        #expect(reloaded.isKnownWord("franglais") == false)
+        let pendingUnlearn = reloaded.drainPendingUnlearnWords()
+        #expect(pendingUnlearn.contains("franglais"))
+        #expect(reloaded.drainPendingUnlearnWords().isEmpty)
     }
 
     @Test("Voice snippets and stats work cleanly")

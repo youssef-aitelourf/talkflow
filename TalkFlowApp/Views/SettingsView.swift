@@ -21,6 +21,7 @@ struct SettingsView: View {
                 modelSection
                 styleSection
                 dictionarySection
+                learnedWordsSection
                 snippetsSection
                 behaviorSection
             }
@@ -36,6 +37,7 @@ struct SettingsView: View {
             }
             .onAppear {
                 syncDraftsForCurrentProvider()
+                viewModel.refreshLearnedKeyboardWords()
             }
             .onChange(of: viewModel.settings.provider) { _, _ in
                 syncDraftsForCurrentProvider()
@@ -304,6 +306,42 @@ struct SettingsView: View {
             Text("Dictionnaire personnel")
         } footer: {
             Text("Garantit l'orthographe exacte de tes prénoms, acronymes et outils tech.")
+        }
+    }
+
+    private var learnedWordsSection: some View {
+        Section {
+            if viewModel.learnedKeyboardWords.isEmpty {
+                Text("Aucun mot appris automatiquement par le clavier.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(viewModel.learnedKeyboardWords, id: \.display) { entry in
+                    HStack {
+                        Text(entry.display)
+                        Spacer()
+                        if let lang = entry.language {
+                            Text(lang.uppercased())
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.16), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            viewModel.removeLearnedKeyboardWord(entry.display)
+                        } label: {
+                            Label("Oublier", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("Mots appris par le clavier")
+        } footer: {
+            Text("Glisse vers la gauche pour oublier un mot (supprimé aussi du correcteur système iOS).")
         }
     }
 

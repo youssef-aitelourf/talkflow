@@ -14,7 +14,8 @@ struct KeyboardPreviewView: View {
     @State private var lastShiftTapDate: Date = .distantPast
     @State private var suggestionTask: Task<Void, Never>?
 
-    private let textChecker = UITextChecker()
+    private let textCheckerBacking = PreviewTextCheckerBacking()
+    private let correctionEngine = BilingualCorrectionEngine()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -193,81 +194,31 @@ struct KeyboardPreviewView: View {
 
     private func updateSuggestions() {
         suggestionTask?.cancel()
-        guard let word = KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: text),
-              word.count >= 2 else {
-            state.suggestions = []
-            return
-        }
-        let languages = preferredLanguages()
-        computeSuggestions(for: word, languages: languages)
-    }
-
-    private func computeSuggestions(for word: String, languages: [String]) {
-        let correction = findAutoCorrection(for: word, languages: languages)
-        var alternatives: [String] = []
-        let (prefix, stem) = KeyboardLayoutEngine.splitFrenchElision(word) ?? ("", word)
-        let nsRange = NSRange(location: 0, length: stem.utf16.count)
-
-        for lang in languages {
-            let misspelled = textChecker.rangeOfMisspelledWord(in: stem, range: nsRange, startingAt: 0, wrap: false, language: lang)
-            if misspelled.location != NSNotFound,
-               let guesses = textChecker.guesses(forWordRange: misspelled, in: stem, language: lang) {
-                for guess in guesses.prefix(4) {
-                    alternatives.append(prefix + matchCasing(of: guess, to: stem))
-                }
-            }
-            if alternatives.count >= 4 { break }
-        }
-        if alternatives.count < 4 {
-            for lang in languages {
-                if let completions = textChecker.completions(forPartialWordRange: nsRange, in: stem, language: lang) {
-                    for completion in completions.prefix(4) {
-                        alternatives.append(prefix + matchCasing(of: completion, to: stem))
-                    }
-                }
-                if alternatives.count >= 4 { break }
-            }
-        }
-        state.suggestions = KeyboardLayoutEngine.buildSuggestionBar(
-            typedWord: word,
-            autoCorrection: correction,
-            alternatives: alternatives,
-            ignoredWords: ignoredWords
+        let result = correctionEngine.computeSuggestionBar(
+            contextBeforeInput: text,
+            layoutMode: state.layoutMode,
+            ignoredWords: ignoredWords,
+            backing: textCheckerBacking
         )
-    }
-
-    private func findAutoCorrection(for word: String, languages: [String]) -> String? {
-        guard word.count >= 2 else { return nil }
-        if ignoredWords.contains(word.lowercased()) { return nil }
-        if word == word.uppercased() && word.count >= 2 { return nil }
-        if word.contains(where: \.isNumber) { return nil }
-
-        let nsRange = NSRange(location: 0, length: word.utf16.count)
-        for lang in languages {
-            if textChecker.rangeOfMisspelledWord(in: word, range: nsRange, startingAt: 0, wrap: false, language: lang).location == NSNotFound {
-                return nil
-            }
-        }
-        for lang in languages {
-            let misspelled = textChecker.rangeOfMisspelledWord(in: word, range: nsRange, startingAt: 0, wrap: false, language: lang)
-            if misspelled.location != NSNotFound,
-               let best = textChecker.guesses(forWordRange: misspelled, in: word, language: lang)?.first,
-               best.caseInsensitiveCompare(word) != .orderedSame {
-                return matchCasing(of: best, to: word)
-            }
-        }
-        return nil
+        state.suggestions = result.bar
     }
 
     private func applyAutoCorrectionIfNeeded(suffix: String) -> Bool {
         guard let word = KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: text),
-              let corrected = findAutoCorrection(for: word, languages: preferredLanguages()) else {
+              let found = correctionEngine.findAutoCorrection(
+                contextBeforeInput: text,
+                layoutMode: state.layoutMode,
+                ignoredWords: ignoredWords,
+                backing: textCheckerBacking
+              ) else {
             lastAutoCorrection = nil
             return false
         }
-        text.removeLast(word.count)
-        text.append(corrected)
-        lastAutoCorrection = (original: word, corrected: corrected, suffix: suffix)
+        let deleteLen = found.replaceCount ?? word.count
+        let original = String(text.suffix(min(text.count, deleteLen)))
+        text.removeLast(min(text.count, deleteLen))
+        text.append(found.replacement)
+        lastAutoCorrection = (original: original, corrected: found.replacement, suffix: suffix)
         return true
     }
 
@@ -275,6 +226,11 @@ struct KeyboardPreviewView: View {
         if suggestion.isKeepOriginal {
             ignoredWords.insert(suggestion.replacementText.lowercased())
             text.append(" ")
+        } else if let explicitCount = suggestion.replaceCharacterCount {
+            if explicitCount > 0 {
+                text.removeLast(min(text.count, explicitCount))
+            }
+            text.append(suggestion.replacementText + " ")
         } else {
             if let word = KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: text) {
                 text.removeLast(word.count)
@@ -284,19 +240,55 @@ struct KeyboardPreviewView: View {
         lastAutoCorrection = nil
         state.suggestions = []
         syncAutoCapitalization()
+        updateSuggestions()
     }
+}
 
-    private func preferredLanguages() -> [String] {
+@MainActor
+private final class PreviewTextCheckerBacking: SpellCheckerBacking {
+    private let checker = UITextChecker()
+    private let frenchLanguages: [String]
+    private let englishLanguages: [String]
+
+    init() {
         let available = Set(UITextChecker.availableLanguages)
-        let candidates = ["fr_FR", "fr", "en_US", "en_GB", "en"]
-        let matched = candidates.filter { available.contains($0) }
-        return matched.isEmpty ? (UITextChecker.availableLanguages.first.map { [$0] } ?? ["fr_FR"]) : matched
+        self.frenchLanguages = ["fr_FR", "fr"].filter { available.contains($0) }
+        self.englishLanguages = ["en_US", "en_GB", "en"].filter { available.contains($0) }
     }
 
-    private func matchCasing(of suggestion: String, to typed: String) -> String {
-        guard let first = typed.first else { return suggestion }
-        if typed == typed.uppercased() && typed.count > 1 { return suggestion.uppercased() }
-        if first.isUppercase { return suggestion.prefix(1).uppercased() + suggestion.dropFirst() }
-        return suggestion
+    private func codes(for language: BilingualLanguage) -> [String] {
+        language == .french ? frenchLanguages : englishLanguages
+    }
+
+    func isValidWord(_ word: String, language: BilingualLanguage) -> Bool {
+        let nsRange = NSRange(location: 0, length: word.utf16.count)
+        return codes(for: language).contains {
+            checker.rangeOfMisspelledWord(in: word, range: nsRange, startingAt: 0, wrap: false, language: $0).location == NSNotFound
+        }
+    }
+
+    func guesses(for word: String, language: BilingualLanguage) -> [String] {
+        let nsRange = NSRange(location: 0, length: word.utf16.count)
+        for code in codes(for: language) {
+            let r = checker.rangeOfMisspelledWord(in: word, range: nsRange, startingAt: 0, wrap: false, language: code)
+            if r.location != NSNotFound, let g = checker.guesses(forWordRange: r, in: word, language: code) {
+                return Array(g.prefix(6))
+            }
+        }
+        return []
+    }
+
+    func completions(for prefix: String, language: BilingualLanguage) -> [String] {
+        let nsRange = NSRange(location: 0, length: prefix.utf16.count)
+        for code in codes(for: language) {
+            if let c = checker.completions(forPartialWordRange: nsRange, in: prefix, language: code), !c.isEmpty {
+                return Array(c.prefix(6))
+            }
+        }
+        return []
+    }
+
+    func hasLearnedWord(_ word: String) -> Bool {
+        UITextChecker.hasLearnedWord(word)
     }
 }
