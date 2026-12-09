@@ -72,7 +72,8 @@ struct BilingualCorrectionTests {
             layoutMode: .azerty
         )
         #expect(r8.autoCorrection == nil)
-        #expect(r8.bar.contains(where: { $0.replacementText == "où est" && $0.replaceCharacterCount == 6 }))
+        let hasOuEst = r8.bar.contains { $0.replacementText == "où est" && $0.replaceCharacterCount == 6 }
+        #expect(hasOuEst)
 
         // 9. [I] dont -> don't
         let r9 = engine.computeSuggestionBar(
@@ -340,7 +341,8 @@ struct BilingualCorrectionTests {
         // "a la" -> neutral suggestion "à la", NEVER auto-corrected
         let aLa = engine.computeSuggestionBar(contextBeforeInput: "il a la", layoutMode: .azerty)
         #expect(aLa.autoCorrection == nil)
-        #expect(aLa.bar.contains(where: { $0.replacementText == "à la" && !$0.isAutoCorrection }))
+        let hasALaSuggestion = aLa.bar.contains { $0.replacementText == "à la" && !$0.isAutoCorrection }
+        #expect(hasALaSuggestion)
 
         // Standalone lowercase "i" in English -> "I"
         let enI = engine.computeSuggestionBar(contextBeforeInput: "when i", layoutMode: .azerty)
@@ -367,11 +369,14 @@ struct BilingualCorrectionTests {
         // 1. Next-word prediction after space (no longer empty!)
         let frNext = engine.computeSuggestionBar(contextBeforeInput: "je ", layoutMode: .azerty)
         #expect(!frNext.bar.isEmpty)
-        #expect(frNext.bar.allSatisfy { $0.replaceCharacterCount == 0 && !$0.isAutoCorrection })
+        let frAllNeutral = frNext.bar.allSatisfy { $0.replaceCharacterCount == 0 && !$0.isAutoCorrection }
+        #expect(frAllNeutral)
 
         let enNext = engine.computeSuggestionBar(contextBeforeInput: "I think we ", layoutMode: .azerty)
         #expect(!enNext.bar.isEmpty)
-        #expect(enNext.bar.contains(where: { $0.replacementText == "need" || $0.replacementText == "can" || $0.replacementText == "should" }))
+        let enNextWords = Set(enNext.bar.map(\.replacementText))
+        let hasExpectedEnNext = !enNextWords.isDisjoint(with: ["need", "can", "should"])
+        #expect(hasExpectedEnNext)
 
         // 2. English contractions are never split as French elisions
         #expect(KeyboardLayoutEngine.splitFrenchElision("don't") == nil)
