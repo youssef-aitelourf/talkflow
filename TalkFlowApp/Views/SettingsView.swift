@@ -93,8 +93,15 @@ struct SettingsView: View {
                             .font(.caption2)
                     }
                     .onChange(of: viewModel.settings.keyboardHapticsIntensity) { _, intensity in
-                        let generator = UIImpactFeedbackGenerator(style: .light)
-                        generator.impactOccurred(intensity: intensity)
+                        // Same mapping as the keyboard, so the preview feels like typing.
+                        let feedback = KeyboardHapticFeedback(sliderValue: intensity)
+                        let style: UIImpactFeedbackGenerator.FeedbackStyle
+                        switch feedback.weight {
+                        case .light: style = .light
+                        case .medium: style = .medium
+                        case .heavy: style = .heavy
+                        }
+                        UIImpactFeedbackGenerator(style: style).impactOccurred(intensity: feedback.intensity)
                     }
                 }
             }

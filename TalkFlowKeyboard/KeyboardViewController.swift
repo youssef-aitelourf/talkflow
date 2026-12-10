@@ -157,7 +157,14 @@ final class KeyboardViewController: UIInputViewController {
     private let textCheckerBacking = UITextCheckerBacking()
     private let correctionEngine = BilingualCorrectionEngine()
     private let vocabularyStore = KeyboardVocabularyStore()
-    private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
+    private let impactGenerators: [KeyboardHapticWeight: UIImpactFeedbackGenerator] = [
+        .light: UIImpactFeedbackGenerator(style: .light),
+        .medium: UIImpactFeedbackGenerator(style: .medium),
+        .heavy: UIImpactFeedbackGenerator(style: .heavy),
+    ]
+    private var impactGenerator: UIImpactFeedbackGenerator {
+        impactGenerators[KeyboardHapticFeedback(sliderValue: hapticsIntensity).weight]!
+    }
     private let selectionGenerator = UISelectionFeedbackGenerator()
     private var lastTrackpadHapticTime: CFTimeInterval = 0
 
@@ -2219,11 +2226,11 @@ final class KeyboardViewController: UIInputViewController {
 
     private func triggerKeyHaptic(strong: Bool) {
         guard hapticsEnabled else { return }
-        let letterIntensity = hapticsIntensity
-        let intensity = strong ? min(1, letterIntensity + 0.14) : letterIntensity
-        impactGenerator.impactOccurred(intensity: intensity)
-        Task { @MainActor [weak self] in
-            self?.impactGenerator.prepare()
+        let feedback = KeyboardHapticFeedback(sliderValue: hapticsIntensity, strong: strong)
+        guard let generator = impactGenerators[feedback.weight] else { return }
+        generator.impactOccurred(intensity: feedback.intensity)
+        Task { @MainActor in
+            generator.prepare()
         }
     }
 }

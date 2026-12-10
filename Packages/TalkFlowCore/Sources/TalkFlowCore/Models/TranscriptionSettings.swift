@@ -51,6 +51,32 @@ public enum BackgroundSessionDuration: String, CaseIterable, Codable, Identifiab
     }
 }
 
+/// Impact generator weight for a keyboard tap (maps to `UIImpactFeedbackGenerator.FeedbackStyle`).
+public enum KeyboardHapticWeight: String, Sendable, CaseIterable {
+    case light
+    case medium
+    case heavy
+}
+
+/// Turns the 0.40–1.0 intensity slider into a perceptible haptic. Only scaling the
+/// amplitude of a `.light` impact is barely felt on iPhone, so the slider walks
+/// through three real weights, with the amplitude rising inside each tier.
+public struct KeyboardHapticFeedback: Equatable, Sendable {
+    public let weight: KeyboardHapticWeight
+    public let intensity: Double
+
+    public init(sliderValue: Double, strong: Bool = false) {
+        let range = TranscriptionSettings.keyboardHapticsIntensityRange
+        let clamped = TranscriptionSettings.clampedKeyboardHapticsIntensity(sliderValue)
+        let t = (clamped - range.lowerBound) / (range.upperBound - range.lowerBound)
+        let tier = min(2, Int(t * 3))
+        let local = t * 3 - Double(tier)
+        let base = 0.5 + 0.5 * local
+        weight = KeyboardHapticWeight.allCases[tier]
+        intensity = strong ? min(1, base + 0.14) : base
+    }
+}
+
 public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public static let defaultSystemPrompt = DictationStyle.natural.buildSystemPrompt()
     public static let defaultMaxRecordingSeconds = 300
