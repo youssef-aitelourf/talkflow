@@ -291,3 +291,21 @@ struct KeyboardHapticsSyncTests {
         #expect(keyboard.readKeyboardHapticsEnabled() == false)
     }
 }
+
+@Suite("Keyboard haptic strength tiers")
+struct KeyboardHapticFeedbackTests {
+    @Test("Slider walks through light, medium and heavy impacts with rising amplitude")
+    func sliderMapsToPerceptibleTiers() {
+        #expect(KeyboardHapticFeedback(sliderValue: 0.40).weight == .light)
+        #expect(KeyboardHapticFeedback(sliderValue: 0.40).intensity == 0.5)
+        #expect(KeyboardHapticFeedback(sliderValue: TranscriptionSettings.defaultKeyboardHapticsIntensity).weight == .medium)
+        #expect(KeyboardHapticFeedback(sliderValue: 1.0).weight == .heavy)
+        #expect(KeyboardHapticFeedback(sliderValue: 1.0).intensity == 1.0)
+        #expect(KeyboardHapticFeedback(sliderValue: 0.2).weight == .light)
+
+        let low = KeyboardHapticFeedback(sliderValue: 0.44).intensity
+        let high = KeyboardHapticFeedback(sliderValue: 0.56).intensity
+        #expect(high > low)
+        #expect(KeyboardHapticFeedback(sliderValue: 0.44, strong: true).intensity > low)
+    }
+}
