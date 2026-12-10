@@ -77,6 +77,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public var keyboardOneHandedMode: KeyboardOneHandedMode
     public var backgroundSessionDuration: BackgroundSessionDuration
     public var maxRecordingSeconds: Int
+    /// Deletes history entries older than 7 days unless the user kept them.
+    public var historyAutoDeleteAfterWeek: Bool
 
     public init(
         provider: TranscriptionProvider = .googleAIStudio,
@@ -93,7 +95,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         frenchSpaceBeforePunctuation: Bool = false,
         keyboardOneHandedMode: KeyboardOneHandedMode = .full,
         backgroundSessionDuration: BackgroundSessionDuration = .closeImmediately,
-        maxRecordingSeconds: Int = TranscriptionSettings.defaultMaxRecordingSeconds
+        maxRecordingSeconds: Int = TranscriptionSettings.defaultMaxRecordingSeconds,
+        historyAutoDeleteAfterWeek: Bool = true
     ) {
         self.provider = provider
         self.modelByProvider = modelByProvider
@@ -110,6 +113,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.keyboardOneHandedMode = keyboardOneHandedMode
         self.backgroundSessionDuration = backgroundSessionDuration
         self.maxRecordingSeconds = maxRecordingSeconds
+        self.historyAutoDeleteAfterWeek = historyAutoDeleteAfterWeek
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -128,6 +132,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         case keyboardOneHandedMode
         case backgroundSessionDuration
         case maxRecordingSeconds
+        case historyAutoDeleteAfterWeek
     }
 
     public init(from decoder: Decoder) throws {
@@ -148,6 +153,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.keyboardOneHandedMode = (try? container.decodeIfPresent(KeyboardOneHandedMode.self, forKey: .keyboardOneHandedMode)) ?? .full
         self.backgroundSessionDuration = try container.decodeIfPresent(BackgroundSessionDuration.self, forKey: .backgroundSessionDuration) ?? .closeImmediately
         self.maxRecordingSeconds = try container.decodeIfPresent(Int.self, forKey: .maxRecordingSeconds) ?? Self.defaultMaxRecordingSeconds
+        self.historyAutoDeleteAfterWeek = try container.decodeIfPresent(Bool.self, forKey: .historyAutoDeleteAfterWeek) ?? true
     }
 
     public var activeModel: String {

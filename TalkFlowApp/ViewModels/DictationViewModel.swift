@@ -35,6 +35,9 @@ final class DictationViewModel {
             if oldValue.provider != settings.provider {
                 refreshSetupStatus()
             }
+            if settings.historyAutoDeleteAfterWeek && !oldValue.historyAutoDeleteAfterWeek {
+                history = historyStore.purgeExpired()
+            }
             if oldValue.backgroundSessionDuration != settings.backgroundSessionDuration {
                 if settings.backgroundSessionDuration.keepsSessionWarm {
                     activateBackgroundBridge()
@@ -113,7 +116,7 @@ final class DictationViewModel {
     /// Imports dictations completed directly in the keyboard extension into TalkFlow's History & Stats
     /// and refreshes any write-ahead / failed pending audio recordings from the shared App Group container.
     func syncKeyboardHistory() {
-        history = historyStore.load()
+        history = settings.historyAutoDeleteAfterWeek ? historyStore.purgeExpired() : historyStore.load()
         let imported = sharedBridge.drainKeyboardHistoryRecords()
         if !imported.isEmpty {
             let existingIDs = Set(history.map(\.id))
@@ -715,6 +718,10 @@ final class DictationViewModel {
         showHistorySheet = false
     }
 
+    func toggleKeepHistoryRecord(_ record: TranscriptionRecord) {
+        history = historyStore.setKept(id: record.id, !record.isKept)
+    }
+
     func deleteHistoryRecord(id: UUID) {
         history = historyStore.delete(id: id)
     }
@@ -784,8 +791,7 @@ final class DictationViewModel {
     }
 
     func clearHistory() {
-        historyStore.clear()
-        history = []
+        history = historyStore.clear()
     }
 
     // MARK: - Keychain & Settings

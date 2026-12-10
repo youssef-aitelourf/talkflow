@@ -506,8 +506,7 @@ final class MacDictationViewModel {
     }
 
     func clearHistory() {
-        historyStore.clear()
-        history = []
+        history = historyStore.clear()
     }
 
     func retryPendingAudio(_ pending: PendingAudioRecord) async {
