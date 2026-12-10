@@ -57,7 +57,7 @@ final class NativeKeyboardTopBarView: UIView {
     private let styleMenuStack = UIStackView()
     /// Holds the scrollable chips plus a close button pinned on the right.
     private let styleMenuContainer = UIView()
-    private let styleMenuScroll = UIScrollView()
+    private let styleMenuScroll = ButtonFriendlyScrollView()
     private let styleMenuCloseButton = UIButton(type: .system)
 
     private var currentSuggestions: [KeyboardSuggestion] = []
@@ -219,7 +219,7 @@ final class NativeKeyboardTopBarView: UIView {
         addSubview(styleMenuContainer)
 
         styleMenuScroll.translatesAutoresizingMaskIntoConstraints = false
-        styleMenuScroll.showsHorizontalScrollIndicator = false
+        styleMenuScroll.showsHorizontalScrollIndicator = true
         styleMenuScroll.showsVerticalScrollIndicator = false
         styleMenuScroll.alwaysBounceHorizontal = true
         styleMenuScroll.alwaysBounceVertical = false
@@ -438,6 +438,9 @@ final class NativeKeyboardTopBarView: UIView {
             UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
                 self.styleMenuContainer.alpha = 1
                 self.styleMenuContainer.transform = .identity
+            } completion: { _ in
+                // Hint that more options sit further right.
+                self.styleMenuScroll.flashScrollIndicators()
             }
         }
         idleStack.isHidden = showingAccents || showingStyleMenu || currentMode != .idle
@@ -604,6 +607,27 @@ final class NativeKeyboardTopBarView: UIView {
         let selectedBg = isDark ? UIColor.white : UIColor.black
         let selectedFg = isDark ? UIColor.black : UIColor.white
         let fg: UIColor = isDark ? .white : .black
+
+        // Voice-only / typing toggle comes first, before the tones
+        let padBtn = UIButton(type: .system)
+        padBtn.setImage(
+            UIImage(
+                systemName: currentShowLetterKeys ? "waveform" : "keyboard",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            ),
+            for: .normal
+        )
+        padBtn.tintColor = fg
+        padBtn.backgroundColor = bg
+        padBtn.layer.cornerRadius = 17
+        padBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            padBtn.widthAnchor.constraint(equalToConstant: 34),
+            padBtn.heightAnchor.constraint(equalToConstant: 34),
+        ])
+        padBtn.accessibilityLabel = currentShowLetterKeys ? "Mode dictée seule" : "Afficher les touches"
+        padBtn.addTarget(self, action: #selector(handlePadToggleFromMenu), for: .touchUpInside)
+        styleMenuStack.addArrangedSubview(padBtn)
 
         let styles = DictationStyle.allCases
         for (idx, style) in styles.enumerated() {
@@ -1063,5 +1087,24 @@ final class NativeWaveformBarsView: UIView {
             let x = startX + CGFloat(index) * (barWidth + barSpacing)
             bar.frame = CGRect(x: x, y: midY - h / 2.0, width: barWidth, height: h)
         }
+    }
+}
+
+/// Horizontal scroll view whose buttons still let a drag scroll the bar.
+/// By default UIScrollView refuses to cancel touches that start on a UIControl,
+/// so a bar made only of buttons could never be swiped.
+final class ButtonFriendlyScrollView: UIScrollView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        canCancelContentTouches = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        canCancelContentTouches = true
+    }
+
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        true
     }
 }
