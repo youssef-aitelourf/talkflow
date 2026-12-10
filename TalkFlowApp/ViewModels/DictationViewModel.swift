@@ -28,6 +28,7 @@ final class DictationViewModel {
             sharedBridge.savePreferredStyle(settings.style)
             sharedBridge.savePreferredLayout(settings.keyboardLayout)
             sharedBridge.saveKeyboardHapticsEnabled(settings.keyboardHapticsEnabled)
+            sharedBridge.saveKeyboardHapticsIntensity(settings.keyboardHapticsIntensity)
             sharedBridge.saveFrenchSpaceBeforePunctuation(settings.frenchSpaceBeforePunctuation)
             sharedBridge.saveOneHandedMode(settings.keyboardOneHandedMode)
             syncKeyboardTranscriptionConfig()

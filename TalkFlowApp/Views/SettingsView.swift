@@ -1,5 +1,6 @@
 import SwiftUI
 import TalkFlowCore
+import UIKit
 
 struct SettingsView: View {
     @Bindable var viewModel: DictationViewModel
@@ -69,6 +70,34 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
 
             Toggle("Vibrations du clavier", isOn: $viewModel.settings.keyboardHapticsEnabled)
+
+            if viewModel.settings.keyboardHapticsEnabled {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Intensité")
+                        Spacer()
+                        Text(Self.hapticIntensityLabel(viewModel.settings.keyboardHapticsIntensity))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: $viewModel.settings.keyboardHapticsIntensity,
+                        in: TranscriptionSettings.keyboardHapticsIntensityRange,
+                        step: 0.04
+                    ) {
+                        Text("Intensité des vibrations")
+                    } minimumValueLabel: {
+                        Text("Léger")
+                            .font(.caption2)
+                    } maximumValueLabel: {
+                        Text("Fort")
+                            .font(.caption2)
+                    }
+                    .onChange(of: viewModel.settings.keyboardHapticsIntensity) { _, intensity in
+                        let generator = UIImpactFeedbackGenerator(style: .light)
+                        generator.impactOccurred(intensity: intensity)
+                    }
+                }
+            }
 
             Picker("Mode une main", selection: $viewModel.settings.keyboardOneHandedMode) {
                 ForEach(KeyboardOneHandedMode.allCases) { mode in
@@ -497,6 +526,15 @@ struct SettingsView: View {
             keychainFeedback = "Clé enregistrée dans le Keychain."
         } catch {
             keychainFeedback = error.localizedDescription
+        }
+    }
+
+    private static func hapticIntensityLabel(_ intensity: Double) -> String {
+        switch intensity {
+        case ..<0.52: "Léger"
+        case ..<0.64: "Moyen"
+        case ..<0.80: "Marqué"
+        default: "Fort"
         }
     }
 

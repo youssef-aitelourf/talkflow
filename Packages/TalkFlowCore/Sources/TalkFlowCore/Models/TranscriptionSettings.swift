@@ -54,6 +54,13 @@ public enum BackgroundSessionDuration: String, CaseIterable, Codable, Identifiab
 public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public static let defaultSystemPrompt = DictationStyle.natural.buildSystemPrompt()
     public static let defaultMaxRecordingSeconds = 300
+    /// Letter-key impact on `UIImpactFeedbackGenerator(.light)`. iOS 27 only exposes keyboard haptics as on/off; 0.68 sits a step above the previous 0.58 tick.
+    public static let defaultKeyboardHapticsIntensity = 0.68
+    public static let keyboardHapticsIntensityRange: ClosedRange<Double> = 0.40...1.0
+
+    public static func clampedKeyboardHapticsIntensity(_ value: Double) -> Double {
+        min(max(value, keyboardHapticsIntensityRange.lowerBound), keyboardHapticsIntensityRange.upperBound)
+    }
 
     public var provider: TranscriptionProvider
     public var modelByProvider: [String: String]
@@ -65,6 +72,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public var autoCopyToClipboard: Bool
     public var autoInsertFromKeyboard: Bool
     public var keyboardHapticsEnabled: Bool
+    public var keyboardHapticsIntensity: Double
     public var frenchSpaceBeforePunctuation: Bool
     public var keyboardOneHandedMode: KeyboardOneHandedMode
     public var backgroundSessionDuration: BackgroundSessionDuration
@@ -81,6 +89,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         autoCopyToClipboard: Bool = true,
         autoInsertFromKeyboard: Bool = true,
         keyboardHapticsEnabled: Bool = true,
+        keyboardHapticsIntensity: Double = TranscriptionSettings.defaultKeyboardHapticsIntensity,
         frenchSpaceBeforePunctuation: Bool = false,
         keyboardOneHandedMode: KeyboardOneHandedMode = .full,
         backgroundSessionDuration: BackgroundSessionDuration = .closeImmediately,
@@ -96,6 +105,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.autoCopyToClipboard = autoCopyToClipboard
         self.autoInsertFromKeyboard = autoInsertFromKeyboard
         self.keyboardHapticsEnabled = keyboardHapticsEnabled
+        self.keyboardHapticsIntensity = Self.clampedKeyboardHapticsIntensity(keyboardHapticsIntensity)
         self.frenchSpaceBeforePunctuation = frenchSpaceBeforePunctuation
         self.keyboardOneHandedMode = keyboardOneHandedMode
         self.backgroundSessionDuration = backgroundSessionDuration
@@ -113,6 +123,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         case autoCopyToClipboard
         case autoInsertFromKeyboard
         case keyboardHapticsEnabled
+        case keyboardHapticsIntensity
         case frenchSpaceBeforePunctuation
         case keyboardOneHandedMode
         case backgroundSessionDuration
@@ -131,6 +142,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.autoCopyToClipboard = try container.decodeIfPresent(Bool.self, forKey: .autoCopyToClipboard) ?? true
         self.autoInsertFromKeyboard = try container.decodeIfPresent(Bool.self, forKey: .autoInsertFromKeyboard) ?? true
         self.keyboardHapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .keyboardHapticsEnabled) ?? true
+        let storedIntensity = try container.decodeIfPresent(Double.self, forKey: .keyboardHapticsIntensity)
+        self.keyboardHapticsIntensity = Self.clampedKeyboardHapticsIntensity(storedIntensity ?? Self.defaultKeyboardHapticsIntensity)
         self.frenchSpaceBeforePunctuation = try container.decodeIfPresent(Bool.self, forKey: .frenchSpaceBeforePunctuation) ?? false
         self.keyboardOneHandedMode = (try? container.decodeIfPresent(KeyboardOneHandedMode.self, forKey: .keyboardOneHandedMode)) ?? .full
         self.backgroundSessionDuration = try container.decodeIfPresent(BackgroundSessionDuration.self, forKey: .backgroundSessionDuration) ?? .closeImmediately

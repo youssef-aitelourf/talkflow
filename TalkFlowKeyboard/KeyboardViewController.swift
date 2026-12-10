@@ -208,6 +208,7 @@ final class KeyboardViewController: UIInputViewController {
     private var suggestionTask: Task<Void, Never>?
     private var statusTask: Task<Void, Never>?
     private var hapticsEnabled: Bool = true
+    private var hapticsIntensity: Double = TranscriptionSettings.defaultKeyboardHapticsIntensity
     private var cachedAutoCorrectCheck: (word: String, corrected: String?, replaceCount: Int?)?
     private var lastAutoCorrection: (original: String, corrected: String, suffix: String)?
     private var currentWordTouchPoints: [KeyboardTouchPoint?] = []
@@ -807,6 +808,11 @@ final class KeyboardViewController: UIInputViewController {
             hapticsEnabled = savedHaptics
         } else {
             hapticsEnabled = true
+        }
+        if let savedIntensity = bridge.readKeyboardHapticsIntensity() {
+            hapticsIntensity = savedIntensity
+        } else {
+            hapticsIntensity = TranscriptionSettings.defaultKeyboardHapticsIntensity
         }
         frenchSpaceBeforePunctuation = bridge.readFrenchSpaceBeforePunctuation()
         oneHandedMode = bridge.readOneHandedMode()
@@ -2210,7 +2216,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private func triggerKeyHaptic(strong: Bool) {
         guard hapticsEnabled else { return }
-        impactGenerator.impactOccurred(intensity: strong ? 0.72 : 0.58)
+        let letterIntensity = hapticsIntensity
+        let intensity = strong ? min(1, letterIntensity + 0.14) : letterIntensity
+        impactGenerator.impactOccurred(intensity: intensity)
         Task { @MainActor [weak self] in
             self?.impactGenerator.prepare()
         }

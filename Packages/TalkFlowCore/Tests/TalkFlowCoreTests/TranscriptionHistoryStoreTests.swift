@@ -69,6 +69,11 @@ struct TranscriptionHistoryStoreTests {
         #expect(reloaded.effectiveSystemPrompt.contains("SideStore, iPhone 17 Pro, OpenRouter"))
         #expect(reloaded.effectiveSystemPrompt.contains("Toujours tutoyer."))
         #expect(reloaded.autoCopyToClipboard == false)
+        #expect(reloaded.keyboardHapticsIntensity == TranscriptionSettings.defaultKeyboardHapticsIntensity)
+
+        settings.keyboardHapticsIntensity = 1.4
+        store.save(settings)
+        #expect(store.load().keyboardHapticsIntensity == 1)
     }
 
     @Test("SharedTranscriptionBridge publishes, reads pending once, and syncs preferred style")
@@ -97,6 +102,11 @@ struct TranscriptionHistoryStoreTests {
 
         bridge.savePreferredStyle(.professional)
         #expect(bridge.readPreferredStyle() == .professional)
+
+        bridge.saveKeyboardHapticsIntensity(0.2)
+        #expect(bridge.readKeyboardHapticsIntensity() == TranscriptionSettings.keyboardHapticsIntensityRange.lowerBound)
+        bridge.saveKeyboardHapticsIntensity(0.84)
+        #expect(bridge.readKeyboardHapticsIntensity() == 0.84)
     }
 
     @Test("InMemorySecretStore saves, trims, reads, and deletes secrets")

@@ -23,26 +23,25 @@ Le comportement courant est dans le code et dans [`README.md`](README.md).
 
 Pipeline audio actuel : WAV 16 kHz mono → garde silence / RMS → `TranscriptionClient` → Gemini `generateContent` en JSON structuré (`thinkingBudget: 0`, `includeThoughts: false`). Au-dessus de 10 Mo, Files API ; plafond 50 Mo. Le fournisseur (Google AI Studio ou OpenRouter) se choisit dans les réglages. Le nettoyage déterministe interdit le tiret cadratin et les doubles espaces. Styles : Naturel, Message, Pro, Brut.
 
-## Commandes
+## Cycle de développement
+
+On ne modifie pas le workflow GitHub pour changer cette habitude. L’ordre est celui-ci :
+
+1. **Développer** sur une branche `feat/<nom>`.
+2. **Petits tests en local, seulement s’ils sont utiles.** `swift test --package-path Packages/TalkFlowCore` pour le cœur partagé, `swift build --package-path TalkFlowMac` pour l’app Mac. Ne pas lancer le simulateur iOS sur le Mac.
+3. **Gros tests sur la CI.** Pousser la branche et ouvrir la PR. GitHub Actions exécute les tests complets (cœur, tests UI simulateur, build de l’IPA).
+4. **Mise à jour SideStore.** Quand cette CI est verte et sans conflit, merger dans `main`. Le même pipeline, lancé par le push sur `main`, publie la release `latest` et le `source.json` que SideStore récupère. Une PR seule ne met pas le téléphone à jour.
 
 ```bash
 swift test --package-path Packages/TalkFlowCore
+swift build --package-path TalkFlowMac
 ./scripts/build-mac-app.sh --install
 xcodegen generate --spec project.yml
 ```
-
-Après un changement dans `TalkFlowCore`, lancer les tests du package.
-
-## Workflow feature, CI cloud et merge
-
-- Pour chaque nouvelle feature, créer une branche dédiée (ex. `feat/<nom>`).
-- En local : lancer uniquement les vérifications légères (`swift test --package-path Packages/TalkFlowCore` et `swift build --package-path TalkFlowMac` — **ne pas lancer le simulateur iOS en local** pour épargner le Mac).
-- Pousser la branche, ouvrir une PR vers `main` et laisser la **CI GitHub Actions en cloud** exécuter les tests complets (tests core + tests UI simulateur iOS + build IPA SideStore).
-- Une fois la CI GitHub au vert et en l’absence de conflit, merger directement la branche dans `main` (le merge sur `main` déclenche automatiquement la publication de la release `latest` pour SideStore).
 
 ## Règles de modification
 
 - Préserver le mode local direct, les accents flottants du clavier, et le durcissement déjà en place (serveur de session authentifié, config App Group chiffrée, protection des fichiers, presse-papiers Mac transitoire).
 - Ne pas committer `.env`, clés API, mots de passe, tokens ou captures audio.
 - Le clavier reste hors SwiftUI. Les prompts de style et le nettoyage de texte restent couverts par les tests de `TranscriptionClient`.
-- Ne pas élargir le diff au-delà de la demande. Ne jamais merger dans `main` sans CI GitHub verte et absence de conflit.
+- Ne pas élargir le diff au-delà de la demande. Merger dans `main` seulement après une CI verte et sans conflit : c’est ce merge qui publie SideStore.
