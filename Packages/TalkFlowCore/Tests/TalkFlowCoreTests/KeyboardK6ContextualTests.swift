@@ -7,6 +7,29 @@ import Testing
 struct KeyboardK6ContextualTests {
     // MARK: - K6.1: Contextual Layouts & TLD Callout
 
+    @Test("Bottom row: space fills the row, 123 and Return are symmetric, no oversized gaps")
+    func bottomRowWidthsAreSymmetric() {
+        let total = 375.0, gap = 6.0, letter = 32.0, modifier = 46.0
+        for context in [KeyboardFieldContext.standard, .webSearch, .emailAddress, .twitter] {
+            for globe in [false, true] {
+                let tokens = KeyboardLayoutEngine.bottomRowTokens(for: context, needsGlobe: globe)
+                let widths = KeyboardLayoutEngine.bottomRowWidths(
+                    tokens: tokens, totalWidth: total, gap: gap,
+                    letterWidth: letter, modifierWidth: modifier
+                )
+                let filled = widths.reduce(0, +) + gap * Double(tokens.count - 1)
+                #expect(abs(filled - total) < 0.001)
+                #expect(widths.first == widths.last)
+                #expect(widths.first == modifier)
+            }
+        }
+        let search = KeyboardLayoutEngine.bottomRowWidths(
+            tokens: ["123", "space", ".", "return"], totalWidth: total, gap: gap,
+            letterWidth: letter, modifierWidth: modifier
+        )
+        #expect(search == [46, 375 - 46 - 32 - 46 - 18, 32, 46])
+    }
+
     @Test("K6.1: Field contexts produce exact bottom-row tokens, TLD variants, and locale decimal separators")
     func contextualLayoutsAndTLDs() {
         // Standard without globe vs with globe
@@ -239,5 +262,32 @@ struct KeyboardK6ContextualTests {
         bridge.saveFrenchSpaceBeforePunctuation(true)
         #expect(bridge.readOneHandedMode() == .right)
         #expect(bridge.readFrenchSpaceBeforePunctuation() == true)
+    }
+}
+
+@Suite("Keyboard haptics cross-process sync")
+struct KeyboardHapticsSyncTests {
+    @Test("Keyboard reads haptics from the App Group file, even when its UserDefaults copy is stale")
+    func hapticsFileWinsOverStaleDefaults() throws {
+        let suite = "talkflow.test.haptics.\(UUID().uuidString)"
+        let appDefaults = UserDefaults(suiteName: suite)!
+        let staleKeyboardDefaults = UserDefaults(suiteName: suite + ".kb")!
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            appDefaults.removePersistentDomain(forName: suite)
+            staleKeyboardDefaults.removePersistentDomain(forName: suite + ".kb")
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let app = SharedTranscriptionBridge(defaults: appDefaults, appGroupID: "group.test", containerDir: tempDir)
+        let keyboard = SharedTranscriptionBridge(defaults: staleKeyboardDefaults, appGroupID: "group.test", containerDir: tempDir)
+        staleKeyboardDefaults.set(0.4, forKey: "talkflow.bridge.keyboardHapticsIntensity.v1")
+        staleKeyboardDefaults.set(true, forKey: "talkflow.bridge.keyboardHaptics.v1")
+
+        app.saveKeyboardHapticsIntensity(0.96)
+        app.saveKeyboardHapticsEnabled(false)
+
+        #expect(keyboard.readKeyboardHapticsIntensity() == 0.96)
+        #expect(keyboard.readKeyboardHapticsEnabled() == false)
     }
 }

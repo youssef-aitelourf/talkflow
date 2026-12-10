@@ -108,6 +108,7 @@ public final class SharedTranscriptionBridge {
     private static let encryptedProfileFileName = "kb_profile.enc"
     private static let keyboardHistoryQueueFileName = "kb_history_queue.json"
     private static let latestPayloadFileName = "kb_latest_payload.json"
+    private static let keyboardHapticsFileName = "kb_haptics.json"
     private static let bridgeKeyFileName = "bridge.key"
     private static let bridgeAuthTokenFileName = "flow_bridge.tok"
 
@@ -218,11 +219,40 @@ public final class SharedTranscriptionBridge {
         return KeyboardLayoutMode(rawValue: raw)
     }
 
+    /// Haptic prefs are mirrored into a small file in the App Group container: the keyboard
+    /// extension process can keep serving a stale cfprefsd value for `UserDefaults`, so a new
+    /// intensity chosen in the app would otherwise never reach the keyboard until it is killed.
+    private struct KeyboardHapticsFile: Codable {
+        var enabled: Bool?
+        var intensity: Double?
+    }
+
+    private func readKeyboardHapticsFile() -> KeyboardHapticsFile? {
+        guard let dir = secureContainerDir,
+              let data = try? Data(contentsOf: dir.appendingPathComponent(Self.keyboardHapticsFileName))
+        else { return nil }
+        return try? JSONDecoder().decode(KeyboardHapticsFile.self, from: data)
+    }
+
+    private func updateKeyboardHapticsFile(_ mutate: (inout KeyboardHapticsFile) -> Void) {
+        guard let dir = ensureSecureContainerDir() else { return }
+        var file = readKeyboardHapticsFile() ?? KeyboardHapticsFile()
+        mutate(&file)
+        guard let data = try? JSONEncoder().encode(file) else { return }
+        let fileURL = dir.appendingPathComponent(Self.keyboardHapticsFileName)
+        try? data.write(to: fileURL, options: Self.secureWriteOptions)
+        Self.excludeFromBackup(fileURL)
+    }
+
     public func saveKeyboardHapticsEnabled(_ enabled: Bool) {
+        updateKeyboardHapticsFile { $0.enabled = enabled }
         defaults?.set(enabled, forKey: Self.keyboardHapticsKey)
     }
 
     public func readKeyboardHapticsEnabled() -> Bool? {
+        if let enabled = readKeyboardHapticsFile()?.enabled {
+            return enabled
+        }
         guard let defaults, defaults.object(forKey: Self.keyboardHapticsKey) != nil else {
             return nil
         }
@@ -230,13 +260,15 @@ public final class SharedTranscriptionBridge {
     }
 
     public func saveKeyboardHapticsIntensity(_ intensity: Double) {
-        defaults?.set(
-            TranscriptionSettings.clampedKeyboardHapticsIntensity(intensity),
-            forKey: Self.keyboardHapticsIntensityKey
-        )
+        let clamped = TranscriptionSettings.clampedKeyboardHapticsIntensity(intensity)
+        updateKeyboardHapticsFile { $0.intensity = clamped }
+        defaults?.set(clamped, forKey: Self.keyboardHapticsIntensityKey)
     }
 
     public func readKeyboardHapticsIntensity() -> Double? {
+        if let intensity = readKeyboardHapticsFile()?.intensity {
+            return TranscriptionSettings.clampedKeyboardHapticsIntensity(intensity)
+        }
         guard let defaults, defaults.object(forKey: Self.keyboardHapticsIntensityKey) != nil else {
             return nil
         }
