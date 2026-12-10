@@ -392,6 +392,36 @@ public enum KeyboardLayoutEngine {
         return row
     }
 
+    /// Widths for a bottom row that shows a space bar, in token order.
+    ///
+    /// Apple-like and symmetric: `123` and Return share the modifier column width (same as
+    /// Shift / Backspace above), globe and accessory keys (`.`, `@`, `#`) take one letter
+    /// width, and the space bar absorbs everything left so gaps stay uniform.
+    public static func bottomRowWidths(
+        tokens: [String],
+        totalWidth: Double,
+        gap: Double,
+        letterWidth: Double,
+        modifierWidth: Double
+    ) -> [Double] {
+        guard !tokens.isEmpty else { return [] }
+        let fixed: [Double?] = tokens.map { token in
+            switch token {
+            case "space": return nil
+            case "123", "return": return modifierWidth
+            case "globe": return letterWidth
+            default: return token.count >= 3 ? letterWidth * 1.5 : letterWidth
+            }
+        }
+        let gaps = gap * Double(tokens.count - 1)
+        let used = fixed.compactMap { $0 }.reduce(0, +)
+        let spaceCount = fixed.filter { $0 == nil }.count
+        let spaceWidth = spaceCount > 0
+            ? max(56, (totalWidth - used - gaps) / Double(spaceCount))
+            : 0
+        return fixed.map { $0 ?? spaceWidth }
+    }
+
     /// 3-column numeric keypad rows for `.numberPad`, `.decimalPad`, and `.phonePad` with locale decimal separator (K6.1).
     public static func numericPadRows(
         for profile: KeyboardInputProfile,

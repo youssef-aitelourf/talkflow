@@ -370,6 +370,9 @@ final class KeyboardViewController: UIInputViewController {
         if hasFullAccess {
             userProfile = bridge.readUserProfile()
         }
+        hapticsEnabled = bridge.readKeyboardHapticsEnabled() ?? true
+        hapticsIntensity = bridge.readKeyboardHapticsIntensity()
+            ?? TranscriptionSettings.defaultKeyboardHapticsIntensity
         refreshFieldTraitsAndSync(forceAutoCapReset: false)
     }
 

@@ -543,36 +543,22 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         let leftAuxW: CGFloat = 40
 
         if fieldContext.showsSpaceBar {
-            var widths: [CGFloat] = []
-            var scan = 0
-            if scan < r3.count, r3[scan].action == .pageToggle {
-                widths.append(toggleW)
-                scan += 1
-            }
-            if scan < r3.count, r3[scan].action == .globe {
-                widths.append(leftAuxW)
-                scan += 1
-            }
-            var accessoryWidths: [CGFloat] = []
-            for acc in accessories {
-                accessoryWidths.append(acc.count >= 3 ? 48 : 38)
-            }
-            let fixed = widths.reduce(0, +) + accessoryWidths.reduce(0, +) + returnW
-            let gapCount = CGFloat(max(0, r3.count - 1))
-            let rawSpace = max(56, totalWidth - fixed - gapCount * hGap)
-            let maxSpaceW = min(totalWidth * 0.42, letterW * 4.8)
-            let spaceW = min(rawSpace, max(56, maxSpaceW))
-            widths.append(spaceW)
-            widths.append(contentsOf: accessoryWidths)
-            widths.append(returnW)
-
-            let used = widths.reduce(0, +)
-            let extra = max(0, totalWidth - used - gapCount * hGap)
-            let gap = hGap + (gapCount > 0 ? extra / gapCount : 0)
+            // Space absorbs the free width so gaps stay uniform; 123 and Return mirror each other.
+            let tokens = KeyboardLayoutEngine.bottomRowTokens(
+                for: fieldContext,
+                needsGlobe: needsInputModeSwitchKey
+            )
+            let widths = KeyboardLayoutEngine.bottomRowWidths(
+                tokens: tokens,
+                totalWidth: Double(totalWidth),
+                gap: Double(hGap),
+                letterWidth: Double(letterW),
+                modifierWidth: Double(modifierWidth)
+            )
             var x = leftX
             for (offset, width) in widths.enumerated() where offset < r3.count {
-                r3[offset].frame = CGRect(x: x, y: r3Y, width: width, height: keyHeight)
-                x += width + gap
+                r3[offset].frame = CGRect(x: x, y: r3Y, width: CGFloat(width), height: keyHeight)
+                x += CGFloat(width) + hGap
             }
         } else {
             // `.url` mode (K6.1): no wide space bar. `/` and `.` share the center, Return stays backspace-sized.
