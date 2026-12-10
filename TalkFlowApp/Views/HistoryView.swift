@@ -60,12 +60,29 @@ struct HistoryView: View {
                                 statsCard
                             }
 
+                            Section {
+                                Toggle("Supprimer après 7 jours", isOn: $viewModel.settings.historyAutoDeleteAfterWeek)
+                            } footer: {
+                                Text("Les dictées gardées (épingle) ne sont jamais supprimées, même avec « Vider ».")
+                            }
+
                             Section("Dictées récentes") {
                                 ForEach(viewModel.history) { record in
                                     VStack(alignment: .leading, spacing: 8) {
-                                        Text(record.text)
-                                            .font(.body)
-                                            .lineLimit(4)
+                                        HStack(alignment: .top) {
+                                            Text(record.text)
+                                                .font(.body)
+                                                .lineLimit(4)
+                                            Spacer(minLength: 8)
+                                            Button {
+                                                viewModel.toggleKeepHistoryRecord(record)
+                                            } label: {
+                                                Image(systemName: record.isKept ? "pin.fill" : "pin")
+                                                    .foregroundStyle(record.isKept ? Color.orange : Color.secondary)
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .accessibilityLabel(record.isKept ? "Ne plus garder" : "Garder")
+                                        }
 
                                         HStack {
                                             Text(record.createdAt, style: .relative)
@@ -91,6 +108,14 @@ struct HistoryView: View {
                                     .contentShape(Rectangle())
                                     .onTapGesture {
                                         viewModel.selectHistoryRecord(record)
+                                    }
+                                    .swipeActions(edge: .leading) {
+                                        Button {
+                                            viewModel.toggleKeepHistoryRecord(record)
+                                        } label: {
+                                            Label(record.isKept ? "Ne plus garder" : "Garder", systemImage: record.isKept ? "pin.slash" : "pin")
+                                        }
+                                        .tint(.orange)
                                     }
                                     .swipeActions(edge: .trailing) {
                                         Button(role: .destructive) {

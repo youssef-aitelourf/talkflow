@@ -43,8 +43,39 @@ public final class TranscriptionHistoryStore {
         return records
     }
 
-    public func clear() {
-        defaults.removeObject(forKey: storageKey)
+    /// Removes every entry the user did not keep.
+    @discardableResult
+    public func clear() -> [TranscriptionRecord] {
+        let kept = load().filter(\.isKept)
+        if kept.isEmpty {
+            defaults.removeObject(forKey: storageKey)
+        } else {
+            save(kept)
+        }
+        return kept
+    }
+
+    @discardableResult
+    public func setKept(id: UUID, _ kept: Bool) -> [TranscriptionRecord] {
+        var records = load()
+        guard let index = records.firstIndex(where: { $0.id == id }) else { return records }
+        records[index].isKept = kept
+        save(records)
+        return records
+    }
+
+    public static let retentionInterval: TimeInterval = 7 * 24 * 60 * 60
+
+    /// Drops entries older than 7 days, except the ones the user kept.
+    @discardableResult
+    public func purgeExpired(now: Date = Date()) -> [TranscriptionRecord] {
+        let records = load()
+        let cutoff = now.addingTimeInterval(-Self.retentionInterval)
+        let remaining = records.filter { $0.isKept || $0.createdAt >= cutoff }
+        if remaining.count != records.count {
+            save(remaining)
+        }
+        return remaining
     }
 
     private func save(_ records: [TranscriptionRecord]) {

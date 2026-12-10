@@ -8,6 +8,8 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
     public let provider: TranscriptionProvider
     public let model: String
     public let style: DictationStyle?
+    /// Kept by the user: never removed by the 7-day auto-delete or by "Vider".
+    public var isKept: Bool
 
     public init(
         id: UUID = UUID(),
@@ -16,7 +18,8 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         durationSeconds: TimeInterval,
         provider: TranscriptionProvider,
         model: String,
-        style: DictationStyle? = nil
+        style: DictationStyle? = nil,
+        isKept: Bool = false
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -25,6 +28,7 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         self.provider = provider
         self.model = model
         self.style = style
+        self.isKept = isKept
     }
 
     public init(from decoder: Decoder) throws {
@@ -36,6 +40,7 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         self.provider = (try? c.decode(TranscriptionProvider.self, forKey: .provider)) ?? .googleAIStudio
         self.model = try c.decode(String.self, forKey: .model)
         self.style = try c.decodeIfPresent(DictationStyle.self, forKey: .style)
+        self.isKept = try c.decodeIfPresent(Bool.self, forKey: .isKept) ?? false
     }
 
     public var wordCount: Int {

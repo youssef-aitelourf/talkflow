@@ -178,3 +178,41 @@ struct TranscriptionHistoryStoreTests {
         #expect(items.first?["text"] as? String == "Premier test export JSON")
     }
 }
+
+@Suite("History weekly retention")
+struct HistoryRetentionTests {
+    @Test("Entries older than 7 days are purged unless kept; Vider keeps kept entries")
+    func purgeKeepsPinnedEntries() {
+        let suite = "talkflow.test.retention.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = TranscriptionHistoryStore(defaults: defaults)
+        let now = Date()
+        let day: TimeInterval = 24 * 60 * 60
+
+        let old = TranscriptionRecord(createdAt: now.addingTimeInterval(-8 * day), text: "vieille", durationSeconds: 3, provider: .googleAIStudio, model: "m")
+        let oldKept = TranscriptionRecord(createdAt: now.addingTimeInterval(-30 * day), text: "gardée", durationSeconds: 3, provider: .googleAIStudio, model: "m")
+        let recent = TranscriptionRecord(createdAt: now.addingTimeInterval(-6 * day), text: "récente", durationSeconds: 3, provider: .googleAIStudio, model: "m")
+        store.append(old)
+        store.append(oldKept)
+        store.append(recent)
+        store.setKept(id: oldKept.id, true)
+
+        let remaining = store.purgeExpired(now: now)
+        #expect(Set(remaining.map(\.text)) == ["gardée", "récente"])
+        #expect(store.load().first { $0.id == oldKept.id }?.isKept == true)
+
+        let afterClear = store.clear()
+        #expect(afterClear.map(\.text) == ["gardée"])
+        #expect(store.load().map(\.text) == ["gardée"])
+    }
+
+    @Test("Older history JSON without isKept still decodes, and the setting defaults to auto-delete")
+    func legacyDecoding() throws {
+        let json = #"[{"id":"\#(UUID().uuidString)","createdAt":0,"text":"t","durationSeconds":1,"provider":"googleAIStudio","model":"m"}]"#
+        let records = try JSONDecoder().decode([TranscriptionRecord].self, from: Data(json.utf8))
+        #expect(records.first?.isKept == false)
+        let settings = try JSONDecoder().decode(TranscriptionSettings.self, from: Data("{}".utf8))
+        #expect(settings.historyAutoDeleteAfterWeek == true)
+    }
+}
