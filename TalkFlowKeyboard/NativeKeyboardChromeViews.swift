@@ -55,6 +55,10 @@ final class NativeKeyboardTopBarView: UIView {
 
     // Inline tone/style switcher bar (zero UIMenu/extension crash risk, 100% pure UIKit)
     private let styleMenuStack = UIStackView()
+    /// Holds the scrollable chips plus a close button pinned on the right.
+    private let styleMenuContainer = UIView()
+    private let styleMenuScroll = UIScrollView()
+    private let styleMenuCloseButton = UIButton(type: .system)
 
     private var currentSuggestions: [KeyboardSuggestion] = []
     private var currentAccents: [String] = []
@@ -209,12 +213,35 @@ final class NativeKeyboardTopBarView: UIView {
         addSubview(accentStack)
 
         // 5. Inline Style/Tone Switcher bar (Naturel / Message / Pro / Brut + Mode toggle + Close)
+        // Chips scroll horizontally so each one keeps a full-size label; close stays pinned right.
+        styleMenuContainer.translatesAutoresizingMaskIntoConstraints = false
+        styleMenuContainer.isHidden = true
+        addSubview(styleMenuContainer)
+
+        styleMenuScroll.translatesAutoresizingMaskIntoConstraints = false
+        styleMenuScroll.showsHorizontalScrollIndicator = false
+        styleMenuScroll.showsVerticalScrollIndicator = false
+        styleMenuScroll.alwaysBounceHorizontal = true
+        styleMenuScroll.alwaysBounceVertical = false
+        styleMenuScroll.delaysContentTouches = false
+        styleMenuContainer.addSubview(styleMenuScroll)
+
         styleMenuStack.axis = .horizontal
         styleMenuStack.alignment = .center
-        styleMenuStack.spacing = 5
+        styleMenuStack.spacing = 6
         styleMenuStack.translatesAutoresizingMaskIntoConstraints = false
-        styleMenuStack.isHidden = true
-        addSubview(styleMenuStack)
+        styleMenuScroll.addSubview(styleMenuStack)
+
+        styleMenuCloseButton.translatesAutoresizingMaskIntoConstraints = false
+        styleMenuCloseButton.setImage(
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
+            for: .normal
+        )
+        styleMenuCloseButton.tintColor = .secondaryLabel
+        styleMenuCloseButton.layer.cornerRadius = 17
+        styleMenuCloseButton.accessibilityLabel = "Fermer"
+        styleMenuCloseButton.addTarget(self, action: #selector(handleCloseStyleMenuTap), for: .touchUpInside)
+        styleMenuContainer.addSubview(styleMenuCloseButton)
 
         NSLayoutConstraint.activate([
             idleStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
@@ -266,10 +293,26 @@ final class NativeKeyboardTopBarView: UIView {
             accentStack.topAnchor.constraint(equalTo: topAnchor),
             accentStack.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            styleMenuStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            styleMenuStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            styleMenuStack.topAnchor.constraint(equalTo: topAnchor),
-            styleMenuStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            styleMenuContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            styleMenuContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            styleMenuContainer.topAnchor.constraint(equalTo: topAnchor),
+            styleMenuContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            styleMenuCloseButton.trailingAnchor.constraint(equalTo: styleMenuContainer.trailingAnchor),
+            styleMenuCloseButton.centerYAnchor.constraint(equalTo: styleMenuContainer.centerYAnchor),
+            styleMenuCloseButton.widthAnchor.constraint(equalToConstant: 34),
+            styleMenuCloseButton.heightAnchor.constraint(equalToConstant: 34),
+
+            styleMenuScroll.leadingAnchor.constraint(equalTo: styleMenuContainer.leadingAnchor),
+            styleMenuScroll.trailingAnchor.constraint(equalTo: styleMenuCloseButton.leadingAnchor, constant: -6),
+            styleMenuScroll.topAnchor.constraint(equalTo: styleMenuContainer.topAnchor),
+            styleMenuScroll.bottomAnchor.constraint(equalTo: styleMenuContainer.bottomAnchor),
+
+            styleMenuStack.leadingAnchor.constraint(equalTo: styleMenuScroll.contentLayoutGuide.leadingAnchor),
+            styleMenuStack.trailingAnchor.constraint(equalTo: styleMenuScroll.contentLayoutGuide.trailingAnchor),
+            styleMenuStack.topAnchor.constraint(equalTo: styleMenuScroll.contentLayoutGuide.topAnchor),
+            styleMenuStack.bottomAnchor.constraint(equalTo: styleMenuScroll.contentLayoutGuide.bottomAnchor),
+            styleMenuStack.heightAnchor.constraint(equalTo: styleMenuScroll.frameLayoutGuide.heightAnchor),
         ])
     }
 
@@ -385,7 +428,18 @@ final class NativeKeyboardTopBarView: UIView {
         let showingAccents = !currentAccents.isEmpty
         let showingStyleMenu = !showingAccents && isStyleMenuOpen && currentMode == .idle
         accentStack.isHidden = !showingAccents
-        styleMenuStack.isHidden = !showingStyleMenu
+        let wasShowingStyleMenu = !styleMenuContainer.isHidden
+        styleMenuContainer.isHidden = !showingStyleMenu
+        if showingStyleMenu && !wasShowingStyleMenu {
+            // Slide in from the right, like a drawer.
+            styleMenuScroll.contentOffset = .zero
+            styleMenuContainer.alpha = 0
+            styleMenuContainer.transform = CGAffineTransform(translationX: 40, y: 0)
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                self.styleMenuContainer.alpha = 1
+                self.styleMenuContainer.transform = .identity
+            }
+        }
         idleStack.isHidden = showingAccents || showingStyleMenu || currentMode != .idle
         recordingStack.isHidden = showingAccents || currentMode != .recording
         transcribingStack.isHidden = showingAccents || currentMode != .transcribing
@@ -559,16 +613,20 @@ final class NativeKeyboardTopBarView: UIView {
             var btnCfg = UIButton.Configuration.plain()
             btnCfg.title = style.displayName
             btnCfg.baseForegroundColor = isSelected ? selectedFg : fg
-            btnCfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 7, bottom: 0, trailing: 7)
+            btnCfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+            btnCfg.titleLineBreakMode = .byClipping
+            btnCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+                var attrs = attrs
+                attrs.font = .systemFont(ofSize: 16, weight: isSelected ? .semibold : .medium)
+                return attrs
+            }
             btn.configuration = btnCfg
-            btn.titleLabel?.font = .systemFont(ofSize: 13, weight: isSelected ? .semibold : .medium)
-            btn.titleLabel?.adjustsFontSizeToFitWidth = true
-            btn.titleLabel?.minimumScaleFactor = 0.75
+            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
             btn.backgroundColor = isSelected ? selectedBg : bg
-            btn.layer.cornerRadius = 15
+            btn.layer.cornerRadius = 17
             btn.layer.cornerCurve = .continuous
             btn.translatesAutoresizingMaskIntoConstraints = false
-            btn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
             btn.addTarget(self, action: #selector(handleStyleButtonTap(_:)), for: .touchUpInside)
             styleMenuStack.addArrangedSubview(btn)
         }
@@ -586,11 +644,11 @@ final class NativeKeyboardTopBarView: UIView {
         )
         oneHandBtn.tintColor = currentOneHandedMode == .full ? fg : selectedFg
         oneHandBtn.backgroundColor = currentOneHandedMode == .full ? bg : selectedBg
-        oneHandBtn.layer.cornerRadius = 15
+        oneHandBtn.layer.cornerRadius = 17
         oneHandBtn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            oneHandBtn.widthAnchor.constraint(equalToConstant: 30),
-            oneHandBtn.heightAnchor.constraint(equalToConstant: 30),
+            oneHandBtn.widthAnchor.constraint(equalToConstant: 34),
+            oneHandBtn.heightAnchor.constraint(equalToConstant: 34),
         ])
         oneHandBtn.accessibilityLabel = "Mode une main"
         oneHandBtn.addTarget(self, action: #selector(handleOneHandedFromMenu), for: .touchUpInside)
@@ -607,53 +665,18 @@ final class NativeKeyboardTopBarView: UIView {
         )
         privateBtn.tintColor = currentPrivateMode ? .white : fg
         privateBtn.backgroundColor = currentPrivateMode ? .systemIndigo : bg
-        privateBtn.layer.cornerRadius = 15
+        privateBtn.layer.cornerRadius = 17
         privateBtn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            privateBtn.widthAnchor.constraint(equalToConstant: 30),
-            privateBtn.heightAnchor.constraint(equalToConstant: 30),
+            privateBtn.widthAnchor.constraint(equalToConstant: 34),
+            privateBtn.heightAnchor.constraint(equalToConstant: 34),
         ])
         privateBtn.accessibilityIdentifier = "togglePrivateModeButton"
         privateBtn.accessibilityLabel = currentPrivateMode ? "Désactiver le mode privé" : "Activer le mode privé (ne rien apprendre)"
         privateBtn.addTarget(self, action: #selector(handlePrivateModeFromMenu), for: .touchUpInside)
         styleMenuStack.addArrangedSubview(privateBtn)
 
-        // Quick Voice-Only / Typing-Keyboard toggle right beside the tones
-        let padBtn = UIButton(type: .system)
-        padBtn.setImage(
-            UIImage(
-                systemName: currentShowLetterKeys ? "waveform" : "keyboard",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-            ),
-            for: .normal
-        )
-        padBtn.tintColor = fg
-        padBtn.backgroundColor = bg
-        padBtn.layer.cornerRadius = 16
-        padBtn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            padBtn.widthAnchor.constraint(equalToConstant: 32),
-            padBtn.heightAnchor.constraint(equalToConstant: 32),
-        ])
-        padBtn.accessibilityLabel = currentShowLetterKeys ? "Mode dictée seule" : "Afficher les touches"
-        padBtn.addTarget(self, action: #selector(handlePadToggleFromMenu), for: .touchUpInside)
-        styleMenuStack.addArrangedSubview(padBtn)
-
-        let closeBtn = UIButton(type: .system)
-        closeBtn.setImage(
-            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
-            for: .normal
-        )
-        closeBtn.tintColor = .secondaryLabel
-        closeBtn.backgroundColor = bg
-        closeBtn.layer.cornerRadius = 16
-        closeBtn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            closeBtn.widthAnchor.constraint(equalToConstant: 32),
-            closeBtn.heightAnchor.constraint(equalToConstant: 32),
-        ])
-        closeBtn.addTarget(self, action: #selector(handleCloseStyleMenuTap), for: .touchUpInside)
-        styleMenuStack.addArrangedSubview(closeBtn)
+        styleMenuCloseButton.backgroundColor = bg
     }
 
     private func applyTheme() {
