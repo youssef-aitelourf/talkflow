@@ -1,7 +1,18 @@
 import AppKit
 import SwiftUI
 
-/// Non-activating borderless floating panel (Wispr Flow style pill at the bottom-center of the active screen).
+/// Layout constants shared between the floating panel sizing and SwiftUI shadow padding.
+private enum HUDLayout {
+    static let horizontalShadowPadding: CGFloat = 24
+    static let topShadowPadding: CGFloat = 14
+    static let bottomShadowPadding: CGFloat = 26
+    static let bottomScreenMargin: CGFloat = 26
+    static let minPillWidth: CGFloat = 220
+    static let maxPillWidth: CGFloat = 460
+    static let minPillHeight: CGFloat = 48
+}
+
+/// Non-activating borderless floating panel (Wispr Flow style pill at the bottom-center of each screen).
 /// Never steals keyboard focus from the user's current editor, browser, or terminal.
 private final class NonActivatingHUDPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -10,79 +21,212 @@ private final class NonActivatingHUDPanel: NSPanel {
 
 @MainActor
 final class FloatingHUDController {
-    private let panel: NonActivatingHUDPanel
-    private let hostingView: NSHostingView<FloatingHUDView>
+    private struct HUDPanelEntry {
+        let screenID: CGDirectDisplayID?
+        let panel: NonActivatingHUDPanel
+        let hostingView: NSHostingView<FloatingHUDView>
+    }
+
+    private let viewModel: MacDictationViewModel
+    private var entries: [HUDPanelEntry] = []
     private var isShowing = false
+    private var visibilityGeneration: UInt64 = 0
+    private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
 
     init(viewModel: MacDictationViewModel) {
-        let hudView = FloatingHUDView(viewModel: viewModel)
-        hostingView = NSHostingView(rootView: hudView)
+        self.viewModel = viewModel
+        syncPanelsWithScreens()
 
-        panel = NonActivatingHUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 54),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = false
-        panel.contentView = hostingView
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenParametersChanged()
+            }
+        }
+    }
+
+    deinit {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
     }
 
     func show() {
         isShowing = true
-        repositionOnActiveScreen()
+        visibilityGeneration &+= 1
+        let expectedGeneration = visibilityGeneration
+
+        syncPanelsWithScreens()
+        repositionAllPanels()
+
         // Re-measure after SwiftUI finishes laying out updated @Observable content (e.g. Mains libres badge / Nettoyage)
         Task { @MainActor [weak self] in
-            guard let self, self.isShowing else { return }
-            self.repositionOnActiveScreen()
+            guard let self, self.isShowing, self.visibilityGeneration == expectedGeneration else { return }
+            self.repositionAllPanels()
         }
-        if !panel.isVisible {
-            panel.alphaValue = 0
-            panel.orderFrontRegardless()
+
+        for entry in entries {
+            if !entry.panel.isVisible {
+                entry.panel.alphaValue = 0
+            }
+            entry.panel.orderFrontRegardless()
         }
+
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.14
-            panel.animator().alphaValue = 1
+            for entry in entries {
+                entry.panel.animator().alphaValue = 1
+            }
         }
     }
 
     func hide() {
         isShowing = false
-        guard panel.isVisible else { return }
+        visibilityGeneration &+= 1
+        let expectedGeneration = visibilityGeneration
+
+        let visibleEntries = entries.filter { $0.panel.isVisible }
+        guard !visibleEntries.isEmpty else { return }
+
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.14
-            panel.animator().alphaValue = 0
+            for entry in visibleEntries {
+                entry.panel.animator().alphaValue = 0
+            }
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, !self.isShowing else { return }
-                self.panel.orderOut(nil)
+                guard let self, !self.isShowing, self.visibilityGeneration == expectedGeneration else { return }
+                for entry in self.entries {
+                    entry.panel.orderOut(nil)
+                }
             }
         })
     }
 
-    private func repositionOnActiveScreen() {
-        let mouseLocation = NSEvent.mouseLocation
-        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let screen = targetScreen else { return }
+    private func handleScreenParametersChanged() {
+        syncPanelsWithScreens()
+        guard isShowing else { return }
 
-        hostingView.layoutSubtreeIfNeeded()
-        let fitting = hostingView.fittingSize
-        let width = max(220, min(460, fitting.width + 12))
-        let height = max(48, fitting.height + 4)
+        let screens = NSScreen.screens
+        for (entry, screen) in zip(entries, screens) {
+            reposition(entry: entry, on: screen)
+            entry.panel.alphaValue = 1
+            entry.panel.orderFrontRegardless()
+        }
+    }
+
+    private func syncPanelsWithScreens() {
+        let screens = NSScreen.screens
+        let currentIDs = entries.map(\.screenID)
+        let targetIDs = screens.map { Self.screenID(for: $0) }
+        if !currentIDs.contains(where: { $0 == nil }), currentIDs == targetIDs {
+            return
+        }
+
+        var remainingByID: [CGDirectDisplayID: HUDPanelEntry] = [:]
+        var unmatchedEntries: [HUDPanelEntry] = []
+        for entry in entries {
+            if let id = entry.screenID, remainingByID[id] == nil {
+                remainingByID[id] = entry
+            } else {
+                unmatchedEntries.append(entry)
+            }
+        }
+
+        var updatedEntries: [HUDPanelEntry] = []
+        updatedEntries.reserveCapacity(screens.count)
+        for screen in screens {
+            if let id = Self.screenID(for: screen), let existing = remainingByID.removeValue(forKey: id) {
+                updatedEntries.append(existing)
+            } else {
+                updatedEntries.append(makePanelEntry(for: screen))
+            }
+        }
+
+        for unused in remainingByID.values {
+            unused.panel.orderOut(nil)
+            unused.panel.close()
+        }
+        for unused in unmatchedEntries {
+            unused.panel.orderOut(nil)
+            unused.panel.close()
+        }
+
+        entries = updatedEntries
+    }
+
+    private func makePanelEntry(for screen: NSScreen) -> HUDPanelEntry {
+        let hudView = FloatingHUDView(viewModel: viewModel)
+        let hostingView = NSHostingView(rootView: hudView)
+        Self.configureTransparentLayer(on: hostingView)
+
+        let panel = NonActivatingHUDPanel(
+            contentRect: NSRect(
+                x: 0,
+                y: 0,
+                width: HUDLayout.minPillWidth + HUDLayout.horizontalShadowPadding * 2,
+                height: HUDLayout.minPillHeight + HUDLayout.topShadowPadding + HUDLayout.bottomShadowPadding
+            ),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = false
+        panel.contentView = hostingView
+        Self.configureTransparentLayer(on: hostingView)
+
+        return HUDPanelEntry(
+            screenID: Self.screenID(for: screen),
+            panel: panel,
+            hostingView: hostingView
+        )
+    }
+
+    private static func configureTransparentLayer(on hostingView: NSHostingView<FloatingHUDView>) {
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.layer?.isOpaque = false
+    }
+
+    private static func screenID(for screen: NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    private func repositionAllPanels() {
+        let screens = NSScreen.screens
+        for (entry, screen) in zip(entries, screens) {
+            reposition(entry: entry, on: screen)
+        }
+    }
+
+    private func reposition(entry: HUDPanelEntry, on screen: NSScreen) {
+        entry.hostingView.layoutSubtreeIfNeeded()
+        let fitting = entry.hostingView.fittingSize
+        let horizontalMargin = HUDLayout.horizontalShadowPadding * 2
+        let verticalMargin = HUDLayout.topShadowPadding + HUDLayout.bottomShadowPadding
+        let width = max(
+            HUDLayout.minPillWidth + horizontalMargin,
+            min(HUDLayout.maxPillWidth + horizontalMargin, ceil(fitting.width))
+        )
+        let height = max(
+            HUDLayout.minPillHeight + verticalMargin,
+            ceil(fitting.height)
+        )
 
         let visible = screen.visibleFrame
         let x = visible.midX - width / 2.0
-        let y = visible.minY + 26.0
-        panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        let y = visible.minY + max(0, HUDLayout.bottomScreenMargin - HUDLayout.bottomShadowPadding)
+        entry.panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
     }
 }
 
@@ -93,30 +237,43 @@ private struct FloatingHUDView: View {
         Group {
             switch viewModel.state {
             case .recording(let handsFree):
-                recordingPill(handsFree: handsFree)
-                    .fixedSize()
+                pillContainer {
+                    recordingPill(handsFree: handsFree)
+                        .fixedSize()
+                }
             case .transcribing:
-                transcribingPill
-                    .fixedSize()
+                pillContainer {
+                    transcribingPill
+                        .fixedSize()
+                }
             case .idle, .starting:
                 if let toast = viewModel.hudToastMessage {
-                    toastPill(message: toast, isError: viewModel.hudToastIsError)
+                    pillContainer {
+                        toastPill(message: toast, isError: viewModel.hudToastIsError)
+                    }
                 } else {
                     EmptyView()
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.94)))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                )
-        )
-        .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 6)
+    }
+
+    private func pillContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.94)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    )
+            )
+            .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 6)
+            .padding(.horizontal, HUDLayout.horizontalShadowPadding)
+            .padding(.top, HUDLayout.topShadowPadding)
+            .padding(.bottom, HUDLayout.bottomShadowPadding)
     }
 
     private func recordingPill(handsFree: Bool) -> some View {
