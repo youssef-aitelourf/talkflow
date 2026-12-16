@@ -119,8 +119,9 @@ public struct KeyboardFieldTraits: Equatable, Sendable {
     }
 
     /// K6.1: `.webSearch` and `.twitter` allow normal word auto-correction while P4 exclusions protect URLs, `.`, `/`, `@`, `#`.
+    /// `spellCheckingType == .no` only hides red underlines (chat apps set it); it does not disable auto-correction.
     public var shouldSuppressAutoCorrection: Bool {
-        if autocorrectionDisabled || spellCheckingDisabled || isSecureTextEntry {
+        if autocorrectionDisabled || isSecureTextEntry {
             return true
         }
         switch inputProfile {

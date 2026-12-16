@@ -286,7 +286,13 @@ public final class CompactFrequencyDictionary: @unchecked Sendable {
         }
 
         if results.count > maxCandidates {
-            results.sort { $0.zipfByte > $1.zipfByte }
+            // Closest first, then most frequent: a 1-edit "typed" must not be pushed out by frequent 2-edit words.
+            let typed = word.lowercased()
+            let edits = Dictionary(results.map { ($0.word, Self.damerauLevenshteinEdits(typed, $0.word)) }, uniquingKeysWith: { a, _ in a })
+            results.sort {
+                let l = edits[$0.word] ?? Int.max, r = edits[$1.word] ?? Int.max
+                return l != r ? l < r : $0.zipfByte > $1.zipfByte
+            }
             return Array(results.prefix(maxCandidates))
         }
         return results
