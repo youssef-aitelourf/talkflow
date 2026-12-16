@@ -86,6 +86,54 @@ public final class BilingualCorrectionEngine {
         return false
     }
 
+    /// A French word whose accents were left out ("probleme" -> "problème", "cafe" -> "café").
+    public struct AccentRestoration: Equatable, Sendable {
+        /// Most frequent accented form.
+        public let word: String
+        /// Other plausible accented forms, kept as suggestions.
+        public let alternatives: [String]
+        /// False when another accented form is almost as frequent ("eleve" -> élevé / élève).
+        public let isUnambiguous: Bool
+        /// Frequency of the typed (unaccented) form in English, to demand a stronger French context.
+        public let englishZipf: Float
+    }
+
+    /// Finds the accented French word the user meant when they typed it without accents.
+    ///
+    /// Only fires when the unaccented spelling is rare in French compared to the accented one,
+    /// so genuine pairs such as ou/où, la/là, a/à, du/dû, sur/sûr or marche/marché are left alone.
+    public func accentRestorationCandidate(for word: String) -> AccentRestoration? {
+        guard word.count >= 3,
+              word.unicodeScalars.allSatisfy({ $0.isASCII && CharacterSet.letters.contains($0) }),
+              let fr = frenchDictionary
+        else { return nil }
+        let lower = word.lowercased()
+        let typedZipf = fr.zipfFrequency(of: lower)
+        let accented = fr.foldedMatches(for: lower)
+            .filter { $0.word != lower }
+            .sorted { $0.zipf > $1.zipf }
+        guard let best = accented.first,
+              best.zipf >= Self.accentMinZipf,
+              best.zipf - typedZipf >= Self.accentMinGainOverTyped
+        else { return nil }
+        let runnerUp = accented.dropFirst().first
+        let isUnambiguous = runnerUp.map { best.zipf - $0.zipf >= Self.accentAmbiguityMargin } ?? true
+        let alternatives = accented.dropFirst()
+            .filter { best.zipf - $0.zipf < 1.0 }
+            .prefix(2)
+            .map(\.word)
+        return AccentRestoration(
+            word: best.word,
+            alternatives: Array(alternatives),
+            isUnambiguous: isUnambiguous,
+            englishZipf: englishDictionary?.zipfFrequency(of: lower) ?? 0
+        )
+    }
+
+    private static let accentMinZipf: Float = 3.5
+    private static let accentMinGainOverTyped: Float = 1.5
+    private static let accentAmbiguityMargin: Float = 0.5
+
     /// Computes QuickType suggestions and optional auto-correction for the current cursor context.
     public func computeSuggestionBar(
         contextBeforeInput: String?,
@@ -416,9 +464,31 @@ public final class BilingualCorrectionEngine {
             return AutoCorrectionDecision(autoCorrection: shortcut, replaceCount: nil, extraSuggestions: [])
         }
 
+        // 1b. French accent restoration ("probleme" -> "problème", "cafe" -> "café").
+        // Runs before learned vocabulary and the "valid in any language" rule: an unaccented copy of a
+        // common French word may have been learned by mistake, or exist in English ("cafe", "hotel").
+        // Contacts and the user's TalkFlow dictionary still win.
+        var accentSuggestions: [KeyboardSuggestion] = []
+        if knownWords[lower] == nil,
+           !KeyboardLayoutEngine.shouldExcludeFromAutoCorrection(word: word, rawToken: rawToken),
+           let restoration = accentRestorationCandidate(for: word) {
+            let requiredFrench = restoration.englishZipf >= 3.0 ? 0.85 : 0.5
+            if probs.french >= requiredFrench {
+                let cased = KeyboardLayoutEngine.matchCasing(of: restoration.word, to: word)
+                if restoration.isUnambiguous {
+                    return AutoCorrectionDecision(autoCorrection: cased, replaceCount: nil, extraSuggestions: [])
+                }
+                accentSuggestions.append(KeyboardSuggestion(displayTitle: cased, replacementText: cased))
+                for alt in restoration.alternatives {
+                    let casedAlt = KeyboardLayoutEngine.matchCasing(of: alt, to: word)
+                    accentSuggestions.append(KeyboardSuggestion(displayTitle: casedAlt, replacementText: casedAlt))
+                }
+            }
+        }
+
         // 2. Respect user's Contacts / TalkFlow dictionary / promoted learned vocabulary
         if knownWords[lower] != nil || vocabularyStore?.isKnownWord(word) == true {
-            return AutoCorrectionDecision(autoCorrection: nil, replaceCount: nil, extraSuggestions: [])
+            return AutoCorrectionDecision(autoCorrection: nil, replaceCount: nil, extraSuggestions: accentSuggestions)
         }
 
         // 3. P4 strict exclusions: internal uppercase (iPhone, vLLM, OpenRouter), ALL CAPS, digits, URLs, emails, @/#
@@ -427,7 +497,7 @@ public final class BilingualCorrectionEngine {
         }
 
         // 4. P2 Fast corrections gated by P(fr) / P(en) — NEVER gated by AZERTY/QWERTY!
-        var extraSuggestions: [KeyboardSuggestion] = []
+        var extraSuggestions: [KeyboardSuggestion] = accentSuggestions
 
         // 4a. Safe French fast corrections (no English collision) -> auto when P(fr) >= 0.30
         if let frSafe = BilingualFastCorrections.frenchSafe[lower] {
