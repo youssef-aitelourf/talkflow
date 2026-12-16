@@ -82,6 +82,7 @@ struct ServerStatsTests {
         #expect(StatsFormatting.days(5) == "5 jours")
         #expect(StatsFormatting.deviceName("macos") == "Mac")
         #expect(StatsFormatting.deviceName("iphone") == "iPhone")
-        #expect(StatsFormatting.deviceName("keyboard") == "keyboard")
+        #expect(StatsFormatting.deviceName("keyboard") == "Clavier iPhone")
+        #expect(StatsFormatting.deviceName("mac") == "Mac")
     }
 }

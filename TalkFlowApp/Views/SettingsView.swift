@@ -48,6 +48,11 @@ struct SettingsView: View {
                 syncDraftsForCurrentProvider()
                 viewModel.refreshLearnedKeyboardWords()
             }
+            .task {
+                if viewModel.isServerLoggedIn {
+                    await viewModel.refreshServerAccount()
+                }
+            }
             .alert("Réinitialiser le correcteur ?", isPresented: $showResetCorrectorAlert) {
                 Button("Annuler", role: .cancel) {}
                 Button("Réinitialiser", role: .destructive) {
@@ -185,14 +190,20 @@ struct SettingsView: View {
 
     private var serverAccountSection: some View {
         Section {
-            if viewModel.isServerLoggedIn, let user = viewModel.serverUser {
-                LabeledContent("Connecté") {
-                    Text(user.email)
-                        .font(.footnote.monospaced())
-                }
-                if !user.displayName.isEmpty {
-                    LabeledContent("Nom") {
-                        Text(user.displayName)
+            if viewModel.isServerLoggedIn {
+                if let user = viewModel.serverUser {
+                    LabeledContent("Connecté") {
+                        Text(user.email)
+                            .font(.footnote.monospaced())
+                    }
+                    if !user.displayName.isEmpty {
+                        LabeledContent("Nom") {
+                            Text(user.displayName)
+                        }
+                    }
+                } else {
+                    LabeledContent("Connecté") {
+                        ProgressView()
                     }
                 }
 
@@ -213,7 +224,7 @@ struct SettingsView: View {
                     Label("Changer le mot de passe", systemImage: "key.horizontal")
                 }
 
-                if user.isAdmin {
+                if viewModel.serverUser?.isAdmin == true {
                     NavigationLink {
                         ServerAccountsView(viewModel: viewModel)
                     } label: {
@@ -238,10 +249,20 @@ struct SettingsView: View {
                 .disabled(serverAuthBusy || viewModel.connectionTestState == .testing)
             } else {
                 TextField("Email", text: $serverEmailDraft)
+                    .textContentType(.username)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.emailAddress)
                     .autocorrectionDisabled()
+                    .submitLabel(.next)
                 SecureField("Mot de passe", text: $serverPasswordDraft)
+                    .textContentType(.password)
+                    .submitLabel(.go)
+                    .onSubmit {
+                        let ready = !serverAuthBusy
+                            && !serverEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && !serverPasswordDraft.isEmpty
+                        if ready { Task { await loginToServer() } }
+                    }
                 Button {
                     Task { await loginToServer() }
                 } label: {
@@ -482,7 +503,7 @@ struct SettingsView: View {
         } header: {
             Text("Comportement")
         } footer: {
-            Text("WAV 16 kHz mono (~1,9 Mo/min). Bascule auto sur Gemini Files API au-delà de 10 Mo (jusqu'à 25 min / 50 Mo).")
+            Text("WAV 16 kHz mono (~1,9 Mo/min), envoyé à ton compte TalkFlow. Jusqu'à 25 min / 50 Mo par dictée.")
         }
     }
 
@@ -512,7 +533,6 @@ struct SettingsView: View {
             serverPasswordDraft = ""
             serverEmailDraft = ""
             serverAuthFeedback = "Connecté."
-            await viewModel.testActiveConnection()
         } catch {
             serverAuthFeedback = error.localizedDescription
         }

@@ -5,18 +5,52 @@ struct HistoryView: View {
     @Bindable var viewModel: DictationViewModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @State private var showClearConfirmation = false
 
     var body: some View {
         NavigationStack {
             Group {
                 if viewModel.history.isEmpty && viewModel.pendingAudios.isEmpty {
-                    ContentUnavailableView(
-                        "Aucune dictée",
-                        systemImage: "waveform",
-                        description: Text("Tes transcriptions et tes enregistrements en attente apparaîtront ici.")
-                    )
+                    // ScrollView so pull-to-refresh also works on the empty / error state.
+                    ScrollView {
+                        ContentUnavailableView {
+                            Label(
+                                viewModel.historyErrorMessage == nil ? "Aucune dictée" : "Historique indisponible",
+                                systemImage: viewModel.historyErrorMessage == nil ? "waveform" : "wifi.slash"
+                            )
+                        } description: {
+                            Text(viewModel.historyErrorMessage ?? "Tes transcriptions et tes enregistrements en attente apparaîtront ici.")
+                        } actions: {
+                            if viewModel.isServerLoggedIn {
+                                Button("Réessayer") {
+                                    Task { await viewModel.refreshAllHistory() }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(viewModel.isRefreshingHistory)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 60)
+                    }
                 } else {
                     List {
+                        if let message = viewModel.historyErrorMessage {
+                            Section {
+                                HStack {
+                                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                                        .font(.footnote)
+                                        .foregroundStyle(.orange)
+                                    Spacer(minLength: 8)
+                                    Button("Réessayer") {
+                                        Task { await viewModel.refreshAllHistory() }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(viewModel.isRefreshingHistory)
+                                }
+                            }
+                        }
+
                         if !viewModel.pendingAudios.isEmpty {
                             Section("Enregistrements en attente (\(viewModel.pendingAudios.count))") {
                                 ForEach(viewModel.pendingAudios) { pending in
@@ -139,6 +173,14 @@ struct HistoryView: View {
                     viewModel.syncKeyboardHistory()
                 }
             }
+            .confirmationDialog("Vider l'historique ?", isPresented: $showClearConfirmation, titleVisibility: .visible) {
+                Button("Vider", role: .destructive) {
+                    viewModel.clearHistory()
+                }
+                Button("Annuler", role: .cancel) {}
+            } message: {
+                Text("Toutes tes dictées seront aussi supprimées sur le serveur TalkFlow, pour tous tes appareils. Les dictées gardées (épingle) restent sur cet iPhone.")
+            }
             .toolbar {
                 if !viewModel.history.isEmpty {
                     ToolbarItemGroup(placement: .topBarLeading) {
@@ -150,7 +192,7 @@ struct HistoryView: View {
                         }
 
                         Button("Vider", role: .destructive) {
-                            viewModel.clearHistory()
+                            showClearConfirmation = true
                         }
                     }
                 }

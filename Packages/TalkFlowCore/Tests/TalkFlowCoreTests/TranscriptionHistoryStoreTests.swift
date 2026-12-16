@@ -67,6 +67,81 @@ struct TranscriptionHistoryStoreTests {
         #expect(merged.contains(where: { $0.id == serverID }))
     }
 
+    @Test("mergeWithServer drops confirmed rows the server no longer has and dedupes pending rows")
+    func mergeWithServerServerIsSourceOfTruth() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = TranscriptionHistoryStore(defaults: defaults)
+        let deletedOnServer = TranscriptionRecord(
+            text: "Supprimé ailleurs",
+            durationSeconds: 1,
+            provider: .talkflowServer,
+            model: "m",
+            serverID: "aaaaaaaa-0000-4000-8000-000000000001"
+        )
+        let legacyDuplicate = TranscriptionRecord(
+            text: "Bonjour tout le monde",
+            durationSeconds: 1,
+            provider: .talkflowServer,
+            model: "m",
+            isKept: true
+        )
+        let serverUUID = "bbbbbbbb-0000-4000-8000-000000000002"
+        let confirmed = TranscriptionRecord(
+            id: UUID(uuidString: serverUUID)!,
+            text: "Confirmé",
+            durationSeconds: 1,
+            provider: .talkflowServer,
+            model: "m",
+            isKept: true,
+            serverID: serverUUID
+        )
+        _ = store.append(deletedOnServer)
+        _ = store.append(legacyDuplicate)
+        _ = store.append(confirmed)
+
+        let item = ServerHistoryItem.fixture(id: serverUUID, text: "Confirmé")
+        let other = ServerHistoryItem.fixture(id: "cccccccc-0000-4000-8000-000000000003", text: "Bonjour tout le monde")
+        let serverRows = [item, other].compactMap(ServerHistoryMapper.transcriptionRecord(from:))
+        let merged = store.mergeWithServer(serverRows)
+
+        #expect(merged.count == 2)
+        #expect(!merged.contains(where: { $0.text == "Supprimé ailleurs" }))
+        #expect(merged.first(where: { $0.serverID == serverUUID })?.isKept == true)
+        let dedup = merged.filter { $0.text == "Bonjour tout le monde" }
+        #expect(dedup.count == 1)
+        #expect(dedup.first?.isKept == true)
+        #expect(dedup.first?.serverID == "cccccccc-0000-4000-8000-000000000003")
+    }
+
+    @Test("clear keeps pinned rows as local-only and removeAll empties everything")
+    func clearDetachesKeptRows() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = TranscriptionHistoryStore(defaults: defaults)
+        _ = store.append(TranscriptionRecord(text: "a", durationSeconds: 1, provider: .talkflowServer, model: "m", serverID: "s1"))
+        _ = store.append(TranscriptionRecord(text: "b", durationSeconds: 1, provider: .talkflowServer, model: "m", isKept: true, serverID: "s2"))
+        let remaining = store.clear()
+        #expect(remaining.count == 1)
+        #expect(remaining.first?.serverID == nil)
+        #expect(store.mergeWithServer([]).count == 1)
+        store.removeAll()
+        #expect(store.load().isEmpty)
+    }
+
+    @Test("TranscriptionRecord decodes legacy JSON without serverID")
+    func legacyRecordDecoding() throws {
+        let record = TranscriptionRecord(text: "x", durationSeconds: 1, provider: .talkflowServer, model: "m", serverID: "abc")
+        var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as! [String: Any]
+        #expect(object["serverID"] as? String == "abc")
+        object.removeValue(forKey: "serverID")
+        let legacy = try JSONDecoder().decode(TranscriptionRecord.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(legacy.serverID == nil)
+        #expect(legacy.id == record.id)
+    }
+
     @Test("Settings persist per-provider models, Wispr Flow styles, and custom dictionary")
     func settingsPersistence() {
         let (defaults, suiteName) = makeIsolatedDefaults()
@@ -243,5 +318,14 @@ struct HistoryRetentionTests {
         #expect(records.first?.isKept == false)
         let settings = try JSONDecoder().decode(TranscriptionSettings.self, from: Data("{}".utf8))
         #expect(settings.historyAutoDeleteAfterWeek == true)
+    }
+}
+
+extension ServerHistoryItem {
+    static func fixture(id: String, text: String) -> ServerHistoryItem {
+        let json = """
+        {"id":"\(id)","text":"\(text)","model":"m","duration_seconds":1.0,"created_at":"2026-12-16T10:00:00Z"}
+        """
+        return try! JSONDecoder().decode(ServerHistoryItem.self, from: Data(json.utf8))
     }
 }

@@ -12,6 +12,8 @@ public enum TranscriptionError: Error, LocalizedError, Equatable, Sendable {
     case serverError(statusCode: Int, message: String)
     case emptyResponse
     case invalidResponse
+    case invalidCredentials
+    case noSpeechDetected
 
     public var errorDescription: String? {
         switch self {
@@ -50,6 +52,10 @@ public enum TranscriptionError: Error, LocalizedError, Equatable, Sendable {
             return "Le modèle n'a renvoyé aucun texte. Vérifie qu'on t'entend bien et réessaie."
         case .invalidResponse:
             return "Réponse API inattendue ou illisible."
+        case .invalidCredentials:
+            return "Email ou mot de passe incorrect."
+        case .noSpeechDetected:
+            return "Aucune voix détectée. Parle plus près du micro et réessaie."
         }
     }
 }

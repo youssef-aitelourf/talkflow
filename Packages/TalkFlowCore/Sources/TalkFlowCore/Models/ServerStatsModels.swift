@@ -198,6 +198,7 @@ public enum StatsFormatting {
     /// Pretty names for the keys the server returns in `by_device`.
     public static func deviceName(_ key: String) -> String {
         switch key.lowercased() {
+        case "keyboard": return "Clavier iPhone"
         case "iphone": return "iPhone"
         case "macos", "mac": return "Mac"
         case "ipad": return "iPad"

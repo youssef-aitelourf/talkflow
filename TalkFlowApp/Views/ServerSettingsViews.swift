@@ -11,6 +11,8 @@ struct ServerAccountsView: View {
     @State private var newDisplayName = ""
     @State private var revealedPassword: String?
     @State private var revealedPasswordLabel: String?
+    @State private var pendingDisableToggle: AdminUserSummary?
+    @State private var pendingPasswordReset: AdminUserSummary?
 
     var body: some View {
         List {
@@ -24,7 +26,14 @@ struct ServerAccountsView: View {
                             .font(.body.monospaced())
                             .textSelection(.enabled)
                         Button {
-                            UIPasteboard.general.string = revealedPassword
+                            // Local only (no Universal Clipboard) and wiped after 60 s.
+                            UIPasteboard.general.setItems(
+                                [[UIPasteboard.typeAutomatic: revealedPassword]],
+                                options: [
+                                    .localOnly: true,
+                                    .expirationDate: Date().addingTimeInterval(60),
+                                ]
+                            )
                         } label: {
                             Label("Copier le mot de passe", systemImage: "doc.on.doc")
                         }
@@ -91,12 +100,12 @@ struct ServerAccountsView: View {
                                 .foregroundStyle(.secondary)
                             HStack {
                                 Button(user.disabled ? "Réactiver" : "Désactiver") {
-                                    Task { await toggleDisabled(user) }
+                                    pendingDisableToggle = user
                                 }
                                 .disabled(isLoading || user.isAdmin)
 
                                 Button("Réinitialiser le mot de passe") {
-                                    Task { await resetPassword(user) }
+                                    pendingPasswordReset = user
                                 }
                                 .disabled(isLoading)
                             }
@@ -116,6 +125,38 @@ struct ServerAccountsView: View {
         }
         .task {
             await loadUsers()
+        }
+        .confirmationDialog(
+            pendingDisableToggle.map { $0.disabled ? "Réactiver \($0.email) ?" : "Désactiver \($0.email) ?" } ?? "",
+            isPresented: Binding(
+                get: { pendingDisableToggle != nil },
+                set: { if !$0 { pendingDisableToggle = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDisableToggle
+        ) { user in
+            Button(user.disabled ? "Réactiver" : "Désactiver", role: user.disabled ? nil : .destructive) {
+                Task { await toggleDisabled(user) }
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: { user in
+            Text(user.disabled ? "Le compte pourra de nouveau se connecter." : "Ses sessions seront coupées et il ne pourra plus se connecter.")
+        }
+        .confirmationDialog(
+            pendingPasswordReset.map { "Réinitialiser le mot de passe de \($0.email) ?" } ?? "",
+            isPresented: Binding(
+                get: { pendingPasswordReset != nil },
+                set: { if !$0 { pendingPasswordReset = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingPasswordReset
+        ) { user in
+            Button("Réinitialiser", role: .destructive) {
+                Task { await resetPassword(user) }
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: { _ in
+            Text("L'ancien mot de passe ne fonctionnera plus. Un mot de passe temporaire sera affiché une seule fois.")
         }
         .alert("Erreur", isPresented: Binding(
             get: { errorMessage != nil },
@@ -196,8 +237,14 @@ struct ServerChangePasswordView: View {
         Form {
             Section {
                 SecureField("Mot de passe actuel", text: $currentPassword)
+                    .textContentType(.password)
                 SecureField("Nouveau mot de passe", text: $newPassword)
+                    .textContentType(.newPassword)
                 SecureField("Confirmer", text: $confirmPassword)
+                    .textContentType(.newPassword)
+                    .onSubmit {
+                        if canSubmit && !isBusy { Task { await submit() } }
+                    }
                 Button("Mettre à jour") {
                     Task { await submit() }
                 }
