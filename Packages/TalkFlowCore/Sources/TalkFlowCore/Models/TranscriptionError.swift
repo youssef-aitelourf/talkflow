@@ -3,6 +3,7 @@ import Foundation
 public enum TranscriptionError: Error, LocalizedError, Equatable, Sendable {
     case missingAPIKey(TranscriptionProvider)
     case invalidAPIKey(TranscriptionProvider)
+    case sessionExpired(TranscriptionProvider)
     case quotaExceeded(TranscriptionProvider)
     case audioTooLarge(sizeMB: Double, maxMB: Int)
     case emptyRecording
@@ -15,9 +16,20 @@ public enum TranscriptionError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey(let provider):
+            if provider.usesSessionToken {
+                return "Aucune session \(provider.displayName). Connecte-toi dans les Réglages."
+            }
             return "Aucune clé API \(provider.displayName) configurée. Ouvre les Réglages pour l'ajouter."
         case .invalidAPIKey(let provider):
+            if provider.usesSessionToken {
+                return "Session \(provider.displayName) invalide. Reconnecte-toi dans les Réglages."
+            }
             return "Clé API \(provider.displayName) invalide ou refusée (401/403). Vérifie-la dans les Réglages."
+        case .sessionExpired(let provider):
+            if provider.usesSessionToken {
+                return "Session expirée. Reconnecte-toi."
+            }
+            return "Session \(provider.displayName) expirée. Reconnecte-toi."
         case .quotaExceeded(let provider):
             return "Quota ou crédits \(provider.displayName) dépassés (402/429). Vérifie ton solde ou change de provider."
         case .audioTooLarge(let sizeMB, let maxMB):

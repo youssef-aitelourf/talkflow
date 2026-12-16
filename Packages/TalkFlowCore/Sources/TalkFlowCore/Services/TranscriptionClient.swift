@@ -6,21 +6,26 @@ public struct TranscriptionClient: Sendable {
     public static let defaultTimeoutSeconds: TimeInterval = 90
 
     private let session: URLSession
+    private let serverClient: TalkFlowServerClient
     private let maxAudioBytes: Int
     private let inlineAudioThresholdBytes: Int
     private let timeoutSeconds: TimeInterval
 
     public init(
         session: URLSession = .shared,
+        serverClient: TalkFlowServerClient? = nil,
         maxAudioBytes: Int = TranscriptionClient.defaultMaxAudioBytes,
         inlineAudioThresholdBytes: Int = TranscriptionClient.defaultInlineAudioThresholdBytes,
         timeoutSeconds: TimeInterval = TranscriptionClient.defaultTimeoutSeconds
     ) {
         self.session = session
+        self.serverClient = serverClient ?? TalkFlowServerClient(session: session, timeoutSeconds: timeoutSeconds)
         self.maxAudioBytes = maxAudioBytes
         self.inlineAudioThresholdBytes = inlineAudioThresholdBytes
         self.timeoutSeconds = timeoutSeconds
     }
+
+    public var talkFlowServerAPI: TalkFlowServerClient { serverClient }
 
     public func transcribe(
         audioData: Data,
@@ -28,7 +33,11 @@ public struct TranscriptionClient: Sendable {
         provider: TranscriptionProvider,
         model: String,
         apiKey: String,
-        systemPrompt: String
+        systemPrompt: String,
+        baseURL: String = TranscriptionSettings.defaultTalkflowServerBaseURL,
+        style: DictationStyle = .natural,
+        device: String = "iphone",
+        durationSeconds: TimeInterval = 0
     ) async throws -> String {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -51,6 +60,21 @@ public struct TranscriptionClient: Sendable {
 
         let rawText: String
         switch provider {
+        case .talkflowServer:
+            let serverText = try await serverClient.transcribe(
+                baseURL: baseURL,
+                token: trimmedKey,
+                audioData: audioData,
+                style: style,
+                systemPrompt: systemPrompt,
+                device: device,
+                durationSeconds: durationSeconds
+            )
+            let cleaned = Self.sanitizeOutput(serverText)
+            guard !cleaned.isEmpty else {
+                throw TranscriptionError.emptyResponse
+            }
+            return cleaned
         case .googleAIStudio:
             rawText = try await sendNativeGeminiGenerateContent(
                 model: resolvedModel,
@@ -98,7 +122,8 @@ public struct TranscriptionClient: Sendable {
     public func testConnection(
         provider: TranscriptionProvider,
         model: String,
-        apiKey: String
+        apiKey: String,
+        baseURL: String = TranscriptionSettings.defaultTalkflowServerBaseURL
     ) async throws {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -111,6 +136,9 @@ public struct TranscriptionClient: Sendable {
 
         let responseText: String
         switch provider {
+        case .talkflowServer:
+            _ = try await serverClient.fetchMe(baseURL: baseURL, token: trimmedKey)
+            return
         case .googleAIStudio:
             responseText = try await sendNativeGeminiGenerateContent(
                 model: resolvedModel,

@@ -10,6 +10,8 @@ struct OnboardingView: View {
     @State private var steps: [OnboardingStep] = []
     @State private var currentIndex: Int = 0
     @State private var apiKeyDraft: String = ""
+    @State private var serverEmailDraft: String = ""
+    @State private var serverPasswordDraft: String = ""
     @State private var keyFeedback: String?
     @State private var isTestingKey: Bool = false
 
@@ -172,10 +174,12 @@ struct OnboardingView: View {
     private var apiKeyStepView: some View {
         VStack(spacing: 16) {
             stepHero(
-                icon: "key.fill",
+                icon: viewModel.settings.provider == .talkflowServer ? "server.rack" : "key.fill",
                 color: .orange,
-                title: "Connecter ta clé API",
-                subtitle: "Ta clé est chiffrée dans le Keychain iOS. Recommandé : Google AI Studio avec gemini-3.8-flash (~0,0013 $/paragraphe)."
+                title: viewModel.settings.provider == .talkflowServer ? "Connexion serveur" : "Connecter ta clé API",
+                subtitle: viewModel.settings.provider == .talkflowServer
+                    ? "Connecte-toi avec ton compte TalkFlow hébergé (sans clé Gemini sur l'iPhone)."
+                    : "Ta clé est chiffrée dans le Keychain iOS. Recommandé : Google AI Studio avec gemini-3.8-flash (~0,0013 $/paragraphe)."
             )
 
             Picker("Provider", selection: $viewModel.settings.provider) {
@@ -185,34 +189,54 @@ struct OnboardingView: View {
             }
             .pickerStyle(.segmented)
 
-            if viewModel.setupStatus.hasAPIKey, let masked = viewModel.maskedAPIKey(for: viewModel.settings.provider) {
-                doneBadge("Clé enregistrée (\(masked))")
+            if viewModel.setupStatus.hasAPIKey {
+                if viewModel.settings.provider == .talkflowServer, let email = viewModel.serverUser?.email {
+                    doneBadge("Connecté (\(email))")
+                } else if let masked = viewModel.maskedAPIKey(for: viewModel.settings.provider) {
+                    doneBadge("Clé enregistrée (\(masked))")
+                }
             }
 
             VStack(spacing: 12) {
-                SecureField(viewModel.settings.provider.apiKeyPlaceholder, text: $apiKeyDraft)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.body.monospaced())
-                    .padding(12)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                if viewModel.settings.provider == .talkflowServer {
+                    TextField("Email", text: $serverEmailDraft)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.emailAddress)
+                        .autocorrectionDisabled()
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                    SecureField("Mot de passe", text: $serverPasswordDraft)
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                } else {
+                    SecureField(viewModel.settings.provider.apiKeyPlaceholder, text: $apiKeyDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
 
                 Button {
-                    saveAndTestKey()
+                    if viewModel.settings.provider == .talkflowServer {
+                        saveAndTestServerLogin()
+                    } else {
+                        saveAndTestKey()
+                    }
                 } label: {
                     HStack(spacing: 8) {
                         if isTestingKey {
                             ProgressView()
                                 .tint(.white)
                         }
-                        Text(isTestingKey ? "Vérification en cours…" : "Enregistrer et tester")
+                        Text(isTestingKey ? "Vérification en cours…" : (viewModel.settings.provider == .talkflowServer ? "Se connecter" : "Enregistrer et tester"))
                             .font(.headline)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTestingKey)
+                .disabled(onboardingCredentialSubmitDisabled || isTestingKey)
 
                 if let keyFeedback {
                     Text(keyFeedback)
@@ -390,6 +414,40 @@ struct OnboardingView: View {
         } else {
             viewModel.completeOrSkipOnboarding()
             dismiss()
+        }
+    }
+
+    private var onboardingCredentialSubmitDisabled: Bool {
+        if viewModel.settings.provider == .talkflowServer {
+            return serverEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || serverPasswordDraft.isEmpty
+        }
+        return apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func saveAndTestServerLogin() {
+        keyFeedback = nil
+        isTestingKey = true
+        Task {
+            do {
+                try await viewModel.loginToServer(email: serverEmailDraft, password: serverPasswordDraft)
+                serverPasswordDraft = ""
+                await viewModel.testActiveConnection()
+                viewModel.refreshSetupStatus()
+                isTestingKey = false
+                switch viewModel.connectionTestState {
+                case .success:
+                    keyFeedback = "Connexion réussie !"
+                    try? await Task.sleep(for: .milliseconds(650))
+                    advanceStep()
+                case .failure(let message):
+                    keyFeedback = message
+                case .idle, .testing:
+                    break
+                }
+            } catch {
+                isTestingKey = false
+                keyFeedback = error.localizedDescription
+            }
         }
     }
 

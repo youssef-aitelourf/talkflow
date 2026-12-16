@@ -555,6 +555,11 @@ private struct MacSettingsTabView: View {
     @Bindable var viewModel: MacDictationViewModel
     @State private var apiKeyInput = ""
     @State private var launchAtLogin = false
+    @State private var serverURLDraft = TranscriptionSettings.defaultTalkflowServerBaseURL
+    @State private var serverEmail = ""
+    @State private var serverPassword = ""
+    @State private var serverBusy = false
+    @State private var serverFeedback: String?
 
     var body: some View {
         Form {
@@ -589,37 +594,48 @@ private struct MacSettingsTabView: View {
                 .padding(.vertical, 4)
             }
 
-            Section("Fournisseur IA & Clé API (Keychain macOS)") {
-                Picker("Fournisseur", selection: $viewModel.settings.provider) {
-                    ForEach(TranscriptionProvider.allCases) { provider in
-                        Text(provider.displayName).tag(provider)
+            if viewModel.settings.provider == .talkflowServer {
+                Section("Serveur TalkFlow") {
+                    Picker("Fournisseur", selection: $viewModel.settings.provider) {
+                        ForEach(TranscriptionProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
                     }
-                }
 
-                TextField(
-                    "Modèle",
-                    text: Binding(
-                        get: { viewModel.settings.activeModel },
-                        set: { viewModel.settings.activeModel = $0 }
-                    )
-                )
+                    TextField("URL du serveur", text: $serverURLDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { commitServerURL() }
 
-                HStack {
-                    SecureField(
-                        viewModel.hasActiveAPIKey
-                            ? "Clé enregistrée (\(viewModel.maskedAPIKey(for: viewModel.settings.provider)))"
-                            : "Colle ta clé API",
-                        text: $apiKeyInput
-                    )
-                    Button("Enregistrer") {
-                        viewModel.saveAPIKey(apiKeyInput, for: viewModel.settings.provider)
-                        apiKeyInput = ""
+                    if viewModel.isServerLoggedIn, let user = viewModel.serverUser {
+                        LabeledContent("Connecté") {
+                            Text(user.email)
+                                .font(.caption.monospaced())
+                        }
+                        Button("Déconnexion", role: .destructive) {
+                            Task {
+                                serverBusy = true
+                                defer { serverBusy = false }
+                                await viewModel.logoutFromServer()
+                            }
+                        }
+                        .disabled(serverBusy)
+                    } else {
+                        TextField("Email", text: $serverEmail)
+                        SecureField("Mot de passe", text: $serverPassword)
+                        Button("Se connecter") {
+                            Task { await macLogin() }
+                        }
+                        .disabled(serverBusy || serverEmail.isEmpty || serverPassword.isEmpty)
                     }
-                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
 
-                HStack {
+                    if let serverFeedback {
+                        Text(serverFeedback)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Button("Tester la connexion") {
+                        commitServerURL()
                         Task { await viewModel.testConnection() }
                     }
                     .disabled(!viewModel.hasActiveAPIKey || viewModel.connectionTestState == .testing)
@@ -636,6 +652,57 @@ private struct MacSettingsTabView: View {
                         Label(message, systemImage: "xmark.circle.fill")
                             .foregroundStyle(.red)
                             .lineLimit(2)
+                    }
+                }
+            } else {
+                Section("Fournisseur IA & Clé API (Keychain macOS)") {
+                    Picker("Fournisseur", selection: $viewModel.settings.provider) {
+                        ForEach(TranscriptionProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+
+                    TextField(
+                        "Modèle",
+                        text: Binding(
+                            get: { viewModel.settings.activeModel },
+                            set: { viewModel.settings.activeModel = $0 }
+                        )
+                    )
+
+                    HStack {
+                        SecureField(
+                            viewModel.hasActiveAPIKey
+                                ? "Clé enregistrée (\(viewModel.maskedAPIKey(for: viewModel.settings.provider)))"
+                                : "Colle ta clé API",
+                            text: $apiKeyInput
+                        )
+                        Button("Enregistrer") {
+                            viewModel.saveAPIKey(apiKeyInput, for: viewModel.settings.provider)
+                            apiKeyInput = ""
+                        }
+                        .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    HStack {
+                        Button("Tester la connexion") {
+                            Task { await viewModel.testConnection() }
+                        }
+                        .disabled(!viewModel.hasActiveAPIKey || viewModel.connectionTestState == .testing)
+
+                        switch viewModel.connectionTestState {
+                        case .idle:
+                            EmptyView()
+                        case .testing:
+                            ProgressView().controlSize(.small)
+                        case .success:
+                            Label("Connecté", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        case .failure(let message):
+                            Label(message, systemImage: "xmark.circle.fill")
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        }
                     }
                 }
             }
@@ -684,7 +751,30 @@ private struct MacSettingsTabView: View {
         .navigationTitle("Réglages")
         .onAppear {
             launchAtLogin = viewModel.launchAtLoginEnabled
+            serverURLDraft = viewModel.settings.resolvedTalkflowServerBaseURL
             viewModel.refreshPermissions()
+        }
+    }
+
+    private func commitServerURL() {
+        let trimmed = serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        viewModel.settings.talkflowServerBaseURL = trimmed.isEmpty
+            ? TranscriptionSettings.defaultTalkflowServerBaseURL
+            : trimmed
+    }
+
+    private func macLogin() async {
+        serverBusy = true
+        serverFeedback = nil
+        defer { serverBusy = false }
+        do {
+            commitServerURL()
+            try await viewModel.loginToServer(email: serverEmail, password: serverPassword)
+            serverPassword = ""
+            serverFeedback = "Connecté."
+            await viewModel.testConnection()
+        } catch {
+            serverFeedback = error.localizedDescription
         }
     }
 }

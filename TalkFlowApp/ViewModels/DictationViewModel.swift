@@ -73,8 +73,10 @@ final class DictationViewModel {
 
     private(set) var lastRecordedAudio: RecordedAudio?
     private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
+    private(set) var serverUser: ServerUser?
 
     private let secretStore: any SecretStoring
+    private let serverAccountStore: ServerAccountSnapshotStore
     private let client: TranscriptionClient
     private let historyStore: TranscriptionHistoryStore
     private let pendingAudioStore: PendingAudioStore
@@ -91,10 +93,12 @@ final class DictationViewModel {
         pendingAudioStore: PendingAudioStore = PendingAudioStore(),
         settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
         sharedBridge: SharedTranscriptionBridge = SharedTranscriptionBridge(),
-        keyboardVocabularyStore: KeyboardVocabularyStore = KeyboardVocabularyStore()
+        keyboardVocabularyStore: KeyboardVocabularyStore = KeyboardVocabularyStore(),
+        serverAccountStore: ServerAccountSnapshotStore = ServerAccountSnapshotStore()
     ) {
         self.audioRecorder = audioRecorder
         self.secretStore = secretStore
+        self.serverAccountStore = serverAccountStore
         self.client = client
         self.historyStore = historyStore
         self.pendingAudioStore = pendingAudioStore
@@ -106,6 +110,7 @@ final class DictationViewModel {
         self.pendingAudios = pendingAudioStore.load()
         self.learnedKeyboardWords = keyboardVocabularyStore.allLearnedEntries()
         self.userProfile = sharedBridge.readUserProfile()
+        serverUser = serverAccountStore.loadUser()
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         evaluateInitialOnboarding()
@@ -136,10 +141,12 @@ final class DictationViewModel {
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
+        let serverURL: String? = provider == .talkflowServer ? settings.resolvedTalkflowServerBaseURL : nil
         return SharedKeyboardTranscriptionConfig(
             provider: provider,
             model: settings.activeModel,
             apiKey: apiKey,
+            serverBaseURL: serverURL,
             systemPrompt: settings.effectiveSystemPrompt,
             customDictionary: settings.customDictionary,
             snippets: settings.snippets,
@@ -276,13 +283,15 @@ final class DictationViewModel {
         pendingAudios = pendingAudioStore.load()
 
         do {
-            let text = try await client.transcribe(
+            let text = try await transcribeWithCurrentSettings(
                 audioData: audio.data,
-                audioFormat: "wav",
                 provider: provider,
                 model: model,
+                style: style,
                 apiKey: apiKey,
-                systemPrompt: prompt
+                systemPrompt: prompt,
+                durationSeconds: audio.durationSeconds,
+                device: "iphone"
             )
             if let savedID = writeAheadRecord?.id {
                 pendingAudios = pendingAudioStore.delete(id: savedID)
@@ -305,6 +314,7 @@ final class DictationViewModel {
             resetIdleShutdownTimer()
             return FlowActionResponse(ok: true, text: text)
         } catch {
+            handleServerSessionError(error)
             if let savedID = writeAheadRecord?.id {
                 pendingAudios = pendingAudioStore.updateError(id: savedID, message: error.localizedDescription)
             } else {
@@ -623,13 +633,15 @@ final class DictationViewModel {
         pendingAudios = pendingAudioStore.load()
 
         do {
-            let text = try await client.transcribe(
+            let text = try await transcribeWithCurrentSettings(
                 audioData: audio.data,
-                audioFormat: "wav",
                 provider: provider,
                 model: model,
+                style: style,
                 apiKey: apiKey,
-                systemPrompt: prompt
+                systemPrompt: prompt,
+                durationSeconds: audio.durationSeconds,
+                device: fromKeyboard ? "keyboard" : "iphone"
             )
 
             if let savedID = writeAheadRecord?.id {
@@ -668,6 +680,7 @@ final class DictationViewModel {
                 isKeyboardSession = false
             }
         } catch {
+            handleServerSessionError(error)
             if let savedID = writeAheadRecord?.id {
                 pendingAudios = pendingAudioStore.updateError(id: savedID, message: error.localizedDescription)
             } else {
@@ -746,13 +759,15 @@ final class DictationViewModel {
         let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
 
         do {
-            let text = try await client.transcribe(
+            let text = try await transcribeWithCurrentSettings(
                 audioData: audioData,
-                audioFormat: pending.audioFormat,
                 provider: provider,
                 model: model,
+                style: pending.style,
                 apiKey: apiKey,
-                systemPrompt: prompt
+                systemPrompt: prompt,
+                durationSeconds: pending.durationSeconds,
+                device: pending.sourceWasKeyboard ? "keyboard" : "iphone"
             )
             currentText = text
             let record = TranscriptionRecord(
@@ -766,6 +781,7 @@ final class DictationViewModel {
             pendingAudios = pendingAudioStore.delete(id: pending.id)
             copyText(text)
         } catch {
+            handleServerSessionError(error)
             pendingAudios = pendingAudioStore.updateError(id: pending.id, message: error.localizedDescription)
             errorMessage = error.localizedDescription
             triggerErrorHaptic()
@@ -851,7 +867,8 @@ final class DictationViewModel {
             try await client.testConnection(
                 provider: provider,
                 model: model,
-                apiKey: keyToTest
+                apiKey: keyToTest,
+                baseURL: settings.resolvedTalkflowServerBaseURL
             )
             connectionTestState = .success
             triggerSuccessHaptic()
@@ -864,6 +881,147 @@ final class DictationViewModel {
     func openSystemSettings() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
+    }
+
+    // MARK: - Serveur TalkFlow
+
+    var isServerLoggedIn: Bool {
+        hasAPIKey(for: .talkflowServer)
+    }
+
+    func loginToServer(email: String, password: String) async throws {
+        let session = try await client.talkFlowServerAPI.login(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            email: email,
+            password: password,
+            deviceName: UIDevice.current.name
+        )
+        try applyServerSession(session)
+    }
+
+    func logoutFromServer() async {
+        let token = (try? secretStore.readSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)) ?? ""
+        if !token.isEmpty {
+            try? await client.talkFlowServerAPI.logout(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token
+            )
+        }
+        clearServerSession()
+    }
+
+    func changeServerPassword(current: String, new: String) async throws {
+        let token = try requireServerToken()
+        try await client.talkFlowServerAPI.changePassword(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: token,
+            currentPassword: current,
+            newPassword: new
+        )
+    }
+
+    func refreshServerAccount() async {
+        guard let token = try? requireServerToken() else { return }
+        do {
+            let me = try await client.talkFlowServerAPI.fetchMe(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token
+            )
+            serverUser = me.user
+            serverAccountStore.saveUser(me.user)
+        } catch {
+            handleServerSessionError(error)
+        }
+    }
+
+    func listAdminUsers() async throws -> [AdminUserSummary] {
+        let token = try requireServerToken()
+        return try await client.talkFlowServerAPI.listAdminUsers(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: token
+        )
+    }
+
+    func createAdminUser(email: String, displayName: String) async throws -> AdminCreateUserResponse {
+        let token = try requireServerToken()
+        return try await client.talkFlowServerAPI.createAdminUser(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: token,
+            email: email,
+            displayName: displayName
+        )
+    }
+
+    func patchAdminUser(id: String, disabled: Bool? = nil, resetPassword: Bool? = nil) async throws -> AdminPatchUserResponse {
+        let token = try requireServerToken()
+        return try await client.talkFlowServerAPI.patchAdminUser(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: token,
+            userID: id,
+            disabled: disabled,
+            resetPassword: resetPassword
+        )
+    }
+
+    private func applyServerSession(_ session: ServerSession) throws {
+        try secretStore.saveSecret(session.accessToken, for: TranscriptionProvider.talkflowServer.keychainAccount)
+        serverUser = session.user
+        serverAccountStore.saveUser(session.user)
+        refreshAPIKeyStatuses()
+        refreshSetupStatus()
+        syncKeyboardTranscriptionConfig()
+        connectionTestState = .idle
+        errorMessage = nil
+    }
+
+    private func clearServerSession() {
+        try? secretStore.deleteSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)
+        serverUser = nil
+        serverAccountStore.clear()
+        refreshAPIKeyStatuses()
+        refreshSetupStatus()
+        sharedBridge.clearKeyboardConfig()
+        connectionTestState = .idle
+    }
+
+    private func requireServerToken() throws -> String {
+        let token = (try? secretStore.readSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)) ?? ""
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.missingAPIKey(.talkflowServer)
+        }
+        return trimmed
+    }
+
+    private func handleServerSessionError(_ error: Error) {
+        guard settings.provider == .talkflowServer else { return }
+        if case TranscriptionError.sessionExpired(.talkflowServer) = error {
+            clearServerSession()
+        }
+    }
+
+    private func transcribeWithCurrentSettings(
+        audioData: Data,
+        provider: TranscriptionProvider,
+        model: String,
+        style: DictationStyle,
+        apiKey: String,
+        systemPrompt: String,
+        durationSeconds: TimeInterval,
+        device: String
+    ) async throws -> String {
+        try await client.transcribe(
+            audioData: audioData,
+            audioFormat: "wav",
+            provider: provider,
+            model: model,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            style: style,
+            device: device,
+            durationSeconds: durationSeconds
+        )
     }
 
     // MARK: - Haptics

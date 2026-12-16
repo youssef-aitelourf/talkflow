@@ -79,6 +79,7 @@ public struct KeyboardHapticFeedback: Equatable, Sendable {
 
 public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public static let defaultSystemPrompt = DictationStyle.natural.buildSystemPrompt()
+    public static let defaultTalkflowServerBaseURL = "https://talk.contabo.youssef-aitelourf.com"
     public static let defaultMaxRecordingSeconds = 300
     /// Letter-key impact on `UIImpactFeedbackGenerator(.light)`. iOS 27 only exposes keyboard haptics as on/off; 0.68 sits a step above the previous 0.58 tick.
     public static let defaultKeyboardHapticsIntensity = 0.68
@@ -89,6 +90,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     }
 
     public var provider: TranscriptionProvider
+    public var talkflowServerBaseURL: String
     public var modelByProvider: [String: String]
     public var style: DictationStyle
     public var keyboardLayout: KeyboardLayoutMode
@@ -108,6 +110,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
 
     public init(
         provider: TranscriptionProvider = .googleAIStudio,
+        talkflowServerBaseURL: String = TranscriptionSettings.defaultTalkflowServerBaseURL,
         modelByProvider: [String: String] = [:],
         style: DictationStyle = .natural,
         keyboardLayout: KeyboardLayoutMode = .azerty,
@@ -125,6 +128,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         historyAutoDeleteAfterWeek: Bool = true
     ) {
         self.provider = provider
+        self.talkflowServerBaseURL = talkflowServerBaseURL
         self.modelByProvider = modelByProvider
         self.style = style
         self.keyboardLayout = keyboardLayout
@@ -144,6 +148,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case provider
+        case talkflowServerBaseURL
         case modelByProvider
         case style
         case keyboardLayout
@@ -164,6 +169,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.provider = (try? container.decodeIfPresent(TranscriptionProvider.self, forKey: .provider)) ?? .googleAIStudio
+        self.talkflowServerBaseURL = try container.decodeIfPresent(String.self, forKey: .talkflowServerBaseURL)
+            ?? Self.defaultTalkflowServerBaseURL
         self.modelByProvider = try container.decodeIfPresent([String: String].self, forKey: .modelByProvider) ?? [:]
         self.style = try container.decodeIfPresent(DictationStyle.self, forKey: .style) ?? .natural
         self.keyboardLayout = try container.decodeIfPresent(KeyboardLayoutMode.self, forKey: .keyboardLayout) ?? .azerty
@@ -211,5 +218,10 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
             snippets: snippets,
             customInstructions: customInstructions
         )
+    }
+
+    public var resolvedTalkflowServerBaseURL: String {
+        let trimmed = talkflowServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.defaultTalkflowServerBaseURL : trimmed
     }
 }
