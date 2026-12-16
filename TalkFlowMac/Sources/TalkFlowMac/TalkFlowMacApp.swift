@@ -68,7 +68,7 @@ struct TalkFlowMacApp: App {
                     systemImage: vm.state.isRecording ? "stop.fill" : "mic.fill"
                 )
             }
-            .disabled(vm.state == .transcribing)
+            .disabled(vm.state == .transcribing || vm.state.isStarting)
         } else {
             Button {
                 vm.requestedTab = .settings
@@ -83,6 +83,10 @@ struct TalkFlowMacApp: App {
         if vm.state.isRecording {
             Button("Annuler (Échap)") {
                 vm.cancelRecording()
+            }
+        } else if vm.state == .transcribing {
+            Button("Annuler la transcription (Échap)") {
+                vm.cancelTranscription()
             }
         }
 

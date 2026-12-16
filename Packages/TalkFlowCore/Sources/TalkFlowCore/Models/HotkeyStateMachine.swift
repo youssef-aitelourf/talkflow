@@ -53,6 +53,19 @@ public struct HotkeyStateMachine: Sendable, Equatable {
     public let holdThresholdSeconds: TimeInterval
     public private(set) var state: State = .idle
     public private(set) var isTriggerDown: Bool = false
+    private var consumeSpaceUntilTriggerRelease: Bool = false
+
+    public var shouldConsumeSpaceAutoRepeat: Bool {
+        guard isTriggerDown else { return false }
+        switch state {
+        case .handsFreeRecording:
+            return true
+        case .suppressedUntilRelease:
+            return consumeSpaceUntilTriggerRelease
+        case .idle, .arming, .pushToTalkRecording:
+            return false
+        }
+    }
 
     public init(holdThresholdSeconds: TimeInterval = 0.14) {
         self.holdThresholdSeconds = holdThresholdSeconds
@@ -69,13 +82,16 @@ public struct HotkeyStateMachine: Sendable, Equatable {
                 state = .arming(startedAt: now)
                 return .none
             case .handsFreeRecording:
-                // Tapping Fn (or Ctrl+Opt) while hands-free stops and transcribes
+                // Tapping Fn or pressing Fn+Space while hands-free stops and transcribes.
+                // Consume Space until trigger release so Fn+Space never inserts a stray space.
                 state = .suppressedUntilRelease
+                consumeSpaceUntilTriggerRelease = true
                 return .stopAndTranscribe
             case .arming, .pushToTalkRecording, .suppressedUntilRelease:
                 return .none
             }
         } else {
+            consumeSpaceUntilTriggerRelease = false
             switch state {
             case .idle:
                 return .none
@@ -116,7 +132,11 @@ public struct HotkeyStateMachine: Sendable, Equatable {
         case .pushToTalkRecording:
             state = .handsFreeRecording
             return (.promoteToHandsFree, true)
-        case .handsFreeRecording, .idle, .suppressedUntilRelease:
+        case .handsFreeRecording:
+            return (.none, true)
+        case .suppressedUntilRelease:
+            return (.none, consumeSpaceUntilTriggerRelease)
+        case .idle:
             return (.none, false)
         }
     }
@@ -150,6 +170,11 @@ public struct HotkeyStateMachine: Sendable, Equatable {
 
     /// Synchronizes the state machine if recording stops externally (e.g. UI Stop button or 5s silence auto-stop).
     public mutating func externalStop() {
-        state = isTriggerDown ? .suppressedUntilRelease : .idle
+        if isTriggerDown {
+            state = .suppressedUntilRelease
+        } else {
+            state = .idle
+            consumeSpaceUntilTriggerRelease = false
+        }
     }
 }

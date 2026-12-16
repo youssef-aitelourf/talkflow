@@ -142,7 +142,11 @@ private struct MacHomeTabView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(viewModel.state.isRecording ? .red : .indigo)
-            .disabled(viewModel.state == .transcribing)
+            .disabled(
+                viewModel.state == .transcribing
+                    || viewModel.state.isStarting
+                    || (!viewModel.state.isRecording && !viewModel.isServerLoggedIn)
+            )
         }
         .padding(18)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.quaternary.opacity(0.45)))
@@ -313,6 +317,13 @@ private struct MacHistoryTabView: View {
             HStack {
                 TextField("Rechercher dans l'historique…", text: $query)
                     .textFieldStyle(.roundedBorder)
+                Button {
+                    Task { await viewModel.refreshServerHistory() }
+                } label: {
+                    Label("Actualiser", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!viewModel.isServerLoggedIn || viewModel.isLoadingHistory)
                 if !viewModel.history.isEmpty {
                     Button {
                         viewModel.exportHistoryJSON()
@@ -623,7 +634,11 @@ private struct MacSettingsTabView: View {
             Section("Système & Permissions") {
                 Toggle("Ouvrir TalkFlow au démarrage du Mac", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, newValue in
-                        viewModel.setLaunchAtLogin(newValue)
+                        guard newValue != viewModel.launchAtLoginEnabled else { return }
+                        let actual = viewModel.setLaunchAtLogin(newValue)
+                        if launchAtLogin != actual {
+                            launchAtLogin = actual
+                        }
                     }
 
                 HStack {

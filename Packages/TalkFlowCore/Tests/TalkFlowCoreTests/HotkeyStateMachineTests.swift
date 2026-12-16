@@ -62,4 +62,47 @@ struct HotkeyStateMachineTests {
         #expect(escRes.consumeEvent == true)
         #expect(sm.state == .idle)
     }
+
+    @Test("Fn + Space to stop hands-free consumes Space even after externalStop")
+    func handsFreeStopWithFnSpaceConsumesSpace() {
+        var sm = HotkeyStateMachine(holdThresholdSeconds: 0.14)
+
+        // Start hands-free via Fn + Space, then release Fn
+        #expect(sm.triggerChanged(isDown: true, now: 1.0) == .none)
+        let startRes = sm.spacePressed()
+        #expect(startRes.action == .startRecording(handsFree: true))
+        #expect(startRes.consumeEvent == true)
+        #expect(sm.triggerChanged(isDown: false, now: 1.1) == .none)
+        #expect(sm.state == .handsFreeRecording)
+
+        // Press Fn + Space to stop hands-free (ViewModel calls externalStop() on stopAndTranscribe)
+        #expect(sm.triggerChanged(isDown: true, now: 5.0) == .stopAndTranscribe)
+        sm.externalStop()
+        let stopSpace = sm.spacePressed()
+        #expect(stopSpace.action == .none)
+        #expect(stopSpace.consumeEvent == true)
+        #expect(sm.shouldConsumeSpaceAutoRepeat == true)
+
+        // Releasing Fn returns to idle; subsequent normal Space is not consumed
+        #expect(sm.triggerChanged(isDown: false, now: 5.1) == .none)
+        #expect(sm.state == .idle)
+        #expect(sm.shouldConsumeSpaceAutoRepeat == false)
+        let normalSpace = sm.spacePressed()
+        #expect(normalSpace.action == .none)
+        #expect(normalSpace.consumeEvent == false)
+    }
+
+    @Test("Suppressed state from Fn + other key does not consume Space")
+    func suppressedFromOtherKeyDoesNotConsumeSpace() {
+        var sm = HotkeyStateMachine(holdThresholdSeconds: 0.14)
+
+        #expect(sm.triggerChanged(isDown: true, now: 1.0) == .none)
+        #expect(sm.otherKeyPressed() == .none)
+        #expect(sm.state == .suppressedUntilRelease)
+
+        let res = sm.spacePressed()
+        #expect(res.action == .none)
+        #expect(res.consumeEvent == false)
+        #expect(sm.shouldConsumeSpaceAutoRepeat == false)
+    }
 }
