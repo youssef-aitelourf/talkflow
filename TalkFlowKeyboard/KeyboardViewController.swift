@@ -902,6 +902,9 @@ final class KeyboardViewController: UIInputViewController {
         guard isLearningAllowed else { return }
         guard lexiconReplacements[lower] == nil else { return }
         guard VocabularyLearningFilter.isEligibleForLearning(trimmed, explicit: true) else { return }
+        // An unaccented copy of a common French word ("probleme") is kept for this session only:
+        // learning it for good would silence accent restoration forever after one Backspace.
+        guard correctionEngine.accentRestorationCandidate(for: trimmed) == nil else { return }
 
         knownVocabulary[lower] = trimmed
         let probs = correctionEngine.languageModel.currentProbabilities
