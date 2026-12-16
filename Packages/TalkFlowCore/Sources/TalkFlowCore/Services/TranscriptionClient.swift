@@ -37,7 +37,8 @@ public struct TranscriptionClient: Sendable {
         baseURL: String = TranscriptionSettings.defaultTalkflowServerBaseURL,
         style: DictationStyle = .natural,
         device: String = "iphone",
-        durationSeconds: TimeInterval = 0
+        durationSeconds: TimeInterval = 0,
+        app: String? = nil
     ) async throws -> String {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -69,7 +70,8 @@ public struct TranscriptionClient: Sendable {
                 style: style,
                 systemPrompt: systemPrompt,
                 device: device,
-                durationSeconds: durationSeconds
+                durationSeconds: durationSeconds,
+                app: app
             )
             let cleaned = Self.sanitizeOutput(serverText)
             guard !cleaned.isEmpty else {

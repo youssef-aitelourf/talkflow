@@ -245,6 +245,76 @@ struct TalkFlowServerClientTests {
         #expect(record?.style == .professional)
     }
 
+    @Test("Transcribe sends app field only when provided, capped at 128 chars")
+    func transcribeAppField() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let longName = String(repeating: "A", count: 300)
+        var bodies: [String] = []
+        ServerMockURLProtocol.setHandler { request in
+            let body = try #require(requestBodyData(from: request))
+            bodies.append(String(decoding: body, as: UTF8.self))
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"text":"ok"}"#.utf8))
+        }
+        let client = TalkFlowServerClient(session: makeSession())
+        for app in [nil, longName] as [String?] {
+            _ = try await client.transcribe(
+                baseURL: base,
+                token: "tok",
+                audioData: Data([1, 2, 3]),
+                model: "m",
+                style: .natural,
+                systemPrompt: "p",
+                device: "macos",
+                durationSeconds: 1,
+                app: app
+            )
+        }
+        #expect(bodies[0].contains("name=\"device\"\r\n\r\nmacos"))
+        #expect(!bodies[0].contains("name=\"app\""))
+        #expect(bodies[1].contains("name=\"app\"\r\n\r\n\(String(repeating: "A", count: 128))\r\n"))
+        #expect(!bodies[1].contains(String(repeating: "A", count: 129)))
+    }
+
+    @Test("Fetch stats sends tz/days and decodes the full payload")
+    func fetchStatsDecode() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let json = """
+        {"total_dictations":2,"total_words":10,"total_audio_seconds":6.0,"avg_wpm":100.0,"time_saved_seconds":9.0,"typing_wpm_baseline":40,"words_today":5,"words_this_week":10,"current_streak_days":2,"longest_streak_days":2,"avg_latency_ms":800,"tokens":{"input":100,"output":20,"total":120},"estimated_cost_usd":0.0026,"by_device":[{"key":"iphone","dictations":1,"words":5}],"by_model":[{"key":"gemini-3.8-flash","dictations":2,"words":10}],"by_style":[{"key":"natural","dictations":2,"words":10}],"by_app":[{"key":"Slack","dictations":1,"words":5}],"daily":[{"date":"2026-12-14","dictations":0,"words":0,"audio_seconds":0.0},{"date":"2026-12-15","dictations":2,"words":10,"audio_seconds":6.0}]}
+        """
+        ServerMockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/v1/stats")
+            let query = request.url?.query ?? ""
+            #expect(query.contains("tz=Europe/Paris") || query.contains("tz=Europe%2FParis"))
+            #expect(query.contains("days=30"))
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer tok")
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(json.utf8))
+        }
+        let client = TalkFlowServerClient(session: makeSession())
+        let stats = try await client.fetchStats(
+            baseURL: base,
+            token: "tok",
+            timeZone: TimeZone(identifier: "Europe/Paris")!,
+            days: 30
+        )
+        #expect(stats.totalDictations == 2)
+        #expect(stats.totalWords == 10)
+        #expect(stats.avgWPM == 100)
+        #expect(stats.timeSavedSeconds == 9)
+        #expect(stats.wordsToday == 5)
+        #expect(stats.currentStreakDays == 2)
+        #expect(stats.avgLatencyMs == 800)
+        #expect(stats.tokens == ServerStatsTokens(input: 100, output: 20, total: 120))
+        #expect(stats.estimatedCostUSD == 0.0026)
+        #expect(stats.byApp.first?.key == "Slack")
+        #expect(stats.byDevice.first?.words == 5)
+        #expect(stats.daily.count == 2)
+        #expect(stats.daily[1].audioSeconds == 6)
+        #expect(stats.daily[1].day(in: TimeZone(identifier: "Europe/Paris")!) != nil)
+    }
+
     @Test("Delete history item uses DELETE path")
     func deleteHistoryItemRequest() async throws {
         defer { ServerMockURLProtocol.reset() }

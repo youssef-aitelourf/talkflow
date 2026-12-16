@@ -59,15 +59,26 @@ struct TalkFlowMacApp: App {
     private var menuBarContent: some View {
         let vm = appDelegate.viewModel
 
-        Button {
-            vm.toggleManualRecording()
-        } label: {
-            Label(
-                vm.state.isRecording ? "Arrêter la dictée" : "Démarrer la dictée (\(vm.hotkeyPreset.handsFreeLabel))",
-                systemImage: vm.state.isRecording ? "stop.fill" : "mic.fill"
-            )
+        if vm.isServerLoggedIn {
+            Button {
+                vm.toggleManualRecording()
+            } label: {
+                Label(
+                    vm.state.isRecording ? "Arrêter la dictée" : "Démarrer la dictée (\(vm.hotkeyPreset.handsFreeLabel))",
+                    systemImage: vm.state.isRecording ? "stop.fill" : "mic.fill"
+                )
+            }
+            .disabled(vm.state == .transcribing)
+        } else {
+            Button {
+                vm.requestedTab = .settings
+                NSApp.setActivationPolicy(.regular)
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Label("Se connecter", systemImage: "person.crop.circle")
+            }
         }
-        .disabled(vm.state == .transcribing)
 
         if vm.state.isRecording {
             Button("Annuler (Échap)") {
