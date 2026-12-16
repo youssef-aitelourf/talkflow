@@ -19,9 +19,18 @@ public struct ServerHistoryItem: Decodable, Sendable, Equatable {
     public let wordCount: Int?
     public let latencyMs: Int?
     public let createdAt: String
+    public let inputTokens: Int?
+    public let outputTokens: Int?
+    public let totalTokens: Int?
+    public let costUSD: Double?
+    public let app: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, style, provider, model, device
+        case id, text, style, provider, model, device, app
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case totalTokens = "total_tokens"
+        case costUSD = "cost_usd"
         case durationSeconds = "duration_seconds"
         case wordCount = "word_count"
         case latencyMs = "latency_ms"

@@ -1,29 +1,6 @@
 import SwiftUI
 import TalkFlowCore
 
-struct MacLocalDirectModelPicker: View {
-    @Bindable var viewModel: MacDictationViewModel
-
-    var body: some View {
-        Picker(
-            "Modèle",
-            selection: Binding(
-                get: { viewModel.settings.activeModel },
-                set: { viewModel.settings.activeModel = $0 }
-            )
-        ) {
-            ForEach(
-                viewModel.settings.provider.modelPickerChoices(
-                    savedModel: viewModel.settings.activeModel
-                ),
-                id: \.self
-            ) { model in
-                Text(model).tag(model)
-            }
-        }
-    }
-}
-
 struct MacServerCatalogModelPicker: View {
     @Bindable var viewModel: MacDictationViewModel
 

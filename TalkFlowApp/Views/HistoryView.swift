@@ -13,7 +13,7 @@ struct HistoryView: View {
                     ContentUnavailableView(
                         "Aucune dictée",
                         systemImage: "waveform",
-                        description: Text("Tes transcriptions, tes enregistrements en attente et tes statistiques apparaîtront ici.")
+                        description: Text("Tes transcriptions et tes enregistrements en attente apparaîtront ici.")
                     )
                 } else {
                     List {
@@ -56,10 +56,6 @@ struct HistoryView: View {
                         }
 
                         if !viewModel.history.isEmpty {
-                            Section {
-                                statsCard
-                            }
-
                             Section {
                                 Toggle("Supprimer après 7 jours", isOn: $viewModel.settings.historyAutoDeleteAfterWeek)
                             } footer: {
@@ -166,28 +162,5 @@ struct HistoryView: View {
                 }
             }
         }
-    }
-
-    private var statsCard: some View {
-        let stats = viewModel.stats
-        return HStack(spacing: 12) {
-            statTile(value: "\(stats.totalDictations)", label: "Dictées")
-            Divider()
-            statTile(value: "\(stats.totalWords)", label: "Mots")
-            Divider()
-            statTile(value: String(format: "%.1f min", stats.estimatedSavedMinutes), label: "Gagnées")
-        }
-        .padding(.vertical, 6)
-    }
-
-    private func statTile(value: String, label: String) -> some View {
-        VStack(spacing: 2) {
-            Text(value)
-                .font(.headline.monospacedDigit())
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
     }
 }

@@ -59,6 +59,15 @@ struct DictationView: View {
                     .accessibilityLabel("Historique")
                 }
 
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        viewModel.showStatsSheet = true
+                    } label: {
+                        Image(systemName: "chart.bar.xaxis")
+                    }
+                    .accessibilityLabel("Statistiques")
+                }
+
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         viewModel.showSettingsSheet = true
@@ -83,6 +92,9 @@ struct DictationView: View {
             }
             .sheet(isPresented: $viewModel.showHistorySheet) {
                 HistoryView(viewModel: viewModel)
+            }
+            .sheet(isPresented: $viewModel.showStatsSheet) {
+                StatsView(viewModel: viewModel)
             }
             .sheet(isPresented: $viewModel.showOnboardingSheet) {
                 OnboardingView(viewModel: viewModel)

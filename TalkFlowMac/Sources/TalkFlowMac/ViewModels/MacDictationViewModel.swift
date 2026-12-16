@@ -41,17 +41,16 @@ final class MacDictationViewModel {
     private let pendingAudioStore: PendingAudioStore
     private let settingsStore: TranscriptionSettingsStore
     private let serverAccountStore: ServerAccountSnapshotStore
+    private let statsCacheStore: ServerStatsCacheStore
 
     private static let hotkeyPresetKey = "talkflow.mac.hotkeyPreset.v1"
     private static let serverAccountDefaultsKey = "talkflow.mac.serverAccount.user.v1"
     private static let autoStopSilenceKey = "talkflow.mac.autoStopSilence.v1"
+    private static let apiKeysPurgedKey = "talkflow.mac.serverOnlyAPIKeysPurged.v1"
 
     var settings: TranscriptionSettings {
         didSet {
             settingsStore.save(settings)
-            if oldValue.provider != settings.provider {
-                refreshAPIKeyStatuses()
-            }
         }
     }
 
@@ -75,8 +74,13 @@ final class MacDictationViewModel {
     private(set) var currentText: String = ""
     private(set) var hudToastMessage: String?
     private(set) var hudToastIsError: Bool = false
-    private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
+    private(set) var isServerLoggedIn: Bool = false
     private(set) var serverUser: ServerUser?
+    private(set) var serverStats: ServerStats?
+    private(set) var isLoadingStats: Bool = false
+    private(set) var statsErrorMessage: String?
+    /// Tab the main window should show (set by the menu bar "Se connecter" entry).
+    var requestedTab: MacSidebarTab?
     private(set) var hasMicrophonePermission: Bool = false
     private(set) var hasAccessibilityPermission: Bool = false
     private(set) var isEventTapActive: Bool = false
@@ -86,7 +90,9 @@ final class MacDictationViewModel {
     private var toastClearTask: Task<Void, Never>?
     private var permissionPollTask: Task<Void, Never>?
     private var hudController: FloatingHUDController?
-    private var cachedAPIKeys: [TranscriptionProvider: String] = [:]
+    private var cachedServerToken: String?
+    /// Localized name of the frontmost app when the current dictation started.
+    private var dictationTargetApp: String?
 
     init(
         secretStore: any SecretStoring = KeychainSecretStore(service: "com.youssef.talkflow.mac"),
@@ -96,15 +102,23 @@ final class MacDictationViewModel {
         settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
         serverAccountStore: ServerAccountSnapshotStore = ServerAccountSnapshotStore(
             userKey: MacDictationViewModel.serverAccountDefaultsKey
-        )
+        ),
+        statsCacheStore: ServerStatsCacheStore = ServerStatsCacheStore(key: "talkflow.mac.serverStats.cache.v1")
     ) {
+        self.statsCacheStore = statsCacheStore
         self.secretStore = secretStore
         self.serverAccountStore = serverAccountStore
         self.client = client
         self.historyStore = historyStore
         self.pendingAudioStore = pendingAudioStore
         self.settingsStore = settingsStore
-        self.settings = settingsStore.load()
+        var loadedSettings = settingsStore.load()
+        Self.applyAccountOnlyMode(
+            settings: &loadedSettings,
+            settingsStore: settingsStore,
+            secretStore: secretStore
+        )
+        self.settings = loadedSettings
         self.history = historyStore.load()
         self.pendingAudios = pendingAudioStore.load()
 
@@ -121,10 +135,9 @@ final class MacDictationViewModel {
             self.autoStopOnSilenceInHandsFree = true
         }
 
-        // First-launch convenience: bootstrap API key from local .env into macOS Keychain if Keychain is empty
-        MacLocalBootstrap.bootstrapAPIKeysFromLocalEnvIfNeeded(secretStore: secretStore)
         serverUser = serverAccountStore.loadUser()
-        refreshAPIKeyStatuses()
+        serverStats = statsCacheStore.load()
+        refreshLoginState()
         refreshPermissions()
         configureHotkeys()
     }
@@ -140,6 +153,7 @@ final class MacDictationViewModel {
         hotkeyMonitor.start()
         isEventTapActive = hotkeyMonitor.isUsingEventTap
         startPermissionWatcherIfNeeded()
+        Task { await refreshServerHistory() }
     }
 
     func stopServices() {
@@ -153,14 +167,6 @@ final class MacDictationViewModel {
     }
 
     // MARK: - Computed Helpers
-
-    var hasActiveAPIKey: Bool {
-        apiKeyConfiguredByProvider[settings.provider] == true
-    }
-
-    var stats: DictationStats {
-        DictationStats(records: history)
-    }
 
     var launchAtLoginEnabled: Bool {
         SMAppService.mainApp.status == .enabled
@@ -285,11 +291,12 @@ final class MacDictationViewModel {
         }
         clearToast()
 
-        guard hasActiveAPIKey else {
+        guard isServerLoggedIn else {
             hotkeyMonitor.notifyExternalStop()
-            showToast("Clé API manquante — configure-la dans Réglages", isError: true)
+            showToast("Se connecter — ouvre TalkFlow › Réglages › Compte", isError: true)
             return
         }
+        dictationTargetApp = NSWorkspace.shared.frontmostApplication?.localizedName
 
         let granted = await recorder.requestPermission()
         refreshPermissions()
@@ -341,14 +348,15 @@ final class MacDictationViewModel {
         state = .transcribing
         syncHUDVisibility()
 
-        let provider = settings.provider
+        let provider = TranscriptionProvider.talkflowServer
         let model = settings.activeModel
         let style = settings.style
         let prompt = settings.effectiveSystemPrompt
+        let targetApp = dictationTargetApp
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let apiKey = self.cachedAPIKey(for: provider)
+            let apiKey = self.serverToken()
             do {
                 let text = try await self.client.transcribe(
                     audioData: audio.data,
@@ -359,8 +367,9 @@ final class MacDictationViewModel {
                     systemPrompt: prompt,
                     baseURL: self.settings.resolvedTalkflowServerBaseURL,
                     style: style,
-                    device: "mac",
-                    durationSeconds: audio.durationSeconds
+                    device: "macos",
+                    durationSeconds: audio.durationSeconds,
+                    app: targetApp
                 )
                 self.currentText = text
                 let record = TranscriptionRecord(
@@ -372,6 +381,7 @@ final class MacDictationViewModel {
                 )
                 self.history = self.historyStore.append(record)
                 self.state = .idle
+                Task { await self.refreshServerHistory() }
 
                 let injection = self.textInjector.inject(text)
                 switch injection {
@@ -410,70 +420,56 @@ final class MacDictationViewModel {
         }
     }
 
-    // MARK: - API Keys, Dictionary, Snippets, History
+    // MARK: - Account, Dictionary, Snippets, History
 
-    private func cachedAPIKey(for provider: TranscriptionProvider) -> String {
-        if let cached = cachedAPIKeys[provider] {
-            return cached
+    private static func applyAccountOnlyMode(
+        settings: inout TranscriptionSettings,
+        settingsStore: TranscriptionSettingsStore,
+        secretStore: any SecretStoring
+    ) {
+        var needsSave = false
+        if settings.provider != .talkflowServer {
+            settings.provider = .talkflowServer
+            needsSave = true
         }
-        let key = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
-        cachedAPIKeys[provider] = key
-        return key
+        if !UserDefaults.standard.bool(forKey: apiKeysPurgedKey) {
+            for provider in [TranscriptionProvider.googleAIStudio, .openRouter] {
+                try? secretStore.deleteSecret(for: provider.keychainAccount)
+            }
+            UserDefaults.standard.set(true, forKey: apiKeysPurgedKey)
+        }
+        if needsSave {
+            settingsStore.save(settings)
+        }
     }
 
-    func refreshAPIKeyStatuses() {
-        var map: [TranscriptionProvider: Bool] = [:]
-        for provider in TranscriptionProvider.allCases {
-            let key = cachedAPIKey(for: provider)
-            map[provider] = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// Session token of the TalkFlow account (Keychain account `apiKey.talkflowServer`).
+    private func serverToken() -> String {
+        if let cachedServerToken {
+            return cachedServerToken
         }
-        apiKeyConfiguredByProvider = map
+        let token = (try? secretStore.readSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)) ?? ""
+        cachedServerToken = token
+        return token
     }
 
-    func maskedAPIKey(for provider: TranscriptionProvider) -> String {
-        let key = cachedAPIKey(for: provider)
-        guard !key.isEmpty else {
-            return ""
-        }
-        if key.count <= 8 {
-            return String(repeating: "•", count: key.count)
-        }
-        return "\(key.prefix(4))••••\(key.suffix(4))"
-    }
-
-    func saveAPIKey(_ rawKey: String, for provider: TranscriptionProvider) {
-        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            try? secretStore.deleteSecret(for: provider.keychainAccount)
-            cachedAPIKeys[provider] = ""
-        } else {
-            try? secretStore.saveSecret(trimmed, for: provider.keychainAccount)
-            cachedAPIKeys[provider] = trimmed
-        }
-        refreshAPIKeyStatuses()
-        connectionTestState = .idle
+    func refreshLoginState() {
+        isServerLoggedIn = !serverToken().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func testConnection() async {
         connectionTestState = .testing
-        let provider = settings.provider
-        let model = settings.activeModel
-        let key = cachedAPIKey(for: provider)
         do {
             try await client.testConnection(
-                provider: provider,
-                model: model,
-                apiKey: key,
+                provider: .talkflowServer,
+                model: settings.activeModel,
+                apiKey: serverToken(),
                 baseURL: settings.resolvedTalkflowServerBaseURL
             )
             connectionTestState = .success
         } catch {
             connectionTestState = .failure(error.localizedDescription)
         }
-    }
-
-    var isServerLoggedIn: Bool {
-        apiKeyConfiguredByProvider[.talkflowServer] == true
     }
 
     func loginToServer(email: String, password: String) async throws {
@@ -488,7 +484,7 @@ final class MacDictationViewModel {
     }
 
     func logoutFromServer() async {
-        let token = cachedAPIKey(for: .talkflowServer)
+        let token = serverToken()
         if !token.isEmpty {
             try? await client.talkFlowServerAPI.logout(
                 baseURL: settings.resolvedTalkflowServerBaseURL,
@@ -531,12 +527,16 @@ final class MacDictationViewModel {
 
     private func applyServerSession(_ session: ServerSession) throws {
         try secretStore.saveSecret(session.accessToken, for: TranscriptionProvider.talkflowServer.keychainAccount)
-        cachedAPIKeys[.talkflowServer] = session.accessToken
+        cachedServerToken = session.accessToken
         serverUser = session.user
         serverAccountStore.saveUser(session.user)
         applyServerProfileModel(session.profile)
-        refreshAPIKeyStatuses()
+        refreshLoginState()
         connectionTestState = .idle
+        Task {
+            await refreshServerHistory()
+            await refreshServerStats()
+        }
     }
 
     private func applyServerProfileModel(_ profile: ServerUserProfile) {
@@ -550,16 +550,17 @@ final class MacDictationViewModel {
 
     private func clearServerSession() {
         try? secretStore.deleteSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)
-        cachedAPIKeys[.talkflowServer] = ""
+        cachedServerToken = ""
         serverUser = nil
         serverAccountStore.clear()
-        refreshAPIKeyStatuses()
+        statsCacheStore.clear()
+        serverStats = nil
+        refreshLoginState()
         connectionTestState = .idle
     }
 
     private func requireServerToken() throws -> String {
-        let token = cachedAPIKey(for: .talkflowServer)
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = serverToken().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw TranscriptionError.missingAPIKey(.talkflowServer)
         }
@@ -567,7 +568,6 @@ final class MacDictationViewModel {
     }
 
     private func handleServerSessionError(_ error: Error) {
-        guard settings.provider == .talkflowServer else { return }
         if case TranscriptionError.sessionExpired(.talkflowServer) = error {
             clearServerSession()
         }
@@ -620,12 +620,93 @@ final class MacDictationViewModel {
         pb.setString(text, forType: .string)
     }
 
+    func refreshServerHistory() async {
+        guard isServerLoggedIn else { return }
+        let token = serverToken()
+        do {
+            let response = try await client.talkFlowServerAPI.listHistory(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token,
+                limit: 200,
+                offset: 0
+            )
+            let records = response.items.compactMap { ServerHistoryMapper.transcriptionRecord(from: $0) }
+            history = historyStore.mergeWithServer(records)
+        } catch {
+            handleServerSessionError(error)
+        }
+    }
+
     func deleteHistoryRecord(id: UUID) {
-        history = historyStore.delete(id: id)
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        Task { @MainActor in
+            if let token = try? requireServerToken() {
+                try? await client.talkFlowServerAPI.deleteHistoryItem(baseURL: baseURL, token: token, id: id.uuidString)
+            }
+            history = historyStore.delete(id: id)
+        }
     }
 
     func clearHistory() {
-        history = historyStore.clear()
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        Task { @MainActor in
+            if let token = try? requireServerToken() {
+                try? await client.talkFlowServerAPI.clearHistory(baseURL: baseURL, token: token)
+            }
+            history = historyStore.clear()
+        }
+    }
+
+    /// Fetches `/v1/stats` for the current account; keeps the cached response when offline.
+    func refreshServerStats() async {
+        guard isServerLoggedIn else {
+            serverStats = nil
+            statsErrorMessage = nil
+            return
+        }
+        guard !isLoadingStats else { return }
+        isLoadingStats = true
+        defer { isLoadingStats = false }
+        do {
+            let fresh = try await client.talkFlowServerAPI.fetchStats(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: serverToken(),
+                timeZone: .current,
+                days: 30
+            )
+            serverStats = fresh
+            statsCacheStore.save(fresh)
+            statsErrorMessage = nil
+        } catch {
+            handleServerSessionError(error)
+            statsErrorMessage = error.localizedDescription
+        }
+    }
+
+    func listAdminUsers() async throws -> [AdminUserSummary] {
+        try await client.talkFlowServerAPI.listAdminUsers(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: try requireServerToken()
+        )
+    }
+
+    func createAdminUser(email: String, displayName: String) async throws -> AdminCreateUserResponse {
+        try await client.talkFlowServerAPI.createAdminUser(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: try requireServerToken(),
+            email: email,
+            displayName: displayName
+        )
+    }
+
+    func patchAdminUser(id: String, disabled: Bool? = nil, resetPassword: Bool? = nil) async throws -> AdminPatchUserResponse {
+        try await client.talkFlowServerAPI.patchAdminUser(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: try requireServerToken(),
+            userID: id,
+            disabled: disabled,
+            resetPassword: resetPassword
+        )
     }
 
     func retryPendingAudio(_ pending: PendingAudioRecord) async {
@@ -638,14 +719,14 @@ final class MacDictationViewModel {
         retryingPendingID = pending.id
         defer { retryingPendingID = nil }
 
-        let provider = settings.provider
+        let provider = TranscriptionProvider.talkflowServer
         let model = settings.activeModel
         let prompt = pending.style.buildSystemPrompt(
             customDictionary: settings.customDictionary,
             snippets: settings.snippets,
             customInstructions: settings.customInstructions
         )
-        let apiKey = cachedAPIKey(for: provider)
+        let apiKey = serverToken()
 
         do {
             let text = try await client.transcribe(
@@ -657,7 +738,7 @@ final class MacDictationViewModel {
                 systemPrompt: prompt,
                 baseURL: settings.resolvedTalkflowServerBaseURL,
                 style: pending.style,
-                device: "mac",
+                device: "macos",
                 durationSeconds: pending.durationSeconds
             )
             currentText = text
@@ -669,6 +750,7 @@ final class MacDictationViewModel {
                 style: pending.style
             )
             history = historyStore.append(record)
+            Task { await refreshServerHistory() }
             pendingAudios = pendingAudioStore.delete(id: pending.id)
             copyToClipboard(text)
             showToast("Dictée récupérée et copiée", isError: false)

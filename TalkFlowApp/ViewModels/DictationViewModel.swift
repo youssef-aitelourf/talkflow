@@ -62,6 +62,10 @@ final class DictationViewModel {
     var isKeyboardSession: Bool = false
     var showSettingsSheet: Bool = false
     var showHistorySheet: Bool = false
+    var showStatsSheet: Bool = false
+    private(set) var serverStats: ServerStats?
+    private(set) var isLoadingStats: Bool = false
+    private(set) var statsErrorMessage: String?
     var showOnboardingSheet: Bool = false
     var connectionTestState: ConnectionTestState = .idle
     private(set) var setupStatus: SetupStatus = SetupStatus()
@@ -85,6 +89,7 @@ final class DictationViewModel {
     private let settingsStore: TranscriptionSettingsStore
     private let sharedBridge: SharedTranscriptionBridge
     private let keyboardVocabularyStore: KeyboardVocabularyStore
+    private let statsCacheStore: ServerStatsCacheStore
     private var copiedBannerTask: Task<Void, Never>?
 
     init(
@@ -96,8 +101,11 @@ final class DictationViewModel {
         settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
         sharedBridge: SharedTranscriptionBridge = SharedTranscriptionBridge(),
         keyboardVocabularyStore: KeyboardVocabularyStore = KeyboardVocabularyStore(),
-        serverAccountStore: ServerAccountSnapshotStore = ServerAccountSnapshotStore()
+        serverAccountStore: ServerAccountSnapshotStore = ServerAccountSnapshotStore(),
+        statsCacheStore: ServerStatsCacheStore = ServerStatsCacheStore()
     ) {
+        self.statsCacheStore = statsCacheStore
+        self.serverStats = statsCacheStore.load()
         self.audioRecorder = audioRecorder
         self.secretStore = secretStore
         self.serverAccountStore = serverAccountStore
@@ -431,8 +439,30 @@ final class DictationViewModel {
         sharedBridge.isAppGroupAvailable
     }
 
-    var stats: DictationStats {
-        DictationStats(records: history)
+    /// Fetches `/v1/stats` for the current account; keeps the cached response when offline.
+    func refreshServerStats() async {
+        guard isServerLoggedIn, let token = try? requireServerToken() else {
+            serverStats = nil
+            statsErrorMessage = nil
+            return
+        }
+        guard !isLoadingStats else { return }
+        isLoadingStats = true
+        defer { isLoadingStats = false }
+        do {
+            let fresh = try await client.talkFlowServerAPI.fetchStats(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token,
+                timeZone: .current,
+                days: 30
+            )
+            serverStats = fresh
+            statsCacheStore.save(fresh)
+            statsErrorMessage = nil
+        } catch {
+            handleServerSessionError(error)
+            statsErrorMessage = error.localizedDescription
+        }
     }
 
     func addDictionaryWord(_ raw: String) {
@@ -1061,6 +1091,8 @@ final class DictationViewModel {
         try? secretStore.deleteSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)
         serverUser = nil
         serverAccountStore.clear()
+        statsCacheStore.clear()
+        serverStats = nil
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         sharedBridge.clearKeyboardConfig()

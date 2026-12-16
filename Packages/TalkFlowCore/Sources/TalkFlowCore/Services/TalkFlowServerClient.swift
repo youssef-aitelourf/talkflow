@@ -143,7 +143,8 @@ public struct TalkFlowServerClient: Sendable {
         style: DictationStyle,
         systemPrompt: String,
         device: String,
-        durationSeconds: TimeInterval
+        durationSeconds: TimeInterval,
+        app: String? = nil
     ) async throws -> String {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -169,6 +170,9 @@ public struct TalkFlowServerClient: Sendable {
         appendField(name: "system_prompt", value: systemPrompt)
         appendField(name: "device", value: device)
         appendField(name: "duration_seconds", value: String(format: "%.2f", max(0, durationSeconds)))
+        if let app = Self.normalizedAppName(app) {
+            appendField(name: "app", value: app)
+        }
 
         body.append(Data("--\(boundary)\r\n".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"audio\"; filename=\"dictation.wav\"\r\n".utf8))
@@ -209,6 +213,36 @@ public struct TalkFlowServerClient: Sendable {
         } catch {
             throw TranscriptionError.invalidResponse
         }
+    }
+
+    public func fetchStats(
+        baseURL: String,
+        token: String,
+        timeZone: TimeZone = .current,
+        days: Int = 30
+    ) async throws -> ServerStats {
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/stats")
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "tz", value: timeZone.identifier),
+            URLQueryItem(name: "days", value: String(max(1, days))),
+        ]
+        guard let url = components?.url else {
+            throw TranscriptionError.invalidResponse
+        }
+        let data = try await authorizedJSONRequest(url: url, method: "GET", token: token)
+        do {
+            return try JSONDecoder().decode(ServerStats.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    /// Frontmost-app label sent with Mac dictations: trimmed, capped at 128 characters, nil when empty.
+    static func normalizedAppName(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(128))
     }
 
     public func listAdminUsers(baseURL: String, token: String) async throws -> [AdminUserSummary] {

@@ -4,6 +4,7 @@ import TalkFlowCore
 enum MacSidebarTab: String, CaseIterable, Identifiable {
     case home = "Accueil"
     case history = "Historique"
+    case stats = "Stats"
     case dictionary = "Dictionnaire"
     case settings = "Réglages"
 
@@ -13,6 +14,7 @@ enum MacSidebarTab: String, CaseIterable, Identifiable {
         switch self {
         case .home: "waveform"
         case .history: "clock"
+        case .stats: "chart.bar.xaxis"
         case .dictionary: "text.book.closed"
         case .settings: "gearshape"
         }
@@ -37,6 +39,8 @@ struct MainWindowView: View {
                 MacHomeTabView(viewModel: viewModel)
             case .history:
                 MacHistoryTabView(viewModel: viewModel)
+            case .stats:
+                MacStatsTabView(viewModel: viewModel)
             case .dictionary:
                 MacDictionaryTabView(viewModel: viewModel)
             case .settings:
@@ -46,7 +50,17 @@ struct MainWindowView: View {
         .frame(minWidth: 740, minHeight: 520)
         .onAppear {
             viewModel.refreshPermissions()
+            consumeRequestedTab()
         }
+        .onChange(of: viewModel.requestedTab) { _, _ in
+            consumeRequestedTab()
+        }
+    }
+
+    private func consumeRequestedTab() {
+        guard let tab = viewModel.requestedTab else { return }
+        selectedTab = tab
+        viewModel.requestedTab = nil
     }
 }
 
@@ -66,7 +80,6 @@ private struct MacHomeTabView: View {
 
                 shortcutsCard
                 stylePickerCard
-                statsRow
 
                 if !viewModel.currentText.isEmpty {
                     latestTranscriptionCard
@@ -99,15 +112,18 @@ private struct MacHomeTabView: View {
                     .font(.title2.bold())
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(viewModel.hasActiveAPIKey ? Color.green : Color.orange)
+                        .fill(viewModel.isServerLoggedIn ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(
-                        viewModel.hasActiveAPIKey
-                            ? "\(viewModel.settings.provider.displayName) · \(viewModel.settings.activeModel)"
-                            : "Clé API non configurée"
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    if viewModel.isServerLoggedIn {
+                        Text("\(viewModel.serverUser?.email ?? "Compte TalkFlow") · \(viewModel.settings.activeModel)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("Se connecter") {
+                            viewModel.requestedTab = .settings
+                        }
+                        .buttonStyle(.link)
+                    }
                 }
             }
 
@@ -256,27 +272,6 @@ private struct MacHomeTabView: View {
         }
     }
 
-    private var statsRow: some View {
-        HStack(spacing: 14) {
-            statTile(label: "Dictées", value: "\(viewModel.stats.totalDictations)")
-            statTile(label: "Mots", value: "\(viewModel.stats.totalWords)")
-            statTile(label: "Temps gagné", value: "\(viewModel.stats.estimatedSavedMinutes) min")
-        }
-    }
-
-    private func statTile(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.title2.bold())
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.quaternary.opacity(0.35)))
-    }
-
     private var latestTranscriptionCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -315,7 +310,7 @@ private struct MacHistoryTabView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                TextField("Rechercher dans l'historique local…", text: $query)
+                TextField("Rechercher dans l'historique…", text: $query)
                     .textFieldStyle(.roundedBorder)
                 if !viewModel.history.isEmpty {
                     Button {
@@ -417,7 +412,8 @@ private struct MacHistoryTabView: View {
                 }
             }
         }
-        .navigationTitle("Historique local")
+        .navigationTitle("Historique")
+        .task { await viewModel.refreshServerHistory() }
     }
 }
 
@@ -553,16 +549,19 @@ private struct MacDictionaryTabView: View {
 
 private struct MacSettingsTabView: View {
     @Bindable var viewModel: MacDictationViewModel
-    @State private var apiKeyInput = ""
     @State private var launchAtLogin = false
     @State private var serverURLDraft = TranscriptionSettings.defaultTalkflowServerBaseURL
     @State private var serverEmail = ""
     @State private var serverPassword = ""
     @State private var serverBusy = false
     @State private var serverFeedback: String?
+    @State private var showChangePassword = false
+    @State private var showAdminAccounts = false
 
     var body: some View {
         Form {
+            accountSection
+
             Section("Raccourcis clavier (Wispr Flow)") {
                 Picker("Raccourci principal", selection: $viewModel.hotkeyPreset) {
                     ForEach(MacHotkeyPreset.allCases) { preset in
@@ -594,114 +593,9 @@ private struct MacSettingsTabView: View {
                 .padding(.vertical, 4)
             }
 
-            if viewModel.settings.provider == .talkflowServer {
-                Section("Serveur TalkFlow") {
-                    Picker("Fournisseur", selection: $viewModel.settings.provider) {
-                        ForEach(TranscriptionProvider.allCases) { provider in
-                            Text(provider.displayName).tag(provider)
-                        }
-                    }
-
-                    TextField("URL du serveur", text: $serverURLDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { commitServerURL() }
-
-                    if viewModel.isServerLoggedIn, let user = viewModel.serverUser {
-                        LabeledContent("Connecté") {
-                            Text(user.email)
-                                .font(.caption.monospaced())
-                        }
-                        Button("Déconnexion", role: .destructive) {
-                            Task {
-                                serverBusy = true
-                                defer { serverBusy = false }
-                                await viewModel.logoutFromServer()
-                            }
-                        }
-                        .disabled(serverBusy)
-                    } else {
-                        TextField("Email", text: $serverEmail)
-                        SecureField("Mot de passe", text: $serverPassword)
-                        Button("Se connecter") {
-                            Task { await macLogin() }
-                        }
-                        .disabled(serverBusy || serverEmail.isEmpty || serverPassword.isEmpty)
-                    }
-
-                    if let serverFeedback {
-                        Text(serverFeedback)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button("Tester la connexion") {
-                        commitServerURL()
-                        Task { await viewModel.testConnection() }
-                    }
-                    .disabled(!viewModel.hasActiveAPIKey || viewModel.connectionTestState == .testing)
-
-                    switch viewModel.connectionTestState {
-                    case .idle:
-                        EmptyView()
-                    case .testing:
-                        ProgressView().controlSize(.small)
-                    case .success:
-                        Label("Connecté", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    case .failure(let message):
-                        Label(message, systemImage: "xmark.circle.fill")
-                            .foregroundStyle(.red)
-                            .lineLimit(2)
-                    }
-                }
-
+            if viewModel.isServerLoggedIn {
                 Section("Modèle audio") {
                     MacServerCatalogModelPicker(viewModel: viewModel)
-                }
-            } else {
-                Section("Fournisseur IA & Clé API (Keychain macOS)") {
-                    Picker("Fournisseur", selection: $viewModel.settings.provider) {
-                        ForEach(TranscriptionProvider.allCases) { provider in
-                            Text(provider.displayName).tag(provider)
-                        }
-                    }
-
-                    MacLocalDirectModelPicker(viewModel: viewModel)
-
-                    HStack {
-                        SecureField(
-                            viewModel.hasActiveAPIKey
-                                ? "Clé enregistrée (\(viewModel.maskedAPIKey(for: viewModel.settings.provider)))"
-                                : "Colle ta clé API",
-                            text: $apiKeyInput
-                        )
-                        Button("Enregistrer") {
-                            viewModel.saveAPIKey(apiKeyInput, for: viewModel.settings.provider)
-                            apiKeyInput = ""
-                        }
-                        .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    HStack {
-                        Button("Tester la connexion") {
-                            Task { await viewModel.testConnection() }
-                        }
-                        .disabled(!viewModel.hasActiveAPIKey || viewModel.connectionTestState == .testing)
-
-                        switch viewModel.connectionTestState {
-                        case .idle:
-                            EmptyView()
-                        case .testing:
-                            ProgressView().controlSize(.small)
-                        case .success:
-                            Label("Connecté", systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                        case .failure(let message):
-                            Label(message, systemImage: "xmark.circle.fill")
-                                .foregroundStyle(.red)
-                                .lineLimit(2)
-                        }
-                    }
                 }
             }
 
@@ -746,11 +640,94 @@ private struct MacSettingsTabView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showChangePassword) {
+            MacChangePasswordView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $showAdminAccounts) {
+            MacServerAccountsView(viewModel: viewModel)
+        }
         .navigationTitle("Réglages")
         .onAppear {
             launchAtLogin = viewModel.launchAtLoginEnabled
             serverURLDraft = viewModel.settings.resolvedTalkflowServerBaseURL
             viewModel.refreshPermissions()
+        }
+    }
+
+    private var accountSection: some View {
+        Section("Compte TalkFlow") {
+            if viewModel.isServerLoggedIn {
+                if let user = viewModel.serverUser {
+                    LabeledContent("Connecté") {
+                        Text(user.email)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+                HStack {
+                    Button("Changer le mot de passe") {
+                        showChangePassword = true
+                    }
+                    if viewModel.serverUser?.isAdmin == true {
+                        Button("Comptes (admin)") {
+                            showAdminAccounts = true
+                        }
+                    }
+                    Spacer()
+                    Button("Déconnexion", role: .destructive) {
+                        Task {
+                            serverBusy = true
+                            defer { serverBusy = false }
+                            await viewModel.logoutFromServer()
+                        }
+                    }
+                    .disabled(serverBusy)
+                }
+            } else {
+                Text("Connecte-toi avec ton compte TalkFlow pour dicter et synchroniser l'historique.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Email", text: $serverEmail)
+                SecureField("Mot de passe", text: $serverPassword)
+                    .onSubmit { Task { await macLogin() } }
+                Button("Se connecter") {
+                    Task { await macLogin() }
+                }
+                .disabled(serverBusy || serverEmail.isEmpty || serverPassword.isEmpty)
+            }
+
+            DisclosureGroup("Serveur") {
+                TextField("URL du serveur", text: $serverURLDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { commitServerURL() }
+                HStack {
+                    Button("Tester la connexion") {
+                        commitServerURL()
+                        Task { await viewModel.testConnection() }
+                    }
+                    .disabled(!viewModel.isServerLoggedIn || viewModel.connectionTestState == .testing)
+
+                    switch viewModel.connectionTestState {
+                    case .idle:
+                        EmptyView()
+                    case .testing:
+                        ProgressView().controlSize(.small)
+                    case .success:
+                        Label("Connecté", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    case .failure(let message):
+                        Label(message, systemImage: "xmark.circle.fill")
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                    }
+                }
+            }
+
+            if let serverFeedback {
+                Text(serverFeedback)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
