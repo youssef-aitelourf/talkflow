@@ -6,7 +6,7 @@ Dépôt local `whispr-flow`, remote GitHub [`youssef-aitelourf/talkflow`](https:
 
 `main` est en **mode local direct** : les clients Apple appellent Google AI Studio ou OpenRouter eux-mêmes. Les clés API vivent dans le Keychain, jamais dans le dépôt.
 
-L’ancienne API Contabo reste uniquement sur la branche `archive/vps-api-v2`. Ne pas la réactiver sans demande explicite.
+Un mode serveur est en cours (demandé le 2026-12-16) : backend `talkflow-api` (dépôt privé voisin, Docker) sur le VPS Contabo, derrière le Caddy de Pepsi. Conception : [`docs/superpowers/specs/2026-12-16-vps-backend-design.md`](docs/superpowers/specs/2026-12-16-vps-backend-design.md). Le mode local direct reste disponible. La branche `archive/vps-api-v2` sert seulement de référence.
 
 Le comportement courant est dans le code et dans [`README.md`](README.md).
 
@@ -22,6 +22,15 @@ Le comportement courant est dans le code et dans [`README.md`](README.md).
 | `.github/workflows/build-ipa.yml` | Tests core + tests UI simulateur iOS (sur PR) + IPA SideStore sur `main` et tags `v*` | — |
 
 Pipeline audio actuel : WAV 16 kHz mono → garde silence / RMS → `TranscriptionClient` → Gemini `generateContent` en JSON structuré (`thinkingBudget: 0`, `includeThoughts: false`). Au-dessus de 10 Mo, Files API ; plafond 50 Mo. Le fournisseur (Google AI Studio ou OpenRouter) se choisit dans les réglages. Le nettoyage déterministe interdit le tiret cadratin et les doubles espaces. Styles : Naturel, Message, Pro, Brut.
+
+## Agents
+
+| Rôle | Modèles autorisés |
+| :--- | :--- |
+| Orchestrateur (planifie, relit, déploie, merge) | Claude Opus, Grok 4.7, Gemini 4 Neon (Antigravity) |
+| Implémenteur (écrit le code) | Claude Sonnet, Gemini 4 Hydrogen, Composer 2.5 |
+
+L’orchestrateur délègue l’implémentation à ces implémenteurs et ne change pas cette répartition sans demande.
 
 ## Cycle de développement
 
