@@ -27,6 +27,12 @@ public struct TranscriptionClient: Sendable {
 
     public var talkFlowServerAPI: TalkFlowServerClient { serverClient }
 
+    /// Transcription output with the id of the server history row (TalkFlow server only).
+    public struct Output: Equatable, Sendable {
+        public let text: String
+        public let serverRecordID: String?
+    }
+
     public func transcribe(
         audioData: Data,
         audioFormat: String = "wav",
@@ -40,6 +46,34 @@ public struct TranscriptionClient: Sendable {
         durationSeconds: TimeInterval = 0,
         app: String? = nil
     ) async throws -> String {
+        try await transcribeDetailed(
+            audioData: audioData,
+            audioFormat: audioFormat,
+            provider: provider,
+            model: model,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            baseURL: baseURL,
+            style: style,
+            device: device,
+            durationSeconds: durationSeconds,
+            app: app
+        ).text
+    }
+
+    public func transcribeDetailed(
+        audioData: Data,
+        audioFormat: String = "wav",
+        provider: TranscriptionProvider,
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        baseURL: String = TranscriptionSettings.defaultTalkflowServerBaseURL,
+        style: DictationStyle = .natural,
+        device: String = "iphone",
+        durationSeconds: TimeInterval = 0,
+        app: String? = nil
+    ) async throws -> Output {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             throw TranscriptionError.missingAPIKey(provider)
@@ -62,7 +96,7 @@ public struct TranscriptionClient: Sendable {
         let rawText: String
         switch provider {
         case .talkflowServer:
-            let serverText = try await serverClient.transcribe(
+            let serverResult = try await serverClient.transcribe(
                 baseURL: baseURL,
                 token: trimmedKey,
                 audioData: audioData,
@@ -73,11 +107,11 @@ public struct TranscriptionClient: Sendable {
                 durationSeconds: durationSeconds,
                 app: app
             )
-            let cleaned = Self.sanitizeOutput(serverText)
+            let cleaned = Self.sanitizeOutput(serverResult.text)
             guard !cleaned.isEmpty else {
                 throw TranscriptionError.emptyResponse
             }
-            return cleaned
+            return Output(text: cleaned, serverRecordID: serverResult.id)
         case .googleAIStudio:
             rawText = try await sendNativeGeminiGenerateContent(
                 model: resolvedModel,
@@ -119,7 +153,7 @@ public struct TranscriptionClient: Sendable {
         guard !cleaned.isEmpty else {
             throw TranscriptionError.emptyResponse
         }
-        return cleaned
+        return Output(text: cleaned, serverRecordID: nil)
     }
 
     public func testConnection(
@@ -236,6 +270,8 @@ public struct TranscriptionClient: Sendable {
         var result = stripInlineThoughtTags(text)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        // Numeric ranges with an en/em dash ("10–15") become ASCII ranges ("10-15")
+        result = result.replacingOccurrences(of: #"(?<=\d)[ \t]*[–—][ \t]*(?=\d)"#, with: "-", options: .regularExpression)
         // Convert leading em/en-dash bullets to simple ASCII hyphens
         result = result.replacingOccurrences(of: #"(?m)^[ \t]*[—–][ \t]*"#, with: "- ", options: .regularExpression)
         // Strip AI-looking inline em/en-dashes (" — " / "—") into natural commas (avoiding double punctuation)

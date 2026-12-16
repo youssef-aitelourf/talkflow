@@ -153,7 +153,10 @@ final class MacDictationViewModel {
         hotkeyMonitor.start()
         isEventTapActive = hotkeyMonitor.isUsingEventTap
         startPermissionWatcherIfNeeded()
-        Task { await refreshServerHistory() }
+        Task {
+            await refreshServerAccount()
+            await refreshServerHistory()
+        }
     }
 
     func stopServices() {
@@ -358,7 +361,7 @@ final class MacDictationViewModel {
             guard let self else { return }
             let apiKey = self.serverToken()
             do {
-                let text = try await self.client.transcribe(
+                let output = try await self.client.transcribeDetailed(
                     audioData: audio.data,
                     audioFormat: "wav",
                     provider: provider,
@@ -371,13 +374,16 @@ final class MacDictationViewModel {
                     durationSeconds: audio.durationSeconds,
                     app: targetApp
                 )
+                let text = output.text
                 self.currentText = text
                 let record = TranscriptionRecord(
+                    id: output.serverRecordID.map(ServerHistoryMapper.uuid(from:)) ?? UUID(),
                     text: text,
                     durationSeconds: audio.durationSeconds,
                     provider: provider,
                     model: model,
-                    style: style
+                    style: style,
+                    serverID: output.serverRecordID
                 )
                 self.history = self.historyStore.append(record)
                 self.state = .idle
@@ -468,7 +474,24 @@ final class MacDictationViewModel {
             )
             connectionTestState = .success
         } catch {
+            handleServerSessionError(error)
             connectionTestState = .failure(error.localizedDescription)
+        }
+    }
+
+    /// Reloads the account (`/v1/auth/me`) so Settings shows it even without a cached snapshot.
+    func refreshServerAccount() async {
+        guard let token = try? requireServerToken() else { return }
+        do {
+            let me = try await client.talkFlowServerAPI.fetchMe(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token
+            )
+            serverUser = me.user
+            serverAccountStore.saveUser(me.user)
+            applyServerProfileModel(me.profile)
+        } catch {
+            handleServerSessionError(error)
         }
     }
 
@@ -495,30 +518,29 @@ final class MacDictationViewModel {
     }
 
     func changeServerPassword(current: String, new: String) async throws {
-        let token = try requireServerToken()
-        try await client.talkFlowServerAPI.changePassword(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token,
-            currentPassword: current,
-            newPassword: new
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.changePassword(
+                baseURL: baseURL,
+                token: token,
+                currentPassword: current,
+                newPassword: new
+            )
+        }
     }
 
     func fetchServerModelCatalog() async throws -> ServerModelsListResponse {
-        let token = try requireServerToken()
-        return try await client.talkFlowServerAPI.listModels(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        return try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.listModels(baseURL: baseURL, token: token)
+        }
     }
 
     func selectServerTranscriptionModel(id: String) async throws {
-        let token = try requireServerToken()
-        let profile = try await client.talkFlowServerAPI.updateProfileModel(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token,
-            model: id
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        let profile = try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.updateProfileModel(baseURL: baseURL, token: token, model: id)
+        }
         applyServerProfileModel(profile)
         if settings.model(for: .talkflowServer) != id {
             settings.setModel(id, for: .talkflowServer)
@@ -555,8 +577,23 @@ final class MacDictationViewModel {
         serverAccountStore.clear()
         statsCacheStore.clear()
         serverStats = nil
+        statsErrorMessage = nil
+        historyStore.removeAll()
+        history = []
+        currentText = ""
         refreshLoginState()
         connectionTestState = .idle
+    }
+
+    /// Runs an authenticated server call; a 401 clears the session before rethrowing.
+    private func withServerToken<T>(_ operation: (String) async throws -> T) async throws -> T {
+        let token = try requireServerToken()
+        do {
+            return try await operation(token)
+        } catch {
+            handleServerSessionError(error)
+            throw error
+        }
     }
 
     private func requireServerToken() throws -> String {
@@ -638,22 +675,40 @@ final class MacDictationViewModel {
     }
 
     func deleteHistoryRecord(id: UUID) {
+        guard let record = history.first(where: { $0.id == id }) else { return }
+        guard let serverID = record.serverID else {
+            history = historyStore.delete(id: id)
+            return
+        }
         let baseURL = settings.resolvedTalkflowServerBaseURL
         Task { @MainActor in
-            if let token = try? requireServerToken() {
-                try? await client.talkFlowServerAPI.deleteHistoryItem(baseURL: baseURL, token: token, id: id.uuidString)
+            do {
+                try await withServerToken { token in
+                    try await self.client.talkFlowServerAPI.deleteHistoryItem(baseURL: baseURL, token: token, id: serverID)
+                }
+                history = historyStore.delete(id: id)
+            } catch TranscriptionError.serverError(statusCode: 404, _) {
+                history = historyStore.delete(id: id)
+            } catch {
+                showToast("Suppression impossible : \(error.localizedDescription)", isError: true)
             }
-            history = historyStore.delete(id: id)
         }
     }
 
+    /// Deletes the whole history on the server, then locally. Kept rows stay on this Mac only.
     func clearHistory() {
         let baseURL = settings.resolvedTalkflowServerBaseURL
         Task { @MainActor in
-            if let token = try? requireServerToken() {
-                try? await client.talkFlowServerAPI.clearHistory(baseURL: baseURL, token: token)
+            do {
+                if isServerLoggedIn {
+                    try await withServerToken { token in
+                        try await self.client.talkFlowServerAPI.clearHistory(baseURL: baseURL, token: token)
+                    }
+                }
+                history = historyStore.clear()
+            } catch {
+                showToast("Impossible de vider l'historique : \(error.localizedDescription)", isError: true)
             }
-            history = historyStore.clear()
         }
     }
 
@@ -684,29 +739,35 @@ final class MacDictationViewModel {
     }
 
     func listAdminUsers() async throws -> [AdminUserSummary] {
-        try await client.talkFlowServerAPI.listAdminUsers(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: try requireServerToken()
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        return try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.listAdminUsers(baseURL: baseURL, token: token)
+        }
     }
 
     func createAdminUser(email: String, displayName: String) async throws -> AdminCreateUserResponse {
-        try await client.talkFlowServerAPI.createAdminUser(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: try requireServerToken(),
-            email: email,
-            displayName: displayName
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        return try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.createAdminUser(
+                baseURL: baseURL,
+                token: token,
+                email: email,
+                displayName: displayName
+            )
+        }
     }
 
     func patchAdminUser(id: String, disabled: Bool? = nil, resetPassword: Bool? = nil) async throws -> AdminPatchUserResponse {
-        try await client.talkFlowServerAPI.patchAdminUser(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: try requireServerToken(),
-            userID: id,
-            disabled: disabled,
-            resetPassword: resetPassword
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        return try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.patchAdminUser(
+                baseURL: baseURL,
+                token: token,
+                userID: id,
+                disabled: disabled,
+                resetPassword: resetPassword
+            )
+        }
     }
 
     func retryPendingAudio(_ pending: PendingAudioRecord) async {
@@ -729,7 +790,7 @@ final class MacDictationViewModel {
         let apiKey = serverToken()
 
         do {
-            let text = try await client.transcribe(
+            let output = try await client.transcribeDetailed(
                 audioData: audioData,
                 audioFormat: pending.audioFormat,
                 provider: provider,
@@ -741,13 +802,16 @@ final class MacDictationViewModel {
                 device: "macos",
                 durationSeconds: pending.durationSeconds
             )
+            let text = output.text
             currentText = text
             let record = TranscriptionRecord(
+                id: output.serverRecordID.map(ServerHistoryMapper.uuid(from:)) ?? UUID(),
                 text: text,
                 durationSeconds: pending.durationSeconds,
                 provider: provider,
                 model: model,
-                style: pending.style
+                style: pending.style,
+                serverID: output.serverRecordID
             )
             history = historyStore.append(record)
             Task { await refreshServerHistory() }

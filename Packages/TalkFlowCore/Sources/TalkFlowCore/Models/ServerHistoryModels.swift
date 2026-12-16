@@ -106,7 +106,8 @@ public enum ServerHistoryMapper {
             provider: provider,
             model: item.model,
             style: style,
-            isKept: false
+            isKept: false,
+            serverID: item.id.trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 }

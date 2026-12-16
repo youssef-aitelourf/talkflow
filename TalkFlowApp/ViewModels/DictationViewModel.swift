@@ -66,6 +66,8 @@ final class DictationViewModel {
     private(set) var serverStats: ServerStats?
     private(set) var isLoadingStats: Bool = false
     private(set) var statsErrorMessage: String?
+    private(set) var historyErrorMessage: String?
+    private(set) var isRefreshingHistory: Bool = false
     var showOnboardingSheet: Bool = false
     var connectionTestState: ConnectionTestState = .idle
     private(set) var setupStatus: SetupStatus = SetupStatus()
@@ -91,6 +93,8 @@ final class DictationViewModel {
     private let keyboardVocabularyStore: KeyboardVocabularyStore
     private let statsCacheStore: ServerStatsCacheStore
     private var copiedBannerTask: Task<Void, Never>?
+    /// Write-ahead pending file of the last recording, reused by `retryLastAudio()`.
+    private var lastWriteAheadPendingID: UUID?
 
     init(
         audioRecorder: AudioRecorderService = AudioRecorderService(),
@@ -162,6 +166,8 @@ final class DictationViewModel {
 
     func refreshServerHistory() async {
         guard isServerLoggedIn, let token = try? requireServerToken() else { return }
+        isRefreshingHistory = true
+        defer { isRefreshingHistory = false }
         do {
             let response = try await client.talkFlowServerAPI.listHistory(
                 baseURL: settings.resolvedTalkflowServerBaseURL,
@@ -171,8 +177,11 @@ final class DictationViewModel {
             )
             let records = response.items.compactMap { ServerHistoryMapper.transcriptionRecord(from: $0) }
             history = historyStore.mergeWithServer(records)
+            historyErrorMessage = nil
         } catch {
-            // Keep local cache when the network or session fails.
+            // Keep local cache when the network fails; drop everything when the session expired.
+            handleServerSessionError(error)
+            historyErrorMessage = error.localizedDescription
         }
     }
 
@@ -318,13 +327,14 @@ final class DictationViewModel {
             durationSeconds: audio.durationSeconds,
             style: style,
             audioFormat: "wav",
-            lastError: "Transcription interrompue — appuie sur Réessayer",
+            lastError: "Transcription interrompue, appuie sur Réessayer",
             sourceWasKeyboard: true
         )
+        lastWriteAheadPendingID = writeAheadRecord?.id
         pendingAudios = pendingAudioStore.load()
 
         do {
-            let text = try await transcribeWithCurrentSettings(
+            let output = try await transcribeWithCurrentSettings(
                 audioData: audio.data,
                 provider: provider,
                 model: model,
@@ -332,17 +342,20 @@ final class DictationViewModel {
                 apiKey: apiKey,
                 systemPrompt: prompt,
                 durationSeconds: audio.durationSeconds,
-                device: "iphone"
+                device: "keyboard"
             )
+            let text = output.text
             if let savedID = writeAheadRecord?.id {
                 pendingAudios = pendingAudioStore.delete(id: savedID)
             }
+            lastWriteAheadPendingID = nil
             currentText = text
             lastRecordedAudio = nil
             state = .idle
 
-            let record = TranscriptionRecord(
+            let record = Self.makeRecord(
                 text: text,
+                serverRecordID: output.serverRecordID,
                 durationSeconds: audio.durationSeconds,
                 provider: provider,
                 model: model,
@@ -659,12 +672,13 @@ final class DictationViewModel {
     func retryLastAudio() {
         guard state == .idle, let audio = lastRecordedAudio else { return }
         errorMessage = nil
+        let existingPendingID = lastWriteAheadPendingID
         Task {
-            await transcribe(audio: audio)
+            await transcribe(audio: audio, existingPendingID: existingPendingID)
         }
     }
 
-    private func transcribe(audio: RecordedAudio) async {
+    private func transcribe(audio: RecordedAudio, existingPendingID: UUID? = nil) async {
         state = .transcribing
         errorMessage = nil
 
@@ -684,19 +698,27 @@ final class DictationViewModel {
             return
         }
 
-        // Write-ahead save BEFORE API upload so even an app kill or lock mid-inference never loses the audio
-        let writeAheadRecord = pendingAudioStore.save(
-            audioData: audio.data,
-            durationSeconds: audio.durationSeconds,
-            style: style,
-            audioFormat: "wav",
-            lastError: "Transcription interrompue — appuie sur Réessayer",
-            sourceWasKeyboard: fromKeyboard
-        )
+        // Write-ahead save BEFORE API upload so even an app kill or lock mid-inference never loses the audio.
+        // A retry of the last recording reuses its existing pending file instead of writing a second one.
+        let writeAheadRecord: PendingAudioRecord?
+        if let existingPendingID,
+           let existing = pendingAudioStore.load().first(where: { $0.id == existingPendingID }) {
+            writeAheadRecord = existing
+        } else {
+            writeAheadRecord = pendingAudioStore.save(
+                audioData: audio.data,
+                durationSeconds: audio.durationSeconds,
+                style: style,
+                audioFormat: "wav",
+                lastError: "Transcription interrompue, appuie sur Réessayer",
+                sourceWasKeyboard: fromKeyboard
+            )
+        }
+        lastWriteAheadPendingID = writeAheadRecord?.id
         pendingAudios = pendingAudioStore.load()
 
         do {
-            let text = try await transcribeWithCurrentSettings(
+            let output = try await transcribeWithCurrentSettings(
                 audioData: audio.data,
                 provider: provider,
                 model: model,
@@ -706,16 +728,19 @@ final class DictationViewModel {
                 durationSeconds: audio.durationSeconds,
                 device: fromKeyboard ? "keyboard" : "iphone"
             )
+            let text = output.text
 
             if let savedID = writeAheadRecord?.id {
                 pendingAudios = pendingAudioStore.delete(id: savedID)
             }
+            lastWriteAheadPendingID = nil
             currentText = text
             lastRecordedAudio = nil
             state = .idle
 
-            let record = TranscriptionRecord(
+            let record = Self.makeRecord(
                 text: text,
+                serverRecordID: output.serverRecordID,
                 durationSeconds: audio.durationSeconds,
                 provider: provider,
                 model: model,
@@ -800,16 +825,25 @@ final class DictationViewModel {
     }
 
     func deleteHistoryRecord(id: UUID) {
+        guard let record = history.first(where: { $0.id == id }) else { return }
+        guard let serverID = record.serverID else {
+            // Local-only row (never confirmed by the server).
+            history = historyStore.delete(id: id)
+            return
+        }
         let baseURL = settings.resolvedTalkflowServerBaseURL
         Task { @MainActor in
-            if let token = try? requireServerToken() {
-                try? await client.talkFlowServerAPI.deleteHistoryItem(
-                    baseURL: baseURL,
-                    token: token,
-                    id: id.uuidString
-                )
+            do {
+                let token = try requireServerToken()
+                try await client.talkFlowServerAPI.deleteHistoryItem(baseURL: baseURL, token: token, id: serverID)
+                history = historyStore.delete(id: id)
+                historyErrorMessage = nil
+            } catch TranscriptionError.serverError(statusCode: 404, _) {
+                history = historyStore.delete(id: id)
+            } catch {
+                handleServerSessionError(error)
+                historyErrorMessage = "Suppression impossible : \(error.localizedDescription)"
             }
-            history = historyStore.delete(id: id)
         }
     }
 
@@ -833,7 +867,7 @@ final class DictationViewModel {
         let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
 
         do {
-            let text = try await transcribeWithCurrentSettings(
+            let output = try await transcribeWithCurrentSettings(
                 audioData: audioData,
                 provider: provider,
                 model: model,
@@ -843,9 +877,15 @@ final class DictationViewModel {
                 durationSeconds: pending.durationSeconds,
                 device: pending.sourceWasKeyboard ? "keyboard" : "iphone"
             )
+            let text = output.text
             currentText = text
-            let record = TranscriptionRecord(
+            if lastWriteAheadPendingID == pending.id {
+                lastWriteAheadPendingID = nil
+                lastRecordedAudio = nil
+            }
+            let record = Self.makeRecord(
                 text: text,
+                serverRecordID: output.serverRecordID,
                 durationSeconds: pending.durationSeconds,
                 provider: provider,
                 model: model,
@@ -864,6 +904,9 @@ final class DictationViewModel {
 
     func deletePendingAudio(id: UUID) {
         pendingAudios = pendingAudioStore.delete(id: id)
+        if lastWriteAheadPendingID == id {
+            lastWriteAheadPendingID = nil
+        }
     }
 
     func historyJSONExportURL() -> URL? {
@@ -880,13 +923,20 @@ final class DictationViewModel {
         }
     }
 
+    /// Deletes the whole history on the server, then locally. Kept rows stay on this device only.
     func clearHistory() {
         let baseURL = settings.resolvedTalkflowServerBaseURL
         Task { @MainActor in
-            if let token = try? requireServerToken() {
-                try? await client.talkFlowServerAPI.clearHistory(baseURL: baseURL, token: token)
+            do {
+                if let token = try? requireServerToken() {
+                    try await client.talkFlowServerAPI.clearHistory(baseURL: baseURL, token: token)
+                }
+                history = historyStore.clear()
+                historyErrorMessage = nil
+            } catch {
+                handleServerSessionError(error)
+                historyErrorMessage = "Impossible de vider l'historique : \(error.localizedDescription)"
             }
-            history = historyStore.clear()
         }
     }
 
@@ -953,6 +1003,9 @@ final class DictationViewModel {
             connectionTestState = .success
             triggerSuccessHaptic()
         } catch {
+            if overrideKey == nil {
+                handleServerSessionError(error)
+            }
             connectionTestState = .failure(error.localizedDescription)
             triggerErrorHaptic()
         }
@@ -991,13 +1044,15 @@ final class DictationViewModel {
     }
 
     func changeServerPassword(current: String, new: String) async throws {
-        let token = try requireServerToken()
-        try await client.talkFlowServerAPI.changePassword(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token,
-            currentPassword: current,
-            newPassword: new
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.changePassword(
+                baseURL: baseURL,
+                token: token,
+                currentPassword: current,
+                newPassword: new
+            )
+        }
     }
 
     func refreshServerAccount() async {
@@ -1016,20 +1071,17 @@ final class DictationViewModel {
     }
 
     func fetchServerModelCatalog() async throws -> ServerModelsListResponse {
-        let token = try requireServerToken()
-        return try await client.talkFlowServerAPI.listModels(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        return try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.listModels(baseURL: baseURL, token: token)
+        }
     }
 
     func selectServerTranscriptionModel(id: String) async throws {
-        let token = try requireServerToken()
-        let profile = try await client.talkFlowServerAPI.updateProfileModel(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token,
-            model: id
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        let profile = try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.updateProfileModel(baseURL: baseURL, token: token, model: id)
+        }
         applyServerProfileModel(profile)
         if settings.model(for: .talkflowServer) != id {
             settings.setModel(id, for: .talkflowServer)
@@ -1037,32 +1089,46 @@ final class DictationViewModel {
     }
 
     func listAdminUsers() async throws -> [AdminUserSummary] {
-        let token = try requireServerToken()
-        return try await client.talkFlowServerAPI.listAdminUsers(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        return try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.listAdminUsers(baseURL: baseURL, token: token)
+        }
     }
 
     func createAdminUser(email: String, displayName: String) async throws -> AdminCreateUserResponse {
-        let token = try requireServerToken()
-        return try await client.talkFlowServerAPI.createAdminUser(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token,
-            email: email,
-            displayName: displayName
-        )
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        return try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.createAdminUser(
+                baseURL: baseURL,
+                token: token,
+                email: email,
+                displayName: displayName
+            )
+        }
     }
 
     func patchAdminUser(id: String, disabled: Bool? = nil, resetPassword: Bool? = nil) async throws -> AdminPatchUserResponse {
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        return try await withServerToken { token in
+            try await self.client.talkFlowServerAPI.patchAdminUser(
+                baseURL: baseURL,
+                token: token,
+                userID: id,
+                disabled: disabled,
+                resetPassword: resetPassword
+            )
+        }
+    }
+
+    /// Runs an authenticated server call; a 401 clears the session everywhere before rethrowing.
+    private func withServerToken<T>(_ operation: (String) async throws -> T) async throws -> T {
         let token = try requireServerToken()
-        return try await client.talkFlowServerAPI.patchAdminUser(
-            baseURL: settings.resolvedTalkflowServerBaseURL,
-            token: token,
-            userID: id,
-            disabled: disabled,
-            resetPassword: resetPassword
-        )
+        do {
+            return try await operation(token)
+        } catch {
+            handleServerSessionError(error)
+            throw error
+        }
     }
 
     private func applyServerSession(_ session: ServerSession) throws {
@@ -1093,6 +1159,13 @@ final class DictationViewModel {
         serverAccountStore.clear()
         statsCacheStore.clear()
         serverStats = nil
+        statsErrorMessage = nil
+        historyStore.removeAll()
+        history = []
+        historyErrorMessage = nil
+        currentText = ""
+        lastRecordedAudio = nil
+        lastWriteAheadPendingID = nil
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         sharedBridge.clearKeyboardConfig()
@@ -1144,8 +1217,8 @@ final class DictationViewModel {
         systemPrompt: String,
         durationSeconds: TimeInterval,
         device: String
-    ) async throws -> String {
-        try await client.transcribe(
+    ) async throws -> TranscriptionClient.Output {
+        try await client.transcribeDetailed(
             audioData: audioData,
             audioFormat: "wav",
             provider: provider,
@@ -1156,6 +1229,27 @@ final class DictationViewModel {
             style: style,
             device: device,
             durationSeconds: durationSeconds
+        )
+    }
+
+    /// Local copy of a dictation: uses the server history id when the server returned one, so the next sync
+    /// recognises the row instead of duplicating it.
+    private static func makeRecord(
+        text: String,
+        serverRecordID: String?,
+        durationSeconds: TimeInterval,
+        provider: TranscriptionProvider,
+        model: String,
+        style: DictationStyle
+    ) -> TranscriptionRecord {
+        TranscriptionRecord(
+            id: serverRecordID.map(ServerHistoryMapper.uuid(from:)) ?? UUID(),
+            text: text,
+            durationSeconds: durationSeconds,
+            provider: provider,
+            model: model,
+            style: style,
+            serverID: serverRecordID
         )
     }
 

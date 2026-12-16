@@ -43,10 +43,15 @@ public final class TranscriptionHistoryStore {
         return records
     }
 
-    /// Removes every entry the user did not keep.
+    /// Removes every entry the user did not keep. Kept rows become local-only (their server copy is
+    /// deleted by "Vider"), so the next server sync does not drop them.
     @discardableResult
     public func clear() -> [TranscriptionRecord] {
-        let kept = load().filter(\.isKept)
+        let kept = load().filter(\.isKept).map { record -> TranscriptionRecord in
+            var copy = record
+            copy.serverID = nil
+            return copy
+        }
         if kept.isEmpty {
             defaults.removeObject(forKey: storageKey)
         } else {
@@ -64,22 +69,34 @@ public final class TranscriptionHistoryStore {
         return records
     }
 
-    /// Merges server records with the local cache, preserving local `isKept` flags and keeping local-only rows.
+    /// Makes the server the source of truth: the cache becomes the server list. Local rows survive only while
+    /// still pending (no `serverID` and no server row with the same text). `isKept` flags carry over by id
+    /// (and by text for legacy pending rows that the server has since confirmed).
     @discardableResult
     public func mergeWithServer(_ serverRecords: [TranscriptionRecord]) -> [TranscriptionRecord] {
         let local = load()
-        let keptByID = Dictionary(uniqueKeysWithValues: local.map { ($0.id, $0.isKept) })
+        var keptByID: [UUID: Bool] = [:]
+        for record in local where record.isKept {
+            keptByID[record.id] = true
+        }
         let serverIDs = Set(serverRecords.map(\.id))
+        let serverTexts = Set(serverRecords.map { Self.normalizedText($0.text) })
+        var keptTexts: Set<String> = []
+        for record in local where record.isKept && record.serverID == nil {
+            keptTexts.insert(Self.normalizedText(record.text))
+        }
 
         var merged: [TranscriptionRecord] = serverRecords.map { server in
             var record = server
-            if let kept = keptByID[server.id] {
-                record.isKept = kept
+            if keptByID[server.id] == true || keptTexts.contains(Self.normalizedText(server.text)) {
+                record.isKept = true
             }
             return record
         }
 
-        for record in local where !serverIDs.contains(record.id) {
+        for record in local where record.serverID == nil
+            && !serverIDs.contains(record.id)
+            && !serverTexts.contains(Self.normalizedText(record.text)) {
             merged.append(record)
         }
 
@@ -89,6 +106,15 @@ public final class TranscriptionHistoryStore {
         }
         save(merged)
         return merged
+    }
+
+    /// Empties the whole cache, kept rows included (logout / session expiry).
+    public func removeAll() {
+        defaults.removeObject(forKey: storageKey)
+    }
+
+    private static func normalizedText(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static let retentionInterval: TimeInterval = 7 * 24 * 60 * 60

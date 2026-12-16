@@ -16,6 +16,12 @@ struct TalkFlowApp: App {
                     .onReceive(NotificationCenter.default.publisher(for: .talkFlowStartDictationFromIntent)) { _ in
                         viewModel.handleShortcutTrigger()
                     }
+                    .task {
+                        // Restores the account snapshot (and catches an expired session) at launch.
+                        if viewModel.isServerLoggedIn {
+                            await viewModel.refreshServerAccount()
+                        }
+                    }
             }
         }
     }

@@ -103,6 +103,11 @@ public struct AdminCreateUserResponse: Codable, Equatable, Sendable {
 public struct AdminPatchUserResponse: Codable, Equatable, Sendable {
     public let user: AdminUserSummary
     public let temporaryPassword: String?
+
+    enum CodingKeys: String, CodingKey {
+        case user
+        case temporaryPassword = "temporary_password"
+    }
 }
 
 /// Cached display info for Settings (token stays in Keychain).

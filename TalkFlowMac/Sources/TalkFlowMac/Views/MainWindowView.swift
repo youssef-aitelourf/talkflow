@@ -300,6 +300,7 @@ private struct MacHomeTabView: View {
 private struct MacHistoryTabView: View {
     @Bindable var viewModel: MacDictationViewModel
     @State private var query = ""
+    @State private var showClearConfirmation = false
 
     private var filtered: [TranscriptionRecord] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -321,7 +322,18 @@ private struct MacHistoryTabView: View {
                     .buttonStyle(.bordered)
 
                     Button("Tout effacer", role: .destructive) {
-                        viewModel.clearHistory()
+                        showClearConfirmation = true
+                    }
+                    .confirmationDialog(
+                        "Vider l'historique ?",
+                        isPresented: $showClearConfirmation
+                    ) {
+                        Button("Vider", role: .destructive) {
+                            viewModel.clearHistory()
+                        }
+                        Button("Annuler", role: .cancel) {}
+                    } message: {
+                        Text("Toutes les dictées seront aussi supprimées sur le serveur TalkFlow (tous tes appareils). Les dictées gardées restent sur ce Mac.")
                     }
                 }
             }
@@ -651,6 +663,11 @@ private struct MacSettingsTabView: View {
             launchAtLogin = viewModel.launchAtLoginEnabled
             serverURLDraft = viewModel.settings.resolvedTalkflowServerBaseURL
             viewModel.refreshPermissions()
+        }
+        .task {
+            if viewModel.isServerLoggedIn {
+                await viewModel.refreshServerAccount()
+            }
         }
     }
 
