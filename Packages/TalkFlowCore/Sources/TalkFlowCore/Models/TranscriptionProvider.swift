@@ -1,6 +1,7 @@
 import Foundation
 
 public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, Sendable {
+    case talkflowServer
     case googleAIStudio
     case openRouter
 
@@ -8,6 +9,8 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
 
     public var displayName: String {
         switch self {
+        case .talkflowServer:
+            return "Serveur TalkFlow"
         case .googleAIStudio:
             return "Google AI Studio"
         case .openRouter:
@@ -17,6 +20,8 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
 
     public var shortName: String {
         switch self {
+        case .talkflowServer:
+            return "Serveur"
         case .googleAIStudio:
             return "AI Studio"
         case .openRouter:
@@ -24,8 +29,15 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
         }
     }
 
+    /// Whether credentials are a session Bearer token (not a third-party API key).
+    public var usesSessionToken: Bool {
+        self == .talkflowServer
+    }
+
     public var endpointURL: URL {
         switch self {
+        case .talkflowServer:
+            return URL(string: TranscriptionSettings.defaultTalkflowServerBaseURL)!
         case .googleAIStudio:
             return URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")!
         case .openRouter:
@@ -35,6 +47,8 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
 
     public var defaultModel: String {
         switch self {
+        case .talkflowServer:
+            return "gemini-3.8-flash"
         case .googleAIStudio:
             return "gemini-3.8-flash"
         case .openRouter:
@@ -44,6 +58,10 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
 
     public var suggestedModels: [String] {
         switch self {
+        case .talkflowServer:
+            return [
+                "gemini-3.8-flash",
+            ]
         case .googleAIStudio:
             return [
                 "gemini-3.8-flash",
@@ -60,12 +78,15 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
         }
     }
 
+    /// Keychain account for API keys or, for `.talkflowServer`, the session Bearer token.
     public var keychainAccount: String {
         "apiKey.\(rawValue)"
     }
 
     public var apiKeyPlaceholder: String {
         switch self {
+        case .talkflowServer:
+            return "Connexion email / mot de passe"
         case .googleAIStudio:
             return "AIza..."
         case .openRouter:
@@ -75,6 +96,8 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
 
     public var helperDescription: String {
         switch self {
+        case .talkflowServer:
+            return "Backend TalkFlow sur ton VPS : pas de clé Gemini à saisir, session sécurisée par compte."
         case .googleAIStudio:
             return "Compatible avec les crédits API Gemini (Google AI Pro / AI Studio). Recommandé : gemini-3.8-flash (~0,0013 $/paragraphe)."
         case .openRouter:
@@ -84,7 +107,7 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
 
     public var extraHeaders: [String: String] {
         switch self {
-        case .googleAIStudio:
+        case .talkflowServer, .googleAIStudio:
             return [:]
         case .openRouter:
             return [

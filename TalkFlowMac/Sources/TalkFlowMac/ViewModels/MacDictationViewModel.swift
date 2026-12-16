@@ -40,8 +40,10 @@ final class MacDictationViewModel {
     private let historyStore: TranscriptionHistoryStore
     private let pendingAudioStore: PendingAudioStore
     private let settingsStore: TranscriptionSettingsStore
+    private let serverAccountStore: ServerAccountSnapshotStore
 
     private static let hotkeyPresetKey = "talkflow.mac.hotkeyPreset.v1"
+    private static let serverAccountDefaultsKey = "talkflow.mac.serverAccount.user.v1"
     private static let autoStopSilenceKey = "talkflow.mac.autoStopSilence.v1"
 
     var settings: TranscriptionSettings {
@@ -74,6 +76,7 @@ final class MacDictationViewModel {
     private(set) var hudToastMessage: String?
     private(set) var hudToastIsError: Bool = false
     private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
+    private(set) var serverUser: ServerUser?
     private(set) var hasMicrophonePermission: Bool = false
     private(set) var hasAccessibilityPermission: Bool = false
     private(set) var isEventTapActive: Bool = false
@@ -90,9 +93,13 @@ final class MacDictationViewModel {
         client: TranscriptionClient = TranscriptionClient(),
         historyStore: TranscriptionHistoryStore = TranscriptionHistoryStore(),
         pendingAudioStore: PendingAudioStore = PendingAudioStore(),
-        settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore()
+        settingsStore: TranscriptionSettingsStore = TranscriptionSettingsStore(),
+        serverAccountStore: ServerAccountSnapshotStore = ServerAccountSnapshotStore(
+            userKey: MacDictationViewModel.serverAccountDefaultsKey
+        )
     ) {
         self.secretStore = secretStore
+        self.serverAccountStore = serverAccountStore
         self.client = client
         self.historyStore = historyStore
         self.pendingAudioStore = pendingAudioStore
@@ -116,6 +123,7 @@ final class MacDictationViewModel {
 
         // First-launch convenience: bootstrap API key from local .env into macOS Keychain if Keychain is empty
         MacLocalBootstrap.bootstrapAPIKeysFromLocalEnvIfNeeded(secretStore: secretStore)
+        serverUser = serverAccountStore.loadUser()
         refreshAPIKeyStatuses()
         refreshPermissions()
         configureHotkeys()
@@ -348,7 +356,11 @@ final class MacDictationViewModel {
                     provider: provider,
                     model: model,
                     apiKey: apiKey,
-                    systemPrompt: prompt
+                    systemPrompt: prompt,
+                    baseURL: self.settings.resolvedTalkflowServerBaseURL,
+                    style: style,
+                    device: "mac",
+                    durationSeconds: audio.durationSeconds
                 )
                 self.currentText = text
                 let record = TranscriptionRecord(
@@ -369,6 +381,7 @@ final class MacDictationViewModel {
                     self.showToast("Copié — fais ⌘V (active Accessibilité pour coller auto)", isError: false)
                 }
             } catch {
+                self.handleServerSessionError(error)
                 self.pendingAudioStore.save(
                     audioData: audio.data,
                     durationSeconds: audio.durationSeconds,
@@ -447,10 +460,85 @@ final class MacDictationViewModel {
         let model = settings.activeModel
         let key = cachedAPIKey(for: provider)
         do {
-            try await client.testConnection(provider: provider, model: model, apiKey: key)
+            try await client.testConnection(
+                provider: provider,
+                model: model,
+                apiKey: key,
+                baseURL: settings.resolvedTalkflowServerBaseURL
+            )
             connectionTestState = .success
         } catch {
             connectionTestState = .failure(error.localizedDescription)
+        }
+    }
+
+    var isServerLoggedIn: Bool {
+        apiKeyConfiguredByProvider[.talkflowServer] == true
+    }
+
+    func loginToServer(email: String, password: String) async throws {
+        let deviceName = Host.current().localizedName ?? "Mac TalkFlow"
+        let session = try await client.talkFlowServerAPI.login(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            email: email,
+            password: password,
+            deviceName: deviceName
+        )
+        try applyServerSession(session)
+    }
+
+    func logoutFromServer() async {
+        let token = cachedAPIKey(for: .talkflowServer)
+        if !token.isEmpty {
+            try? await client.talkFlowServerAPI.logout(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token
+            )
+        }
+        clearServerSession()
+    }
+
+    func changeServerPassword(current: String, new: String) async throws {
+        let token = try requireServerToken()
+        try await client.talkFlowServerAPI.changePassword(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: token,
+            currentPassword: current,
+            newPassword: new
+        )
+    }
+
+    private func applyServerSession(_ session: ServerSession) throws {
+        try secretStore.saveSecret(session.accessToken, for: TranscriptionProvider.talkflowServer.keychainAccount)
+        cachedAPIKeys[.talkflowServer] = session.accessToken
+        serverUser = session.user
+        serverAccountStore.saveUser(session.user)
+        refreshAPIKeyStatuses()
+        connectionTestState = .idle
+    }
+
+    private func clearServerSession() {
+        try? secretStore.deleteSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)
+        cachedAPIKeys[.talkflowServer] = ""
+        serverUser = nil
+        serverAccountStore.clear()
+        refreshAPIKeyStatuses()
+        connectionTestState = .idle
+    }
+
+    private func requireServerToken() throws -> String {
+        let token = cachedAPIKey(for: .talkflowServer)
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.missingAPIKey(.talkflowServer)
+        }
+        return trimmed
+    }
+
+    private func handleServerSessionError(_ error: Error) {
+        guard settings.provider == .talkflowServer else { return }
+        if case TranscriptionError.sessionExpired(.talkflowServer) = error {
+            clearServerSession()
         }
     }
 
@@ -535,7 +623,11 @@ final class MacDictationViewModel {
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
-                systemPrompt: prompt
+                systemPrompt: prompt,
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                style: pending.style,
+                device: "mac",
+                durationSeconds: pending.durationSeconds
             )
             currentText = text
             let record = TranscriptionRecord(
@@ -550,6 +642,7 @@ final class MacDictationViewModel {
             copyToClipboard(text)
             showToast("Dictée récupérée et copiée", isError: false)
         } catch {
+            handleServerSessionError(error)
             pendingAudios = pendingAudioStore.updateError(id: pending.id, message: error.localizedDescription)
             showToast(error.localizedDescription, isError: true)
         }

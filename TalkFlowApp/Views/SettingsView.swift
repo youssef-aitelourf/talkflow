@@ -7,6 +7,14 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var apiKeyDraft: String = ""
+    @State private var serverURLDraft: String = ""
+    @State private var showServerURLField: Bool = false
+    @State private var serverEmailDraft: String = ""
+    @State private var serverPasswordDraft: String = ""
+    @State private var serverNewPasswordDraft: String = ""
+    @State private var serverConfirmPasswordDraft: String = ""
+    @State private var serverAuthBusy: Bool = false
+    @State private var serverAuthFeedback: String?
     @State private var modelDraft: String = ""
     @State private var newWordDraft: String = ""
     @State private var newSnippetTrigger: String = ""
@@ -20,8 +28,14 @@ struct SettingsView: View {
             Form {
                 keyboardSetupSection
                 providerSection
-                apiKeySection
-                modelSection
+                if viewModel.settings.provider == .talkflowServer {
+                    serverAccountSection
+                } else {
+                    apiKeySection
+                }
+                if viewModel.settings.provider != .talkflowServer {
+                    modelSection
+                }
                 styleSection
                 dictionarySection
                 learnedWordsSection
@@ -183,8 +197,116 @@ struct SettingsView: View {
             Text(viewModel.settings.provider.helperDescription)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+
+            if viewModel.settings.provider == .talkflowServer {
+                DisclosureGroup("Serveur (avancé)", isExpanded: $showServerURLField) {
+                    TextField("URL de base HTTPS", text: $serverURLDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                        .onSubmit { commitServerURL() }
+                    Button("Enregistrer l'URL") {
+                        commitServerURL()
+                    }
+                    .disabled(serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
         } header: {
             Text("Service de transcription")
+        }
+    }
+
+    private var serverAccountSection: some View {
+        Section {
+            if viewModel.isServerLoggedIn, let user = viewModel.serverUser {
+                LabeledContent("Connecté") {
+                    Text(user.email)
+                        .font(.footnote.monospaced())
+                }
+                if !user.displayName.isEmpty {
+                    LabeledContent("Nom") {
+                        Text(user.displayName)
+                    }
+                }
+
+                Button("Déconnexion", role: .destructive) {
+                    Task {
+                        serverAuthBusy = true
+                        defer { serverAuthBusy = false }
+                        await viewModel.logoutFromServer()
+                        serverPasswordDraft = ""
+                        serverAuthFeedback = nil
+                    }
+                }
+                .disabled(serverAuthBusy)
+
+                NavigationLink {
+                    ServerChangePasswordView(viewModel: viewModel)
+                } label: {
+                    Label("Changer le mot de passe", systemImage: "key.horizontal")
+                }
+
+                if user.isAdmin {
+                    NavigationLink {
+                        ServerAccountsView(viewModel: viewModel)
+                    } label: {
+                        Label("Comptes", systemImage: "person.2.fill")
+                    }
+                }
+
+                Button {
+                    commitDrafts()
+                    Task {
+                        serverAuthBusy = true
+                        defer { serverAuthBusy = false }
+                        await viewModel.testActiveConnection()
+                    }
+                } label: {
+                    HStack {
+                        Text("Tester la connexion")
+                        Spacer()
+                        connectionTestBadge
+                    }
+                }
+                .disabled(serverAuthBusy || viewModel.connectionTestState == .testing)
+            } else {
+                TextField("Email", text: $serverEmailDraft)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.emailAddress)
+                    .autocorrectionDisabled()
+                SecureField("Mot de passe", text: $serverPasswordDraft)
+                Button {
+                    Task { await loginToServer() }
+                } label: {
+                    HStack {
+                        if serverAuthBusy {
+                            ProgressView()
+                        }
+                        Text("Se connecter")
+                    }
+                }
+                .disabled(
+                    serverAuthBusy
+                        || serverEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || serverPasswordDraft.isEmpty
+                )
+            }
+
+            if let serverAuthFeedback {
+                Text(serverAuthFeedback)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            if case .failure(let message) = viewModel.connectionTestState {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+        } header: {
+            Text("Serveur TalkFlow")
+        } footer: {
+            Text("Le jeton de session est stocké dans le Keychain et partagé avec le clavier via le pont chiffré.")
         }
     }
 
@@ -497,11 +619,37 @@ struct SettingsView: View {
 
     private func syncDraftsForCurrentProvider() {
         apiKeyDraft = ""
+        serverURLDraft = viewModel.settings.resolvedTalkflowServerBaseURL
+        serverAuthFeedback = nil
         modelDraft = viewModel.settings.activeModel
     }
 
     private func commitDrafts() {
         viewModel.settings.setModel(modelDraft, for: viewModel.settings.provider)
+        commitServerURL()
+    }
+
+    private func commitServerURL() {
+        let trimmed = serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        viewModel.settings.talkflowServerBaseURL = trimmed.isEmpty
+            ? TranscriptionSettings.defaultTalkflowServerBaseURL
+            : trimmed
+    }
+
+    private func loginToServer() async {
+        serverAuthBusy = true
+        serverAuthFeedback = nil
+        defer { serverAuthBusy = false }
+        do {
+            commitServerURL()
+            try await viewModel.loginToServer(email: serverEmailDraft, password: serverPasswordDraft)
+            serverPasswordDraft = ""
+            serverEmailDraft = ""
+            serverAuthFeedback = "Connecté."
+            await viewModel.testActiveConnection()
+        } catch {
+            serverAuthFeedback = error.localizedDescription
+        }
     }
 
     private func addWord() {

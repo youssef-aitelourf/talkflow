@@ -1289,7 +1289,11 @@ final class KeyboardViewController: UIInputViewController {
                     provider: config.provider,
                     model: config.model,
                     apiKey: config.apiKey,
-                    systemPrompt: effectivePrompt
+                    systemPrompt: effectivePrompt,
+                    baseURL: config.resolvedServerBaseURL,
+                    style: style,
+                    device: "keyboard",
+                    durationSeconds: durationSeconds
                 )
 
                 // Transcription succeeded -> remove the write-ahead backup WAV

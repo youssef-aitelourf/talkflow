@@ -6,6 +6,7 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     public let provider: TranscriptionProvider
     public let model: String
     public let apiKey: String
+    public let serverBaseURL: String?
     public let systemPrompt: String
     public let customDictionary: [String]
     public let snippets: [VoiceSnippet]
@@ -16,6 +17,7 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
         provider: TranscriptionProvider,
         model: String,
         apiKey: String,
+        serverBaseURL: String? = nil,
         systemPrompt: String,
         customDictionary: [String] = [],
         snippets: [VoiceSnippet] = [],
@@ -25,6 +27,7 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
         self.provider = provider
         self.model = model
         self.apiKey = apiKey
+        self.serverBaseURL = serverBaseURL
         self.systemPrompt = systemPrompt
         self.customDictionary = customDictionary
         self.snippets = snippets
@@ -33,7 +36,7 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case provider, model, apiKey, systemPrompt, customDictionary, snippets, customInstructions, updatedAt
+        case provider, model, apiKey, serverBaseURL, systemPrompt, customDictionary, snippets, customInstructions, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -41,6 +44,7 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
         self.provider = (try? c.decode(TranscriptionProvider.self, forKey: .provider)) ?? .googleAIStudio
         self.model = try c.decode(String.self, forKey: .model)
         self.apiKey = try c.decode(String.self, forKey: .apiKey)
+        self.serverBaseURL = try c.decodeIfPresent(String.self, forKey: .serverBaseURL)
         self.systemPrompt = try c.decode(String.self, forKey: .systemPrompt)
         self.customDictionary = try c.decodeIfPresent([String].self, forKey: .customDictionary) ?? []
         self.snippets = try c.decodeIfPresent([VoiceSnippet].self, forKey: .snippets) ?? []
@@ -49,7 +53,18 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     }
 
     public var isUsable: Bool {
-        !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let tokenOK = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard tokenOK else { return false }
+        if provider == .talkflowServer {
+            let url = (serverBaseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !url.isEmpty
+        }
+        return true
+    }
+
+    public var resolvedServerBaseURL: String {
+        let trimmed = (serverBaseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? TranscriptionSettings.defaultTalkflowServerBaseURL : trimmed
     }
 
     /// Rebuilds the prompt dynamically when the user switches tone/style right inside the keyboard menu.
