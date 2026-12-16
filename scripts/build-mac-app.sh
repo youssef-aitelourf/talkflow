@@ -17,10 +17,25 @@ for arg in "$@"; do
   esac
 done
 
+PROJECT_YML="$ROOT_DIR/project.yml"
+DEFAULT_VERSION="0.2.0"
+DEFAULT_BUILD="1"
+if [[ -f "$PROJECT_YML" ]]; then
+  PARSED_VERSION="$(awk -F'"' '/MARKETING_VERSION:/ { print $2; exit }' "$PROJECT_YML")"
+  PARSED_BUILD="$(awk -F'"' '/CURRENT_PROJECT_VERSION:/ { print $2; exit }' "$PROJECT_YML")"
+  if [[ -n "$PARSED_VERSION" ]]; then DEFAULT_VERSION="$PARSED_VERSION"; fi
+  if [[ -n "$PARSED_BUILD" ]]; then DEFAULT_BUILD="$PARSED_BUILD"; fi
+fi
+APP_VERSION="${APP_VERSION:-$DEFAULT_VERSION}"
+BUILD_NUMBER="${BUILD_NUMBER:-$DEFAULT_BUILD}"
+
 SWIFT_EXTRA_FLAGS=()
-XCODE_MACOS_PLUGINS="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
-if [[ -d "$XCODE_MACOS_PLUGINS" ]]; then
-  SWIFT_EXTRA_FLAGS+=(-Xswiftc -plugin-path -Xswiftc "$XCODE_MACOS_PLUGINS")
+DEVELOPER_DIR_PATH="$(xcode-select -p 2>/dev/null || true)"
+if [[ -n "$DEVELOPER_DIR_PATH" ]]; then
+  XCODE_MACOS_PLUGINS="$DEVELOPER_DIR_PATH/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+  if [[ -d "$XCODE_MACOS_PLUGINS" ]]; then
+    SWIFT_EXTRA_FLAGS+=(-Xswiftc -plugin-path -Xswiftc "$XCODE_MACOS_PLUGINS")
+  fi
 fi
 
 echo "→ Building TalkFlowMac (release)..."
@@ -52,7 +67,7 @@ if [[ -f "$ICON_SRC" ]] && command -v iconutil >/dev/null 2>&1 && command -v sip
   rm -rf "$ICONSET_DIR"
 fi
 
-cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
+cat > "$CONTENTS_DIR/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -74,9 +89,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.28</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>28</string>
+  <string>${BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -102,7 +117,24 @@ echo "✓ Built $APP_BUNDLE"
 
 if [[ "$INSTALL_TO_APPS" == "true" ]]; then
   echo "→ Installing to /Applications/TalkFlow.app..."
-  pkill -x TalkFlow 2>/dev/null || true
+  if pgrep -x TalkFlow >/dev/null 2>&1; then
+    pkill -x TalkFlow 2>/dev/null || true
+    for _ in $(seq 1 30); do
+      if ! pgrep -x TalkFlow >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+    if pgrep -x TalkFlow >/dev/null 2>&1; then
+      pkill -9 -x TalkFlow 2>/dev/null || true
+      for _ in $(seq 1 10); do
+        if ! pgrep -x TalkFlow >/dev/null 2>&1; then
+          break
+        fi
+        sleep 0.1
+      done
+    fi
+  fi
   rm -rf "/Applications/TalkFlow.app"
   cp -R "$APP_BUNDLE" "/Applications/TalkFlow.app"
   echo "✓ Installed /Applications/TalkFlow.app"

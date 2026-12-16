@@ -103,7 +103,7 @@ private enum NonIsolatedMacAudioTap {
         let holder = ConverterHolder()
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             guard box.isCapturing else { return }
             let bufFormat = buffer.format
             guard bufFormat.sampleRate > 0, bufFormat.channelCount > 0, buffer.frameLength > 0 else {
@@ -116,7 +116,6 @@ private enum NonIsolatedMacAudioTap {
             }
             guard let converter = holder.converter else { return }
 
-            let power = computeNormalizedPower(buffer: buffer)
             let ratio = 16_000.0 / bufFormat.sampleRate
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
             guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
@@ -136,6 +135,7 @@ private enum NonIsolatedMacAudioTap {
             }
 
             if status != .error, outBuffer.frameLength > 0, let int16Ptr = outBuffer.int16ChannelData?[0] {
+                let power = computeNormalizedPower(int16Data: int16Ptr, frameCount: Int(outBuffer.frameLength))
                 let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
                 box.append(
                     pcmBytes: UnsafeRawBufferPointer(start: int16Ptr, count: byteCount),
@@ -146,17 +146,15 @@ private enum NonIsolatedMacAudioTap {
         return true
     }
 
-    private static func computeNormalizedPower(buffer: AVAudioPCMBuffer) -> Float {
-        guard let floatData = buffer.floatChannelData?[0], buffer.frameLength > 0 else {
-            return 0
-        }
-        let count = Int(buffer.frameLength)
+    private static func computeNormalizedPower(int16Data: UnsafePointer<Int16>, frameCount: Int) -> Float {
+        guard frameCount > 0 else { return 0 }
         var sumSq: Float = 0
-        let step = max(1, count / 256)
+        let step = max(1, frameCount / 256)
         var sampled = 0
         var idx = 0
-        while idx < count {
-            let s = floatData[idx]
+        let scale = Float(Int16.max)
+        while idx < frameCount {
+            let s = Float(int16Data[idx]) / scale
             sumSq += s * s
             sampled += 1
             idx += step
@@ -185,9 +183,13 @@ final class MacAudioRecorder {
     private(set) var normalizedPower: Float = 0
     private(set) var recentPowers: [Float] = Array(repeating: 0.08, count: 9)
 
+    private static let stopDrainMilliseconds = 100
+
     private var engine: AVAudioEngine?
     private let captureBox = MacPCMCaptureBox()
     private var meteringTask: Task<Void, Never>?
+    @ObservationIgnored private var configRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var activeAutoStopHandler: (@MainActor (AutoStopReason) -> Void)?
     private var startDate: Date?
     private var speechMonitor: SpeechActivityMonitor?
     private var autoStopOnSilence = false
@@ -201,6 +203,32 @@ final class MacAudioRecorder {
 
     static var authorizationStatus: AVAuthorizationStatus {
         AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+
+    /// Pre-warms `AVAudioEngine` (graph + tap + `prepare()`) without starting hardware capture
+    /// so Push-to-Talk starts immediately without cutting the first syllable or showing the mic dot while idle.
+    func prepareIfAuthorized() {
+        guard Self.authorizationStatus == .authorized, !isRecording, engine == nil else { return }
+        _ = try? buildPreparedEngine()
+    }
+
+    func teardownEngine() {
+        configRecoveryTask?.cancel()
+        configRecoveryTask = nil
+        activeAutoStopHandler = nil
+        teardownEngineOnly()
+    }
+
+    private func teardownEngineOnly() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        engine = nil
     }
 
     func requestPermission() async -> Bool {
@@ -233,31 +261,20 @@ final class MacAudioRecorder {
         autoStopOnSilence: Bool,
         onAutoStop: @escaping @MainActor (AutoStopReason) -> Void
     ) throws {
-        stopEngineIfNeeded()
-
-        let newEngine = AVAudioEngine()
-        let inputNode = newEngine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw MacAudioRecorderError.failedToStart("Aucun micro d'entrée détecté")
-        }
-
-        guard NonIsolatedMacAudioTap.install(on: inputNode, box: captureBox) else {
-            throw MacAudioRecorderError.failedToStart("Format audio non supporté")
-        }
+        configRecoveryTask?.cancel()
+        configRecoveryTask = nil
+        activeAutoStopHandler = onAutoStop
 
         captureBox.beginCapture()
+
         do {
-            newEngine.prepare()
-            try newEngine.start()
+            try startWarmOrFreshEngine()
         } catch {
-            inputNode.removeTap(onBus: 0)
-            newEngine.stop()
             captureBox.cancelCapture()
-            throw MacAudioRecorderError.failedToStart(error.localizedDescription)
+            activeAutoStopHandler = nil
+            throw error
         }
 
-        engine = newEngine
         startDate = Date()
         elapsedSeconds = 0
         normalizedPower = 0
@@ -271,21 +288,30 @@ final class MacAudioRecorder {
         )
         isRecording = true
 
-        observeConfigChanges(for: newEngine, onAutoStop: onAutoStop)
         startMeteringLoop(maxDurationSeconds: maxDurationSeconds, onAutoStop: onAutoStop)
     }
 
-    func stopRecording() throws -> MacRecordedAudio {
+    func stopRecording() async throws -> MacRecordedAudio {
         guard isRecording else {
             throw MacAudioRecorderError.noActiveRecording
         }
-        let duration = max(elapsedSeconds, Date().timeIntervalSince(startDate ?? Date()))
         meteringTask?.cancel()
         meteringTask = nil
         speechMonitor = nil
+        activeAutoStopHandler = nil
 
+        // Drain ~100 ms so CoreAudio's tap delivers the trailing syllable before stopping
+        try? await Task.sleep(for: .milliseconds(Self.stopDrainMilliseconds))
+        guard isRecording else {
+            throw MacAudioRecorderError.noActiveRecording
+        }
+
+        configRecoveryTask?.cancel()
+        configRecoveryTask = nil
+
+        let duration = max(elapsedSeconds, Date().timeIntervalSince(startDate ?? Date()))
         let pcmData = captureBox.finishCapture()
-        stopEngineIfNeeded()
+        stopAndWarmEngine()
         startDate = nil
         isRecording = false
         normalizedPower = 0
@@ -302,11 +328,14 @@ final class MacAudioRecorder {
     }
 
     func cancelRecording() {
+        configRecoveryTask?.cancel()
+        configRecoveryTask = nil
         meteringTask?.cancel()
         meteringTask = nil
         speechMonitor = nil
+        activeAutoStopHandler = nil
         captureBox.cancelCapture()
-        stopEngineIfNeeded()
+        stopAndWarmEngine()
         startDate = nil
         isRecording = false
         elapsedSeconds = 0
@@ -314,22 +343,64 @@ final class MacAudioRecorder {
         recentPowers = Array(repeating: 0.08, count: 9)
     }
 
-    private func stopEngineIfNeeded() {
-        if let configObserver {
-            NotificationCenter.default.removeObserver(configObserver)
-            self.configObserver = nil
+    @discardableResult
+    private func buildPreparedEngine() throws -> AVAudioEngine {
+        teardownEngineOnly()
+
+        let newEngine = AVAudioEngine()
+        let inputNode = newEngine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw MacAudioRecorderError.failedToStart("Aucun micro d'entrée détecté")
         }
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+
+        guard NonIsolatedMacAudioTap.install(on: inputNode, box: captureBox) else {
+            throw MacAudioRecorderError.failedToStart("Format audio non supporté")
         }
-        engine = nil
+
+        newEngine.prepare()
+        engine = newEngine
+        observeConfigChanges(for: newEngine)
+        return newEngine
     }
 
-    private func observeConfigChanges(
-        for targetEngine: AVAudioEngine,
-        onAutoStop: @escaping @MainActor (AutoStopReason) -> Void
-    ) {
+    private func startWarmOrFreshEngine() throws {
+        // Fast path: reuse already prepared engine to eliminate cold-start latency
+        if let warmEngine = engine {
+            let inputFormat = warmEngine.inputNode.outputFormat(forBus: 0)
+            if inputFormat.sampleRate > 0, inputFormat.channelCount > 0 {
+                do {
+                    if !warmEngine.isRunning {
+                        try warmEngine.start()
+                    }
+                    return
+                } catch {
+                    // Fall through to rebuild a fresh engine if hardware changed underneath
+                }
+            }
+        }
+
+        let freshEngine = try buildPreparedEngine()
+        do {
+            try freshEngine.start()
+        } catch {
+            teardownEngineOnly()
+            throw MacAudioRecorderError.failedToStart(error.localizedDescription)
+        }
+    }
+
+    private func stopAndWarmEngine() {
+        guard let engine else { return }
+        engine.stop()
+        // Keep the graph prepared for instant next start without keeping the mic active
+        if engine.inputNode.outputFormat(forBus: 0).sampleRate > 0 {
+            engine.prepare()
+        } else {
+            teardownEngineOnly()
+        }
+    }
+
+    private func observeConfigChanges(for targetEngine: AVAudioEngine) {
         if let configObserver {
             NotificationCenter.default.removeObserver(configObserver)
         }
@@ -337,11 +408,61 @@ final class MacAudioRecorder {
             forName: .AVAudioEngineConfigurationChange,
             object: targetEngine,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isRecording, self.engine?.isRunning != true else { return }
-                onAutoStop(.hardwareConfigChanged)
+        ) { [weak self, weak targetEngine] _ in
+            Task { @MainActor [weak self, weak targetEngine] in
+                guard let self, let targetEngine, self.engine === targetEngine else { return }
+                self.handleConfigurationChange()
             }
+        }
+    }
+
+    private func handleConfigurationChange() {
+        if !isRecording {
+            // Hardware changed while idle (e.g. AirPods connected) — rebuild the warm engine cleanly
+            teardownEngineOnly()
+            prepareIfAuthorized()
+            return
+        }
+
+        // Hardware changed mid-recording (e.g. Bluetooth switch) — restart engine while preserving captured PCM
+        configRecoveryTask?.cancel()
+        configRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.tryRestartEnginePreservingCapture() {
+                return
+            }
+            // Route switches (Bluetooth HFP) can briefly report 0 Hz; retry once after settling
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, self.isRecording else { return }
+            if self.tryRestartEnginePreservingCapture() {
+                return
+            }
+            self.activeAutoStopHandler?(.hardwareConfigChanged)
+        }
+    }
+
+    private func tryRestartEnginePreservingCapture() -> Bool {
+        teardownEngineOnly()
+
+        let newEngine = AVAudioEngine()
+        let inputNode = newEngine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              NonIsolatedMacAudioTap.install(on: inputNode, box: captureBox)
+        else {
+            return false
+        }
+
+        do {
+            newEngine.prepare()
+            try newEngine.start()
+            engine = newEngine
+            observeConfigChanges(for: newEngine)
+            return true
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            newEngine.stop()
+            return false
         }
     }
 

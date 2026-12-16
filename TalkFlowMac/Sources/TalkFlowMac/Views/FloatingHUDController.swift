@@ -94,9 +94,11 @@ private struct FloatingHUDView: View {
             switch viewModel.state {
             case .recording(let handsFree):
                 recordingPill(handsFree: handsFree)
+                    .fixedSize()
             case .transcribing:
                 transcribingPill
-            case .idle:
+                    .fixedSize()
+            case .idle, .starting:
                 if let toast = viewModel.hudToastMessage {
                     toastPill(message: toast, isError: viewModel.hudToastIsError)
                 } else {
@@ -107,15 +109,14 @@ private struct FloatingHUDView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
-            Capsule(style: .continuous)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .fill(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.94)))
                 .overlay(
-                    Capsule(style: .continuous)
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                 )
         )
         .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 6)
-        .fixedSize()
     }
 
     private func recordingPill(handsFree: Bool) -> some View {
@@ -176,6 +177,18 @@ private struct FloatingHUDView: View {
 
     private var transcribingPill: some View {
         HStack(spacing: 10) {
+            Button {
+                viewModel.cancelTranscription()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.12)))
+            }
+            .buttonStyle(.plain)
+            .help("Annuler la transcription (Échap)")
+
             ProgressView()
                 .controlSize(.small)
                 .colorScheme(.dark)
@@ -187,15 +200,19 @@ private struct FloatingHUDView: View {
     }
 
     private func toastPill(message: String, isError: Bool) -> some View {
-        HStack(spacing: 8) {
+        HStack(alignment: isError ? .top : .center, spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(isError ? .orange : .green)
+                .padding(.top, isError ? 1 : 0)
             Text(message)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white)
-                .lineLimit(1)
+                .lineLimit(isError ? 2 : 1)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: !isError, vertical: true)
         }
+        .frame(maxWidth: isError ? 410 : nil, alignment: .leading)
         .padding(.horizontal, 4)
     }
 
