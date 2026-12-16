@@ -64,6 +64,33 @@ public final class TranscriptionHistoryStore {
         return records
     }
 
+    /// Merges server records with the local cache, preserving local `isKept` flags and keeping local-only rows.
+    @discardableResult
+    public func mergeWithServer(_ serverRecords: [TranscriptionRecord]) -> [TranscriptionRecord] {
+        let local = load()
+        let keptByID = Dictionary(uniqueKeysWithValues: local.map { ($0.id, $0.isKept) })
+        let serverIDs = Set(serverRecords.map(\.id))
+
+        var merged: [TranscriptionRecord] = serverRecords.map { server in
+            var record = server
+            if let kept = keptByID[server.id] {
+                record.isKept = kept
+            }
+            return record
+        }
+
+        for record in local where !serverIDs.contains(record.id) {
+            merged.append(record)
+        }
+
+        merged.sort { $0.createdAt > $1.createdAt }
+        if merged.count > maxEntries {
+            merged = Array(merged.prefix(maxEntries))
+        }
+        save(merged)
+        return merged
+    }
+
     public static let retentionInterval: TimeInterval = 7 * 24 * 60 * 60
 
     /// Drops entries older than 7 days, except the ones the user kept.

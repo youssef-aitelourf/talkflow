@@ -1253,6 +1253,19 @@ final class KeyboardViewController: UIInputViewController {
     /// 2. Runs inside `KeyboardDictationSession.shared` (not tied to a single `KeyboardViewController` instance),
     ///    so rotating the iPhone mid-inference seamlessly delivers the result to the newly recreated controller!
     /// 3. Deletes the pending backup on success and persists the transcript atomically to the shared History queue.
+    private static func isTalkFlowLoginRequired(_ error: Error) -> Bool {
+        if case TranscriptionError.sessionExpired(.talkflowServer) = error {
+            return true
+        }
+        if case TranscriptionError.missingAPIKey(.talkflowServer) = error {
+            return true
+        }
+        if case TranscriptionError.invalidAPIKey(.talkflowServer) = error {
+            return true
+        }
+        return false
+    }
+
     @MainActor
     private static func runCrashProofSessionTranscription(
         wavData: Data,
@@ -1340,7 +1353,13 @@ final class KeyboardViewController: UIInputViewController {
                 activeSession.recordingSeconds = 0
                 if let controller = activeSession.activeController {
                     controller.setDictationMode(.idle)
-                    controller.flashStatus("Audio sauvé (Réessayer dans TalkFlow)")
+                    let status: String
+                    if Self.isTalkFlowLoginRequired(error) {
+                        status = "Connecte-toi dans l'app TalkFlow"
+                    } else {
+                        status = "Audio sauvé (Réessayer dans TalkFlow)"
+                    }
+                    controller.flashStatus(status)
                 }
             }
         }

@@ -12,6 +12,10 @@ struct DictationView: View {
 
                 styleSelectorBar
 
+                if !viewModel.isServerLoggedIn {
+                    loginCallToAction
+                }
+
                 if !viewModel.setupStatus.isCoreSetupComplete {
                     incompleteSetupBanner
                 }
@@ -104,7 +108,7 @@ struct DictationView: View {
                     Circle()
                         .fill(viewModel.hasActiveAPIKey ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(viewModel.settings.provider.shortName)
+                    Text("TalkFlow")
                         .font(.caption.weight(.semibold))
                     Text("•")
                         .foregroundStyle(.secondary)
@@ -187,6 +191,29 @@ struct DictationView: View {
         }
         .padding(12)
         .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var loginCallToAction: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "person.crop.circle.badge.plus")
+                .font(.title2)
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Se connecter")
+                    .font(.headline)
+                Text("Un compte TalkFlow est requis pour dicter et synchroniser l'historique.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Ouvrir") {
+                viewModel.showSettingsSheet = true
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(14)
+        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var incompleteSetupBanner: some View {
