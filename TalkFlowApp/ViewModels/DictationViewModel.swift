@@ -37,6 +37,7 @@ final class DictationViewModel {
             }
             if settings.historyAutoDeleteAfterWeek && !oldValue.historyAutoDeleteAfterWeek {
                 history = historyStore.purgeExpired()
+                Task { await refreshServerHistory() }
             }
             if oldValue.backgroundSessionDuration != settings.backgroundSessionDuration {
                 if settings.backgroundSessionDuration.keepsSessionWarm {
@@ -67,6 +68,7 @@ final class DictationViewModel {
     private(set) var isBackgroundSessionActive: Bool = false
 
     private static let onboardingDismissedKey = "talkflow.onboardingDismissed.v1"
+    private static let iosAPIKeysPurgedKey = "talkflow.ios.serverOnlyAPIKeysPurged.v1"
 
     private var flowServer: FlowSessionServer?
     private var idleShutdownTask: Task<Void, Never>?
@@ -105,7 +107,13 @@ final class DictationViewModel {
         self.settingsStore = settingsStore
         self.sharedBridge = sharedBridge
         self.keyboardVocabularyStore = keyboardVocabularyStore
-        self.settings = settingsStore.load()
+        var loadedSettings = settingsStore.load()
+        Self.applyIOSAccountOnlyMode(
+            settings: &loadedSettings,
+            settingsStore: settingsStore,
+            secretStore: secretStore
+        )
+        self.settings = loadedSettings
         self.history = historyStore.load()
         self.pendingAudios = pendingAudioStore.load()
         self.learnedKeyboardWords = keyboardVocabularyStore.allLearnedEntries()
@@ -118,9 +126,18 @@ final class DictationViewModel {
         syncKeyboardHistory()
     }
 
-    /// Imports dictations completed directly in the keyboard extension into TalkFlow's History & Stats
-    /// and refreshes any write-ahead / failed pending audio recordings from the shared App Group container.
+    /// Imports keyboard/App Group cache, then refreshes history from the TalkFlow account when logged in.
     func syncKeyboardHistory() {
+        importLocalKeyboardHistory()
+        Task { await refreshServerHistory() }
+    }
+
+    func refreshAllHistory() async {
+        importLocalKeyboardHistory()
+        await refreshServerHistory()
+    }
+
+    private func importLocalKeyboardHistory() {
         history = settings.historyAutoDeleteAfterWeek ? historyStore.purgeExpired() : historyStore.load()
         let imported = sharedBridge.drainKeyboardHistoryRecords()
         if !imported.isEmpty {
@@ -135,13 +152,29 @@ final class DictationViewModel {
         pendingAudios = pendingAudioStore.load()
     }
 
+    func refreshServerHistory() async {
+        guard isServerLoggedIn, let token = try? requireServerToken() else { return }
+        do {
+            let response = try await client.talkFlowServerAPI.listHistory(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token,
+                limit: 200,
+                offset: 0
+            )
+            let records = response.items.compactMap { ServerHistoryMapper.transcriptionRecord(from: $0) }
+            history = historyStore.mergeWithServer(records)
+        } catch {
+            // Keep local cache when the network or session fails.
+        }
+    }
+
     func currentKeyboardConfig() -> SharedKeyboardTranscriptionConfig? {
-        let provider = settings.provider
+        let provider: TranscriptionProvider = .talkflowServer
         let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
-        let serverURL: String? = provider == .talkflowServer ? settings.resolvedTalkflowServerBaseURL : nil
+        let serverURL = settings.resolvedTalkflowServerBaseURL
         return SharedKeyboardTranscriptionConfig(
             provider: provider,
             model: settings.activeModel,
@@ -214,7 +247,7 @@ final class DictationViewModel {
             return FlowActionResponse(ok: false, error: "Dictée déjà en cours")
         }
         guard hasActiveAPIKey else {
-            return FlowActionResponse(ok: false, error: "Clé API manquante", needsForeground: true)
+            return FlowActionResponse(ok: false, error: "Connecte-toi dans l'app TalkFlow", needsForeground: true)
         }
         guard AVAudioApplication.shared.recordPermission == .granted else {
             return FlowActionResponse(ok: false, error: "Permission micro requise", needsForeground: true)
@@ -659,6 +692,7 @@ final class DictationViewModel {
                 style: style
             )
             history = historyStore.append(record)
+            Task { await refreshServerHistory() }
 
             // Publish to App Group bridge (if available) + always copy to clipboard when from keyboard or autoCopy enabled
             sharedBridge.publish(
@@ -736,7 +770,17 @@ final class DictationViewModel {
     }
 
     func deleteHistoryRecord(id: UUID) {
-        history = historyStore.delete(id: id)
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        Task { @MainActor in
+            if let token = try? requireServerToken() {
+                try? await client.talkFlowServerAPI.deleteHistoryItem(
+                    baseURL: baseURL,
+                    token: token,
+                    id: id.uuidString
+                )
+            }
+            history = historyStore.delete(id: id)
+        }
     }
 
     func retryPendingAudio(_ pending: PendingAudioRecord) async {
@@ -807,7 +851,13 @@ final class DictationViewModel {
     }
 
     func clearHistory() {
-        history = historyStore.clear()
+        let baseURL = settings.resolvedTalkflowServerBaseURL
+        Task { @MainActor in
+            if let token = try? requireServerToken() {
+                try? await client.talkFlowServerAPI.clearHistory(baseURL: baseURL, token: token)
+            }
+            history = historyStore.clear()
+        }
     }
 
     // MARK: - Keychain & Settings
@@ -995,6 +1045,7 @@ final class DictationViewModel {
         syncKeyboardTranscriptionConfig()
         connectionTestState = .idle
         errorMessage = nil
+        Task { await refreshServerHistory() }
     }
 
     private func applyServerProfileModel(_ profile: ServerUserProfile) {
@@ -1026,9 +1077,29 @@ final class DictationViewModel {
     }
 
     private func handleServerSessionError(_ error: Error) {
-        guard settings.provider == .talkflowServer else { return }
         if case TranscriptionError.sessionExpired(.talkflowServer) = error {
             clearServerSession()
+        }
+    }
+
+    private static func applyIOSAccountOnlyMode(
+        settings: inout TranscriptionSettings,
+        settingsStore: TranscriptionSettingsStore,
+        secretStore: any SecretStoring
+    ) {
+        var needsSave = false
+        if settings.provider != .talkflowServer {
+            settings.provider = .talkflowServer
+            needsSave = true
+        }
+        if !UserDefaults.standard.bool(forKey: iosAPIKeysPurgedKey) {
+            for provider in [TranscriptionProvider.googleAIStudio, .openRouter] {
+                try? secretStore.deleteSecret(for: provider.keychainAccount)
+            }
+            UserDefaults.standard.set(true, forKey: iosAPIKeysPurgedKey)
+        }
+        if needsSave {
+            settingsStore.save(settings)
         }
     }
 

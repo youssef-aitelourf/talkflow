@@ -9,7 +9,6 @@ struct OnboardingView: View {
 
     @State private var steps: [OnboardingStep] = []
     @State private var currentIndex: Int = 0
-    @State private var apiKeyDraft: String = ""
     @State private var serverEmailDraft: String = ""
     @State private var serverPasswordDraft: String = ""
     @State private var keyFeedback: String?
@@ -75,7 +74,7 @@ struct OnboardingView: View {
                 active: currentStep == .microphone
             )
             statusPill(
-                label: "Clé API",
+                label: "Compte",
                 done: viewModel.setupStatus.hasAPIKey,
                 active: currentStep == .apiKey
             )
@@ -116,7 +115,7 @@ struct OnboardingView: View {
         case .microphone:
             microphoneStepView
         case .apiKey:
-            apiKeyStepView
+            accountStepView
         case .keyboard:
             keyboardStepView
         case .actionButton:
@@ -171,65 +170,43 @@ struct OnboardingView: View {
         }
     }
 
-    private var apiKeyStepView: some View {
+    private var accountStepView: some View {
         VStack(spacing: 16) {
             stepHero(
-                icon: viewModel.settings.provider == .talkflowServer ? "server.rack" : "key.fill",
+                icon: "person.crop.circle.badge.checkmark",
                 color: .orange,
-                title: viewModel.settings.provider == .talkflowServer ? "Connexion serveur" : "Connecter ta clé API",
-                subtitle: viewModel.settings.provider == .talkflowServer
-                    ? "Connecte-toi avec ton compte TalkFlow hébergé (sans clé Gemini sur l'iPhone)."
-                    : "Ta clé est chiffrée dans le Keychain iOS. Recommandé : Google AI Studio avec gemini-3.8-flash (~0,0013 $/paragraphe)."
+                title: "Compte TalkFlow",
+                subtitle: "Connecte-toi avec ton compte sur le serveur TalkFlow. Aucune clé Gemini ou OpenRouter n'est nécessaire sur l'iPhone."
             )
 
-            Picker("Provider", selection: $viewModel.settings.provider) {
-                ForEach(TranscriptionProvider.allCases) { provider in
-                    Text(provider.displayName).tag(provider)
-                }
-            }
-            .pickerStyle(.segmented)
-
             if viewModel.setupStatus.hasAPIKey {
-                if viewModel.settings.provider == .talkflowServer, let email = viewModel.serverUser?.email {
+                if let email = viewModel.serverUser?.email {
                     doneBadge("Connecté (\(email))")
-                } else if let masked = viewModel.maskedAPIKey(for: viewModel.settings.provider) {
-                    doneBadge("Clé enregistrée (\(masked))")
+                } else {
+                    doneBadge("Session active")
                 }
             }
 
             VStack(spacing: 12) {
-                if viewModel.settings.provider == .talkflowServer {
-                    TextField("Email", text: $serverEmailDraft)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.emailAddress)
-                        .autocorrectionDisabled()
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                    SecureField("Mot de passe", text: $serverPasswordDraft)
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                } else {
-                    SecureField(viewModel.settings.provider.apiKeyPlaceholder, text: $apiKeyDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.body.monospaced())
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                }
+                TextField("Email", text: $serverEmailDraft)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.emailAddress)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                SecureField("Mot de passe", text: $serverPasswordDraft)
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
                 Button {
-                    if viewModel.settings.provider == .talkflowServer {
-                        saveAndTestServerLogin()
-                    } else {
-                        saveAndTestKey()
-                    }
+                    saveAndTestServerLogin()
                 } label: {
                     HStack(spacing: 8) {
                         if isTestingKey {
                             ProgressView()
                                 .tint(.white)
                         }
-                        Text(isTestingKey ? "Vérification en cours…" : (viewModel.settings.provider == .talkflowServer ? "Se connecter" : "Enregistrer et tester"))
+                        Text(isTestingKey ? "Connexion…" : "Se connecter")
                             .font(.headline)
                     }
                     .frame(maxWidth: .infinity)
@@ -319,7 +296,7 @@ struct OnboardingView: View {
                 .foregroundStyle(.green)
             Text("TalkFlow est prêt !")
                 .font(.title2.bold())
-            Text("Microphone, clé API et clavier sont configurés.")
+            Text("Microphone, compte TalkFlow et clavier sont configurés.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Button("Commencer à dicter") {
@@ -418,10 +395,7 @@ struct OnboardingView: View {
     }
 
     private var onboardingCredentialSubmitDisabled: Bool {
-        if viewModel.settings.provider == .talkflowServer {
-            return serverEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || serverPasswordDraft.isEmpty
-        }
-        return apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        serverEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || serverPasswordDraft.isEmpty
     }
 
     private func saveAndTestServerLogin() {
@@ -447,38 +421,6 @@ struct OnboardingView: View {
             } catch {
                 isTestingKey = false
                 keyFeedback = error.localizedDescription
-            }
-        }
-    }
-
-    private func saveAndTestKey() {
-        let draft = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !draft.isEmpty else { return }
-        keyFeedback = nil
-        isTestingKey = true
-
-        do {
-            try viewModel.saveAPIKey(draft, for: viewModel.settings.provider)
-            apiKeyDraft = ""
-        } catch {
-            isTestingKey = false
-            keyFeedback = error.localizedDescription
-            return
-        }
-
-        Task {
-            await viewModel.testActiveConnection()
-            viewModel.refreshSetupStatus()
-            isTestingKey = false
-            switch viewModel.connectionTestState {
-            case .success:
-                keyFeedback = "Connexion réussie !"
-                try? await Task.sleep(for: .milliseconds(650))
-                advanceStep()
-            case .failure(let message):
-                keyFeedback = message
-            case .idle, .testing:
-                break
             }
         }
     }

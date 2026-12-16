@@ -63,7 +63,7 @@ struct HistoryView: View {
                             Section {
                                 Toggle("Supprimer après 7 jours", isOn: $viewModel.settings.historyAutoDeleteAfterWeek)
                             } footer: {
-                                Text("Les dictées gardées (épingle) ne sont jamais supprimées, même avec « Vider ».")
+                                Text("Nettoie uniquement le cache local sur cet iPhone. Les dictées gardées (épingle) ne sont jamais supprimées automatiquement.")
                             }
 
                             Section("Dictées récentes") {
@@ -133,7 +133,7 @@ struct HistoryView: View {
             .navigationTitle("Historique")
             .navigationBarTitleDisplayMode(.inline)
             .refreshable {
-                viewModel.syncKeyboardHistory()
+                await viewModel.refreshAllHistory()
             }
             .onAppear {
                 viewModel.syncKeyboardHistory()

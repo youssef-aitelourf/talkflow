@@ -6,7 +6,6 @@ struct SettingsView: View {
     @Bindable var viewModel: DictationViewModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var apiKeyDraft: String = ""
     @State private var serverURLDraft: String = ""
     @State private var showServerURLField: Bool = false
     @State private var serverEmailDraft: String = ""
@@ -18,22 +17,16 @@ struct SettingsView: View {
     @State private var newWordDraft: String = ""
     @State private var newSnippetTrigger: String = ""
     @State private var newSnippetExpansion: String = ""
-    @State private var keychainFeedback: String?
     @State private var showResetCorrectorAlert: Bool = false
     @State private var correctorResetFeedback: String?
 
     var body: some View {
         NavigationStack {
             Form {
+                serverAccountSection
+                ServerCatalogModelPickerSection(viewModel: viewModel)
+                appGroupDiagnosticSection
                 keyboardSetupSection
-                providerSection
-                if viewModel.settings.provider == .talkflowServer {
-                    serverAccountSection
-                    ServerCatalogModelPickerSection(viewModel: viewModel)
-                } else {
-                    apiKeySection
-                    LocalDirectModelPickerSection(viewModel: viewModel)
-                }
                 styleSection
                 dictionarySection
                 learnedWordsSection
@@ -54,11 +47,6 @@ struct SettingsView: View {
             .onAppear {
                 syncDraftsForCurrentProvider()
                 viewModel.refreshLearnedKeyboardWords()
-            }
-            .onChange(of: viewModel.settings.provider) { _, _ in
-                syncDraftsForCurrentProvider()
-                viewModel.connectionTestState = .idle
-                keychainFeedback = nil
             }
             .alert("Réinitialiser le correcteur ?", isPresented: $showResetCorrectorAlert) {
                 Button("Annuler", role: .cancel) {}
@@ -183,34 +171,15 @@ struct SettingsView: View {
         }
     }
 
-    private var providerSection: some View {
+    private var appGroupDiagnosticSection: some View {
         Section {
-            Picker("Provider", selection: $viewModel.settings.provider) {
-                ForEach(TranscriptionProvider.allCases) { provider in
-                    Text(provider.displayName).tag(provider)
-                }
+            LabeledContent("Partage app ↔ clavier") {
+                Text(viewModel.isAppGroupActive ? "OK" : "Indisponible")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(viewModel.isAppGroupActive ? .green : .orange)
             }
-            .pickerStyle(.segmented)
-
-            Text(viewModel.settings.provider.helperDescription)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-
-            if viewModel.settings.provider == .talkflowServer {
-                DisclosureGroup("Serveur (avancé)", isExpanded: $showServerURLField) {
-                    TextField("URL de base HTTPS", text: $serverURLDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.footnote.monospaced())
-                        .onSubmit { commitServerURL() }
-                    Button("Enregistrer l'URL") {
-                        commitServerURL()
-                    }
-                    .disabled(serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        } header: {
-            Text("Service de transcription")
+        } footer: {
+            Text("Sous SideStore, ce pont peut être indisponible : l'historique et les stats viennent alors uniquement de ton compte TalkFlow.")
         }
     }
 
@@ -301,83 +270,22 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
             }
-        } header: {
-            Text("Serveur TalkFlow")
-        } footer: {
-            Text("Le jeton de session est stocké dans le Keychain et partagé avec le clavier via le pont chiffré.")
-        }
-    }
 
-    private var apiKeySection: some View {
-        Section {
-            if let masked = viewModel.maskedAPIKey(for: viewModel.settings.provider) {
-                HStack {
-                    Label("Clé stockée dans le Keychain", systemImage: "lock.shield.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.green)
-                    Spacer()
-                    Text(masked)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
+            DisclosureGroup("Serveur (avancé)", isExpanded: $showServerURLField) {
+                TextField("URL de base HTTPS", text: $serverURLDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.footnote.monospaced())
+                    .onSubmit { commitServerURL() }
+                Button("Enregistrer l'URL") {
+                    commitServerURL()
                 }
-            } else {
-                Label("Aucune clé enregistrée pour \(viewModel.settings.provider.shortName)", systemImage: "exclamationmark.circle")
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-            }
-
-            SecureField(viewModel.settings.provider.apiKeyPlaceholder, text: $apiKeyDraft)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.body.monospaced())
-
-            HStack {
-                Button("Enregistrer dans le Keychain") {
-                    saveKey()
-                }
-                .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Spacer()
-
-                if viewModel.hasAPIKey(for: viewModel.settings.provider) {
-                    Button("Supprimer", role: .destructive) {
-                        deleteKey()
-                    }
-                }
-            }
-
-            Button {
-                commitDrafts()
-                Task {
-                    await viewModel.testActiveConnection(overrideKey: apiKeyDraft.isEmpty ? nil : apiKeyDraft)
-                }
-            } label: {
-                HStack {
-                    Text("Tester la connexion")
-                    Spacer()
-                    connectionTestBadge
-                }
-            }
-            .disabled(
-                viewModel.connectionTestState == .testing
-                    || (apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !viewModel.hasActiveAPIKey)
-            )
-
-            if let keychainFeedback {
-                Text(keychainFeedback)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            if case .failure(let message) = viewModel.connectionTestState {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
+                .disabled(serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         } header: {
-            Text("Clé API (\(viewModel.settings.provider.displayName))")
+            Text("Compte TalkFlow")
         } footer: {
-            Text("La clé est chiffrée dans le Keychain iOS et n'est jamais enregistrée en clair ni dans le code.")
+            Text("Connexion obligatoire sur iPhone. Le jeton est stocké dans le Keychain et partagé avec le clavier (App Group chiffré, cache clavier ou session locale).")
         }
     }
 
@@ -579,7 +487,6 @@ struct SettingsView: View {
     }
 
     private func syncDraftsForCurrentProvider() {
-        apiKeyDraft = ""
         serverURLDraft = viewModel.settings.resolvedTalkflowServerBaseURL
         serverAuthFeedback = nil
     }
@@ -633,16 +540,6 @@ struct SettingsView: View {
         )
     }
 
-    private func saveKey() {
-        do {
-            try viewModel.saveAPIKey(apiKeyDraft, for: viewModel.settings.provider)
-            apiKeyDraft = ""
-            keychainFeedback = "Clé enregistrée dans le Keychain."
-        } catch {
-            keychainFeedback = error.localizedDescription
-        }
-    }
-
     private static func hapticIntensityLabel(_ intensity: Double) -> String {
         switch intensity {
         case ..<0.52: "Léger"
@@ -652,13 +549,4 @@ struct SettingsView: View {
         }
     }
 
-    private func deleteKey() {
-        do {
-            try viewModel.deleteAPIKey(for: viewModel.settings.provider)
-            apiKeyDraft = ""
-            keychainFeedback = "Clé supprimée du Keychain."
-        } catch {
-            keychainFeedback = error.localizedDescription
-        }
-    }
 }

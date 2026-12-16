@@ -38,6 +38,35 @@ struct TranscriptionHistoryStoreTests {
         #expect(store.load().isEmpty)
     }
 
+    @Test("mergeWithServer keeps local-only rows and isKept flags")
+    func mergeWithServerPreservesLocalMetadata() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = TranscriptionHistoryStore(defaults: defaults)
+        let localOnly = TranscriptionRecord(
+            text: "Local",
+            durationSeconds: 1,
+            provider: .talkflowServer,
+            model: "gemini-3.8-flash",
+            isKept: true
+        )
+        _ = store.append(localOnly)
+
+        let serverID = UUID()
+        let serverRow = TranscriptionRecord(
+            id: serverID,
+            text: "Serveur",
+            durationSeconds: 2,
+            provider: .talkflowServer,
+            model: "gemini-3.8-flash",
+            style: .natural
+        )
+        let merged = store.mergeWithServer([serverRow])
+        #expect(merged.contains(where: { $0.id == localOnly.id && $0.isKept }))
+        #expect(merged.contains(where: { $0.id == serverID }))
+    }
+
     @Test("Settings persist per-provider models, Wispr Flow styles, and custom dictionary")
     func settingsPersistence() {
         let (defaults, suiteName) = makeIsolatedDefaults()

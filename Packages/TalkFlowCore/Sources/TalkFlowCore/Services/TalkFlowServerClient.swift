@@ -248,6 +248,60 @@ public struct TalkFlowServerClient: Sendable {
         }
     }
 
+    public func listHistory(
+        baseURL: String,
+        token: String,
+        limit: Int = 200,
+        offset: Int = 0,
+        query: String? = nil
+    ) async throws -> ServerHistoryListResponse {
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/history")
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        var queryItems = [
+            URLQueryItem(name: "limit", value: String(max(1, limit))),
+            URLQueryItem(name: "offset", value: String(max(0, offset))),
+        ]
+        let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedQuery.isEmpty {
+            queryItems.append(URLQueryItem(name: "q", value: trimmedQuery))
+        }
+        components?.queryItems = queryItems
+        guard let url = components?.url else {
+            throw TranscriptionError.invalidResponse
+        }
+        let data = try await authorizedJSONRequest(url: url, method: "GET", token: token)
+        do {
+            return try JSONDecoder().decode(ServerHistoryListResponse.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func deleteHistoryItem(baseURL: String, token: String, id: String) async throws {
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return }
+        let encoded = trimmedID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmedID
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/history/\(encoded)")
+        _ = try await sendRequest(
+            url: endpoint,
+            method: "DELETE",
+            token: token.trimmingCharacters(in: .whitespacesAndNewlines),
+            bodyData: nil,
+            contentType: nil
+        )
+    }
+
+    public func clearHistory(baseURL: String, token: String) async throws {
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/history")
+        _ = try await sendRequest(
+            url: endpoint,
+            method: "DELETE",
+            token: token.trimmingCharacters(in: .whitespacesAndNewlines),
+            bodyData: nil,
+            contentType: nil
+        )
+    }
+
     public func patchAdminUser(
         baseURL: String,
         token: String,

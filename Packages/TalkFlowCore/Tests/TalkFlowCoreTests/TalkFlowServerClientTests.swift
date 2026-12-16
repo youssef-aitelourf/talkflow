@@ -222,6 +222,43 @@ struct TalkFlowServerClientTests {
         }
     }
 
+    @Test("List history decodes items envelope")
+    func listHistoryDecode() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let rowID = UUID().uuidString
+        let json = """
+        {"items":[{"id":"\(rowID)","text":"Salut","style":"professional","provider":"talkflowServer","model":"gemini-3.8-flash","device":"keyboard","duration_seconds":3.2,"word_count":1,"latency_ms":90,"created_at":"2026-12-16T12:00:00.000001Z"}],"total":1,"limit":200,"offset":0}
+        """
+        ServerMockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/v1/history")
+            #expect(request.url?.query?.contains("limit=200") == true)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(json.utf8))
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        let list = try await client.listHistory(baseURL: base, token: "tok", limit: 200)
+        #expect(list.total == 1)
+        #expect(list.items[0].id == rowID)
+        let record = ServerHistoryMapper.transcriptionRecord(from: list.items[0])
+        #expect(record?.style == .professional)
+    }
+
+    @Test("Delete history item uses DELETE path")
+    func deleteHistoryItemRequest() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let targetID = UUID().uuidString
+        ServerMockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "DELETE")
+            #expect(request.url?.path == "/v1/history/\(targetID)")
+            let response = HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!
+            return (response, Data())
+        }
+        let client = TalkFlowServerClient(session: makeSession())
+        try await client.deleteHistoryItem(baseURL: base, token: "tok", id: targetID)
+    }
+
     @Test("Admin create user decodes temporary password")
     func adminCreateDecode() async throws {
         defer { ServerMockURLProtocol.reset() }
