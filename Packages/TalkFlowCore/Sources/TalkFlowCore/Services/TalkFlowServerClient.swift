@@ -56,6 +56,42 @@ public struct TalkFlowServerClient: Sendable {
         )
     }
 
+    public func listModels(baseURL: String, token: String) async throws -> ServerModelsListResponse {
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/models")
+        let data = try await authorizedJSONRequest(url: endpoint, method: "GET", token: token)
+        do {
+            return try JSONDecoder().decode(ServerModelsListResponse.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func updateProfileModel(
+        baseURL: String,
+        token: String,
+        model: String
+    ) async throws -> ServerUserProfile {
+        struct Body: Encodable {
+            let model: String
+        }
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.serverError(statusCode: 0, message: "Modèle vide.")
+        }
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/profile")
+        let data = try await sendJSON(
+            url: endpoint,
+            method: "PUT",
+            token: token.trimmingCharacters(in: .whitespacesAndNewlines),
+            body: Body(model: trimmed)
+        )
+        do {
+            return try JSONDecoder().decode(ServerUserProfile.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
     public func fetchMe(baseURL: String, token: String) async throws -> ServerMeResponse {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -103,6 +139,7 @@ public struct TalkFlowServerClient: Sendable {
         baseURL: String,
         token: String,
         audioData: Data,
+        model: String,
         style: DictationStyle,
         systemPrompt: String,
         device: String,
@@ -123,7 +160,12 @@ public struct TalkFlowServerClient: Sendable {
             body.append(Data("\(value)\r\n".utf8))
         }
 
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? TranscriptionProvider.talkflowServer.defaultModel
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
         appendField(name: "style", value: style.rawValue)
+        appendField(name: "model", value: resolvedModel)
         appendField(name: "system_prompt", value: systemPrompt)
         appendField(name: "device", value: device)
         appendField(name: "duration_seconds", value: String(format: "%.2f", max(0, durationSeconds)))

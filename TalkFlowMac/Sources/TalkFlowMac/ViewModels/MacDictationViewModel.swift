@@ -508,13 +508,44 @@ final class MacDictationViewModel {
         )
     }
 
+    func fetchServerModelCatalog() async throws -> ServerModelsListResponse {
+        let token = try requireServerToken()
+        return try await client.talkFlowServerAPI.listModels(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: token
+        )
+    }
+
+    func selectServerTranscriptionModel(id: String) async throws {
+        let token = try requireServerToken()
+        let profile = try await client.talkFlowServerAPI.updateProfileModel(
+            baseURL: settings.resolvedTalkflowServerBaseURL,
+            token: token,
+            model: id
+        )
+        applyServerProfileModel(profile)
+        if settings.model(for: .talkflowServer) != id {
+            settings.setModel(id, for: .talkflowServer)
+        }
+    }
+
     private func applyServerSession(_ session: ServerSession) throws {
         try secretStore.saveSecret(session.accessToken, for: TranscriptionProvider.talkflowServer.keychainAccount)
         cachedAPIKeys[.talkflowServer] = session.accessToken
         serverUser = session.user
         serverAccountStore.saveUser(session.user)
+        applyServerProfileModel(session.profile)
         refreshAPIKeyStatuses()
         connectionTestState = .idle
+    }
+
+    private func applyServerProfileModel(_ profile: ServerUserProfile) {
+        guard let model = profile.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !model.isEmpty
+        else {
+            return
+        }
+        settings.setModel(model, for: .talkflowServer)
     }
 
     private func clearServerSession() {

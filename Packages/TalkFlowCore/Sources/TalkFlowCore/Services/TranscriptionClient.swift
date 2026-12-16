@@ -65,6 +65,7 @@ public struct TranscriptionClient: Sendable {
                 baseURL: baseURL,
                 token: trimmedKey,
                 audioData: audioData,
+                model: resolvedModel,
                 style: style,
                 systemPrompt: systemPrompt,
                 device: device,

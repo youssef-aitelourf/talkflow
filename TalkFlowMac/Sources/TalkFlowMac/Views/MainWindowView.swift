@@ -654,6 +654,10 @@ private struct MacSettingsTabView: View {
                             .lineLimit(2)
                     }
                 }
+
+                Section("Modèle audio") {
+                    MacServerCatalogModelPicker(viewModel: viewModel)
+                }
             } else {
                 Section("Fournisseur IA & Clé API (Keychain macOS)") {
                     Picker("Fournisseur", selection: $viewModel.settings.provider) {
@@ -662,13 +666,7 @@ private struct MacSettingsTabView: View {
                         }
                     }
 
-                    TextField(
-                        "Modèle",
-                        text: Binding(
-                            get: { viewModel.settings.activeModel },
-                            set: { viewModel.settings.activeModel = $0 }
-                        )
-                    )
+                    MacLocalDirectModelPicker(viewModel: viewModel)
 
                     HStack {
                         SecureField(
