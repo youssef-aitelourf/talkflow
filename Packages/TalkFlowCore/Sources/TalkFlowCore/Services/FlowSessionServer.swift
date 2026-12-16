@@ -303,7 +303,7 @@ public struct FlowSessionClient: Sendable {
         return decoded
     }
 
-    public func stopAndTranscribe(timeout: TimeInterval = 65.0) async -> FlowActionResponse? {
+    public func stopAndTranscribe(timeout: TimeInterval = 100.0) async -> FlowActionResponse? {
         guard let url = URL(string: "http://127.0.0.1:\(port)/stop") else { return nil }
         let req = authorizedRequest(url: url, method: "POST", timeout: timeout)
         guard let (data, _) = try? await session.data(for: req),

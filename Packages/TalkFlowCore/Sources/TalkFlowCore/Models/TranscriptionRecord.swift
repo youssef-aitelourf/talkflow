@@ -10,6 +10,8 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
     public let style: DictationStyle?
     /// Kept by the user: never removed by the 7-day auto-delete or by "Vider".
     public var isKept: Bool
+    /// Raw id of the matching row on the TalkFlow server (`/v1/history/{id}`), nil while not confirmed by the server.
+    public var serverID: String?
 
     public init(
         id: UUID = UUID(),
@@ -19,7 +21,8 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         provider: TranscriptionProvider,
         model: String,
         style: DictationStyle? = nil,
-        isKept: Bool = false
+        isKept: Bool = false,
+        serverID: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -29,6 +32,7 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         self.model = model
         self.style = style
         self.isKept = isKept
+        self.serverID = serverID
     }
 
     public init(from decoder: Decoder) throws {
@@ -41,6 +45,7 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         self.model = try c.decode(String.self, forKey: .model)
         self.style = try c.decodeIfPresent(DictationStyle.self, forKey: .style)
         self.isKept = try c.decodeIfPresent(Bool.self, forKey: .isKept) ?? false
+        self.serverID = try c.decodeIfPresent(String.self, forKey: .serverID)
     }
 
     public var wordCount: Int {

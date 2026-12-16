@@ -13,6 +13,7 @@ enum AudioRecorderError: Error, LocalizedError {
     case failedToStartRecording(String)
     case noActiveRecording
     case failedToReadRecording
+    case noSpeechDetected
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ enum AudioRecorderError: Error, LocalizedError {
             return "Aucun enregistrement en cours."
         case .failedToReadRecording:
             return "Impossible de lire le fichier audio enregistré."
+        case .noSpeechDetected:
+            return "Aucune voix détectée."
         }
     }
 }
@@ -187,6 +190,8 @@ final class AudioRecorderService: NSObject {
         case maxDurationReached
         case silenceAfterSpeech
         case initialSilence
+        /// Phone call / Siri interruption, or the input device went away (AirPods removed).
+        case audioInterrupted
     }
 
     static let warmSessionOptions: AVAudioSession.CategoryOptions = [
@@ -197,9 +202,12 @@ final class AudioRecorderService: NSObject {
 
     /// One-shot recording options (without `.mixWithOthers`) so iOS formally pauses AirPods/Spotify/Apple Music
     /// and resumes playback cleanly via `.notifyOthersOnDeactivation` as soon as dictation stops.
+    /// `.allowBluetoothHFP` lets AirPods / Bluetooth headsets act as the microphone. It is not in the warm
+    /// options: a permanently running HFP input would drop music to call quality while the session stays warm.
     static let oneShotSessionOptions: AVAudioSession.CategoryOptions = [
         .defaultToSpeaker,
         .allowBluetoothA2DP,
+        .allowBluetoothHFP,
     ]
 
     private(set) var isRecording = false
@@ -213,11 +221,53 @@ final class AudioRecorderService: NSObject {
     private var startDate: Date?
     private var speechMonitor: SpeechActivityMonitor?
     nonisolated(unsafe) private var configObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var sessionObservers: [NSObjectProtocol] = []
+    private var activeAutoStopHandler: (@MainActor (AutoStopReason) -> Void)?
 
     deinit {
         if let configObserver {
             NotificationCenter.default.removeObserver(configObserver)
         }
+        for observer in sessionObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Stops the current recording cleanly when a call / Siri interrupts the session or when the input route
+    /// disappears (headset unplugged, AirPods removed). The captured audio goes through the normal stop path.
+    private func installSessionObserversIfNeeded() {
+        guard sessionObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        sessionObservers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] note in
+            let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard rawType == AVAudioSession.InterruptionType.began.rawValue else { return }
+            Task { @MainActor [weak self] in
+                self?.isEngineWarm = false
+                self?.fireInterruption()
+            }
+        })
+        sessionObservers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] note in
+            let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard rawReason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            Task { @MainActor [weak self] in
+                self?.fireInterruption()
+            }
+        })
+    }
+
+    private func fireInterruption() {
+        guard isRecording, let handler = activeAutoStopHandler else { return }
+        activeAutoStopHandler = nil
+        handler(.audioInterrupted)
     }
 
     func requestPermission() async -> Bool {
@@ -327,6 +377,8 @@ final class AudioRecorderService: NSObject {
             initialSilenceTimeout: 5.5
         )
         isRecording = true
+        activeAutoStopHandler = onAutoStop
+        installSessionObserversIfNeeded()
 
         startMeteringLoop(maxDurationSeconds: maxDurationSeconds, onAutoStop: onAutoStop)
     }
@@ -344,13 +396,17 @@ final class AudioRecorderService: NSObject {
         startDate = nil
         isRecording = false
         normalizedPower = 0
+        activeAutoStopHandler = nil
 
         if !keepEngineWarm {
             shutdownBackgroundEngine()
         }
 
-        guard !pcmData.isEmpty, SpeechActivityMonitor.containsSpeech(inPCM16: pcmData) else {
+        guard !pcmData.isEmpty else {
             throw AudioRecorderError.failedToReadRecording
+        }
+        guard SpeechActivityMonitor.containsSpeech(inPCM16: pcmData) else {
+            throw AudioRecorderError.noSpeechDetected
         }
 
         let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcmData, sampleRate: 16_000)
@@ -364,6 +420,7 @@ final class AudioRecorderService: NSObject {
         captureBox.cancelCapture()
         startDate = nil
         isRecording = false
+        activeAutoStopHandler = nil
         elapsedSeconds = 0
         normalizedPower = 0
 

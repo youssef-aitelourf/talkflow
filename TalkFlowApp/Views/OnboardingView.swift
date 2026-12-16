@@ -176,7 +176,7 @@ struct OnboardingView: View {
                 icon: "person.crop.circle.badge.checkmark",
                 color: .orange,
                 title: "Compte TalkFlow",
-                subtitle: "Connecte-toi avec ton compte sur le serveur TalkFlow. Aucune clé Gemini ou OpenRouter n'est nécessaire sur l'iPhone."
+                subtitle: "Connecte-toi avec ton compte TalkFlow. Rien d'autre à configurer sur l'iPhone."
             )
 
             if viewModel.setupStatus.hasAPIKey {
@@ -189,12 +189,19 @@ struct OnboardingView: View {
 
             VStack(spacing: 12) {
                 TextField("Email", text: $serverEmailDraft)
+                    .textContentType(.username)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.emailAddress)
                     .autocorrectionDisabled()
+                    .submitLabel(.next)
                     .padding(12)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                 SecureField("Mot de passe", text: $serverPasswordDraft)
+                    .textContentType(.password)
+                    .submitLabel(.go)
+                    .onSubmit {
+                        if !isTestingKey && !onboardingCredentialSubmitDisabled { saveAndTestServerLogin() }
+                    }
                     .padding(12)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
@@ -405,19 +412,12 @@ struct OnboardingView: View {
             do {
                 try await viewModel.loginToServer(email: serverEmailDraft, password: serverPasswordDraft)
                 serverPasswordDraft = ""
-                await viewModel.testActiveConnection()
                 viewModel.refreshSetupStatus()
                 isTestingKey = false
-                switch viewModel.connectionTestState {
-                case .success:
-                    keyFeedback = "Connexion réussie !"
-                    try? await Task.sleep(for: .milliseconds(650))
-                    advanceStep()
-                case .failure(let message):
-                    keyFeedback = message
-                case .idle, .testing:
-                    break
-                }
+                // A successful login already proves the session works: no extra round-trip.
+                keyFeedback = "Connexion réussie !"
+                try? await Task.sleep(for: .milliseconds(650))
+                advanceStep()
             } catch {
                 isTestingKey = false
                 keyFeedback = error.localizedDescription

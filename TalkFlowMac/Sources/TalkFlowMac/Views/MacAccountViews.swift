@@ -70,6 +70,8 @@ struct MacServerAccountsView: View {
     @State private var newDisplayName = ""
     @State private var revealedPassword: String?
     @State private var revealedPasswordLabel: String?
+    @State private var pendingDisableToggle: AdminUserSummary?
+    @State private var pendingPasswordReset: AdminUserSummary?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -94,8 +96,14 @@ struct MacServerAccountsView: View {
                             .font(.body.monospaced())
                             .textSelection(.enabled)
                         Button("Copier le mot de passe") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(revealedPassword, forType: .string)
+                            // Concealed + transient: clipboard managers must neither show nor keep it.
+                            let pasteboard = NSPasteboard.general
+                            pasteboard.clearContents()
+                            let item = NSPasteboardItem()
+                            item.setString(revealedPassword, forType: .string)
+                            item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+                            item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+                            pasteboard.writeObjects([item])
                         }
                         Text("Ce mot de passe n'est affiché qu'une seule fois.")
                             .font(.caption)
@@ -145,11 +153,11 @@ struct MacServerAccountsView: View {
                                     .foregroundStyle(.secondary)
                                 HStack {
                                     Button(user.disabled ? "Réactiver" : "Désactiver") {
-                                        Task { await toggleDisabled(user) }
+                                        pendingDisableToggle = user
                                     }
                                     .disabled(isLoading || user.isAdmin)
                                     Button("Réinitialiser le mot de passe") {
-                                        Task { await resetPassword(user) }
+                                        pendingPasswordReset = user
                                     }
                                     .disabled(isLoading)
                                 }
@@ -172,6 +180,36 @@ struct MacServerAccountsView: View {
         }
         .frame(width: 520, height: 560)
         .task { await loadUsers() }
+        .confirmationDialog(
+            pendingDisableToggle.map { $0.disabled ? "Réactiver \($0.email) ?" : "Désactiver \($0.email) ?" } ?? "",
+            isPresented: Binding(
+                get: { pendingDisableToggle != nil },
+                set: { if !$0 { pendingDisableToggle = nil } }
+            ),
+            presenting: pendingDisableToggle
+        ) { user in
+            Button(user.disabled ? "Réactiver" : "Désactiver", role: user.disabled ? nil : .destructive) {
+                Task { await toggleDisabled(user) }
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: { user in
+            Text(user.disabled ? "Le compte pourra de nouveau se connecter." : "Ses sessions seront coupées et il ne pourra plus se connecter.")
+        }
+        .confirmationDialog(
+            pendingPasswordReset.map { "Réinitialiser le mot de passe de \($0.email) ?" } ?? "",
+            isPresented: Binding(
+                get: { pendingPasswordReset != nil },
+                set: { if !$0 { pendingPasswordReset = nil } }
+            ),
+            presenting: pendingPasswordReset
+        ) { user in
+            Button("Réinitialiser", role: .destructive) {
+                Task { await resetPassword(user) }
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: { _ in
+            Text("L'ancien mot de passe ne fonctionnera plus. Un mot de passe temporaire sera affiché une seule fois.")
+        }
     }
 
     private func loadUsers() async {

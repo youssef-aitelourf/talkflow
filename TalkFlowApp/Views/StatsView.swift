@@ -39,11 +39,22 @@ struct StatsView: View {
                         description: Text("Les statistiques viennent de ton compte TalkFlow.")
                     )
                 } else {
-                    ContentUnavailableView(
-                        "Statistiques indisponibles",
-                        systemImage: "chart.bar",
-                        description: Text(viewModel.statsErrorMessage ?? "Tire vers le bas pour réessayer.")
-                    )
+                    // ScrollView so pull-to-refresh also works on the error state.
+                    ScrollView {
+                        ContentUnavailableView {
+                            Label("Statistiques indisponibles", systemImage: "chart.bar")
+                        } description: {
+                            Text(viewModel.statsErrorMessage ?? "Tire vers le bas pour réessayer.")
+                        } actions: {
+                            Button("Réessayer") {
+                                Task { await viewModel.refreshServerStats() }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(viewModel.isLoadingStats)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 60)
+                    }
                 }
             }
             .navigationTitle("Stats")

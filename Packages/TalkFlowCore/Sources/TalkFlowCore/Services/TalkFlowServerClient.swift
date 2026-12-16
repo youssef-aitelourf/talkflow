@@ -1,5 +1,17 @@
 import Foundation
 
+/// Result of `POST /v1/transcribe`: the text and the id of the history row the server created.
+public struct ServerTranscriptionResult: Equatable, Sendable {
+    public let text: String
+    /// Raw server id (lowercase UUID string) of the created history record, when the server returns it.
+    public let id: String?
+
+    public init(text: String, id: String?) {
+        self.text = text
+        self.id = id
+    }
+}
+
 public struct TalkFlowServerClient: Sendable {
     public static let defaultTimeoutSeconds: TimeInterval = 90
 
@@ -145,7 +157,7 @@ public struct TalkFlowServerClient: Sendable {
         device: String,
         durationSeconds: TimeInterval,
         app: String? = nil
-    ) async throws -> String {
+    ) async throws -> ServerTranscriptionResult {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw TranscriptionError.missingAPIKey(.talkflowServer)
@@ -201,15 +213,23 @@ public struct TalkFlowServerClient: Sendable {
             throw TranscriptionError.invalidResponse
         }
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw mapServerHTTPError(statusCode: httpResponse.statusCode, data: data)
+            if httpResponse.statusCode == 413 {
+                throw TranscriptionError.audioTooLarge(
+                    sizeMB: Double(audioData.count) / (1024.0 * 1024.0),
+                    maxMB: TranscriptionClient.defaultMaxAudioBytes / (1024 * 1024)
+                )
+            }
+            throw Self.mapServerHTTPError(statusCode: httpResponse.statusCode, data: data, path: endpoint.path)
         }
 
         struct Response: Decodable {
             let text: String
+            let id: String?
         }
         do {
             let decoded = try JSONDecoder().decode(Response.self, from: data)
-            return decoded.text
+            let id = decoded.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ServerTranscriptionResult(text: decoded.text, id: (id?.isEmpty ?? true) ? nil : id)
         } catch {
             throw TranscriptionError.invalidResponse
         }
@@ -347,7 +367,11 @@ public struct TalkFlowServerClient: Sendable {
             let disabled: Bool?
             let reset_password: Bool?
         }
-        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/admin/users/\(userID)")
+        let trimmedUserID = userID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        let encodedUserID = trimmedUserID.addingPercentEncoding(withAllowedCharacters: allowed) ?? trimmedUserID
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/admin/users/\(encodedUserID)")
         let data = try await sendJSON(
             url: endpoint,
             method: "PATCH",
@@ -439,7 +463,7 @@ public struct TalkFlowServerClient: Sendable {
             throw TranscriptionError.invalidResponse
         }
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw mapServerHTTPError(statusCode: httpResponse.statusCode, data: data)
+            throw Self.mapServerHTTPError(statusCode: httpResponse.statusCode, data: data, path: url.path)
         }
         return data
     }
@@ -455,11 +479,16 @@ public struct TalkFlowServerClient: Sendable {
         }
     }
 
-    private func mapServerHTTPError(statusCode: Int, data: Data) -> TranscriptionError {
+    static func mapServerHTTPError(statusCode: Int, data: Data, path: String) -> TranscriptionError {
         let message = Self.extractAPIErrorMessage(from: data)
         switch statusCode {
         case 401:
+            if path.hasSuffix("/v1/auth/login") {
+                return .invalidCredentials
+            }
             return .sessionExpired(.talkflowServer)
+        case 413:
+            return .audioTooLarge(sizeMB: 0, maxMB: TranscriptionClient.defaultMaxAudioBytes / (1024 * 1024))
         case 429:
             if !message.isEmpty {
                 return .serverError(statusCode: statusCode, message: message)
@@ -481,6 +510,20 @@ public struct TalkFlowServerClient: Sendable {
            !detail.isEmpty {
             return detail
         }
+        if let validation = try? JSONDecoder().decode(FastAPIValidationEnvelope.self, from: data) {
+            let messages = validation.detail.compactMap { item -> String? in
+                let msg = item.msg?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !msg.isEmpty else { return nil }
+                let field = (item.loc ?? []).compactMap(\.label).filter { $0 != "body" && $0 != "query" && $0 != "path" }.last
+                if let field, !field.isEmpty {
+                    return "\(field) : \(msg)"
+                }
+                return msg
+            }
+            if !messages.isEmpty {
+                return messages.joined(separator: " ; ")
+            }
+        }
         if let envelope = try? JSONDecoder().decode(OpenAIErrorEnvelope.self, from: data),
            let message = envelope.error?.message,
            !message.isEmpty {
@@ -496,6 +539,35 @@ public struct TalkFlowServerClient: Sendable {
 
 private struct FastAPIErrorEnvelope: Decodable {
     let detail: String?
+}
+
+/// FastAPI 422 body: `{"detail": [{"loc": ["body", "email"], "msg": "...", "type": "..."}]}`.
+private struct FastAPIValidationEnvelope: Decodable {
+    struct Item: Decodable {
+        let loc: [LocElement]?
+        let msg: String?
+    }
+
+    enum LocElement: Decodable {
+        case string(String)
+        case int(Int)
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            if let s = try? c.decode(String.self) {
+                self = .string(s)
+            } else {
+                self = .int(try c.decode(Int.self))
+            }
+        }
+
+        var label: String? {
+            if case .string(let s) = self { return s }
+            return nil
+        }
+    }
+
+    let detail: [Item]
 }
 
 private struct OpenAIErrorEnvelope: Decodable {

@@ -16,8 +16,12 @@ final class GlobalHotkeyMonitor {
     var onPromoteToHandsFree: (() -> Void)?
     var onStopAndTranscribe: (() -> Void)?
     var onCancelRecording: (() -> Void)?
+    /// Called when Escape is pressed while the hotkey state machine is idle (e.g. to cancel an in-flight transcription).
+    /// Return `true` to consume the Escape key event.
+    var onEscapeWhileIdle: (() -> Bool)?
 
     private(set) var isUsingEventTap = false
+    var isTriggerDown: Bool { stateMachine.isTriggerDown }
     var preset: MacHotkeyPreset = .fnGlobe {
         didSet {
             if oldValue != preset {
@@ -33,9 +37,17 @@ final class GlobalHotkeyMonitor {
     private var runLoopSource: CFRunLoopSource?
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private nonisolated(unsafe) var wakeObserver: NSObjectProtocol?
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
 
     func start() {
         stop()
+        installWakeObserver()
         if installEventTap() {
             isUsingEventTap = true
             return
@@ -47,6 +59,11 @@ final class GlobalHotkeyMonitor {
     func stop() {
         holdTimer?.invalidate()
         holdTimer = nil
+
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
 
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: false)
@@ -78,6 +95,25 @@ final class GlobalHotkeyMonitor {
         holdTimer?.invalidate()
         holdTimer = nil
         stateMachine = HotkeyStateMachine(holdThresholdSeconds: 0.14)
+    }
+
+    private func installWakeObserver() {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.resetState()
+                if let tap = self.eventTap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                }
+            }
+        }
     }
 
     // MARK: - CGEventTap (Primary — supports consuming Space & Esc cleanly)
@@ -113,6 +149,7 @@ final class GlobalHotkeyMonitor {
     private nonisolated func handleTapCallback(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             MainActor.assumeIsolated {
+                self.resetState()
                 if let tap = self.eventTap {
                     CGEvent.tapEnable(tap: tap, enable: true)
                 }
@@ -143,9 +180,9 @@ final class GlobalHotkeyMonitor {
             return false
 
         case .keyDown:
-            // Ignore key auto-repeats while Space/other key is held
+            // Ignore key auto-repeats, except Space while Fn+Space is stopping/locked in hands-free
             if isAutoRepeat {
-                return false
+                return keyCode == kVK_Space && stateMachine.shouldConsumeSpaceAutoRepeat
             }
             if keyCode == kVK_Space {
                 let result = stateMachine.spacePressed()
@@ -155,7 +192,13 @@ final class GlobalHotkeyMonitor {
             } else if keyCode == kVK_Escape {
                 let result = stateMachine.escapePressed()
                 updateHoldTimerIfNeeded()
-                dispatch(result.action)
+                if result.action != .none {
+                    dispatch(result.action)
+                    return result.consumeEvent
+                }
+                if onEscapeWhileIdle?() == true {
+                    return true
+                }
                 return result.consumeEvent
             } else {
                 let action = stateMachine.otherKeyPressed()
@@ -175,16 +218,17 @@ final class GlobalHotkeyMonitor {
         let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
             Task { @MainActor [weak self] in
-                self?.processNSEvent(event)
+                _ = self?.processNSEvent(event)
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.processNSEvent(event)
-            return event
+            guard let self else { return event }
+            return self.processNSEvent(event) ? nil : event
         }
     }
 
-    private func processNSEvent(_ event: NSEvent) {
+    @discardableResult
+    private func processNSEvent(_ event: NSEvent) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
         switch event.type {
         case .flagsChanged:
@@ -192,24 +236,36 @@ final class GlobalHotkeyMonitor {
             let action = stateMachine.triggerChanged(isDown: triggerDown, now: now)
             updateHoldTimerIfNeeded()
             dispatch(action)
+            return false
         case .keyDown:
-            if event.isARepeat { return }
             let keyCode = Int(event.keyCode)
+            if event.isARepeat {
+                return keyCode == kVK_Space && stateMachine.shouldConsumeSpaceAutoRepeat
+            }
             if keyCode == kVK_Space {
                 let result = stateMachine.spacePressed()
                 updateHoldTimerIfNeeded()
                 dispatch(result.action)
+                return result.consumeEvent
             } else if keyCode == kVK_Escape {
                 let result = stateMachine.escapePressed()
                 updateHoldTimerIfNeeded()
-                dispatch(result.action)
+                if result.action != .none {
+                    dispatch(result.action)
+                    return result.consumeEvent
+                }
+                if onEscapeWhileIdle?() == true {
+                    return true
+                }
+                return result.consumeEvent
             } else {
                 let action = stateMachine.otherKeyPressed()
                 updateHoldTimerIfNeeded()
                 dispatch(action)
+                return false
             }
         default:
-            break
+            return false
         }
     }
 
@@ -245,7 +301,7 @@ final class GlobalHotkeyMonitor {
     private func updateHoldTimerIfNeeded() {
         if case .arming = stateMachine.state {
             guard holdTimer == nil else { return }
-            holdTimer = Timer.scheduledTimer(withTimeInterval: stateMachine.holdThresholdSeconds, repeats: false) { [weak self] _ in
+            let timer = Timer(timeInterval: stateMachine.holdThresholdSeconds, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.holdTimer = nil
@@ -253,6 +309,8 @@ final class GlobalHotkeyMonitor {
                     self.dispatch(action)
                 }
             }
+            RunLoop.main.add(timer, forMode: .common)
+            holdTimer = timer
         } else {
             holdTimer?.invalidate()
             holdTimer = nil

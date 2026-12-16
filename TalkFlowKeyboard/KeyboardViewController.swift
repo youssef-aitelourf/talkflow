@@ -172,6 +172,7 @@ final class KeyboardViewController: UIInputViewController {
     private var dictationSession: KeyboardDictationSession { KeyboardDictationSession.shared }
     private var cachedConfig: SharedKeyboardTranscriptionConfig?
     private var hasRemoteFlowSession = false
+    private var remoteTranscribingPollTask: Task<Void, Never>?
     private static let maxKeyboardRecordingSeconds = 240 // 4 min (~7.6 MB PCM, safely under 10 MB inline API cap)
 
     // Native iPhone UILexicon (Contacts + Text Replacements) + TalkFlow personal dictionary + learned words
@@ -950,25 +951,52 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// TalkFlow is accounts-only: any config that is not a TalkFlow server session is ignored.
+    private static func isAcceptableConfig(_ config: SharedKeyboardTranscriptionConfig) -> Bool {
+        config.isUsable && config.provider == .talkflowServer
+    }
+
+    /// Drops the keyboard's own Keychain copy of the session (logout, 401, or host has no session).
+    private func purgeCachedTranscriptionConfig() {
+        cachedConfig = nil
+        dictationSession.activeConfig = nil
+        try? secretStore.deleteSecret(for: Self.cachedConfigStorageKey)
+        UserDefaults.standard.removeObject(forKey: Self.cachedConfigStorageKey)
+    }
+
+    /// Same as `purgeCachedTranscriptionConfig()`, callable from the process-scoped transcription task.
+    @MainActor
+    private static func purgeKeyboardSessionCache() {
+        if let controller = KeyboardDictationSession.shared.activeController {
+            controller.purgeCachedTranscriptionConfig()
+        } else {
+            KeyboardDictationSession.shared.activeConfig = nil
+            try? KeychainSecretStore(service: "com.youssef.talkflow.keyboard.cache").deleteSecret(for: cachedConfigStorageKey)
+        }
+    }
+
     private func loadCachedTranscriptionConfig() {
-        if let appGroupConfig = bridge.readKeyboardConfig(), appGroupConfig.isUsable {
+        if let appGroupConfig = bridge.readKeyboardConfig(), Self.isAcceptableConfig(appGroupConfig) {
             cachedConfig = appGroupConfig
             persistLocalConfig(appGroupConfig)
             mergeCustomDictionary(appGroupConfig.customDictionary)
         } else if let raw = try? secretStore.readSecret(for: Self.cachedConfigStorageKey),
                   let data = raw.data(using: .utf8),
                   let local = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: data),
-                  local.isUsable {
+                  Self.isAcceptableConfig(local) {
             cachedConfig = local
             mergeCustomDictionary(local.customDictionary)
         } else if let legacyData = UserDefaults.standard.data(forKey: Self.cachedConfigStorageKey),
                   let local = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: legacyData),
-                  local.isUsable {
+                  Self.isAcceptableConfig(local) {
             // Migrate legacy UserDefaults cache into Keychain and scrub plaintext copy
             cachedConfig = local
             persistLocalConfig(local)
             UserDefaults.standard.removeObject(forKey: Self.cachedConfigStorageKey)
             mergeCustomDictionary(local.customDictionary)
+        } else {
+            // Nothing acceptable anywhere (e.g. a legacy API-key config): make sure no stale copy survives.
+            purgeCachedTranscriptionConfig()
         }
     }
 
@@ -995,11 +1023,16 @@ final class KeyboardViewController: UIInputViewController {
             async let fetchedConfig = self.flowClient.fetchConfig(timeout: 0.5)
             async let healthCheck = self.flowClient.checkHealth(timeout: 0.5)
 
-            if let fresh = await fetchedConfig, fresh.isUsable {
+            let fresh = await fetchedConfig
+            let health = await healthCheck
+            if let fresh, Self.isAcceptableConfig(fresh) {
                 self.cachedConfig = fresh
                 self.persistLocalConfig(fresh)
+            } else if health != nil {
+                // The host app answered but has no TalkFlow session: it logged out or the session expired.
+                self.purgeCachedTranscriptionConfig()
             }
-            if let health = await healthCheck, health.active {
+            if let health, health.active {
                 self.hasRemoteFlowSession = true
                 if !self.dictationSession.usingWebAudioCapture {
                     let mapped: KeyboardDictationMode = switch health.status {
@@ -1012,6 +1045,9 @@ final class KeyboardViewController: UIInputViewController {
                     self.setDictationMode(mapped)
                     if mapped == .recording {
                         self.startRecordingTimer()
+                    } else if mapped == .transcribing,
+                              KeyboardDictationSession.shared.activeTranscriptionTask == nil {
+                        self.startRemoteTranscribingPoll()
                     }
                 }
             } else {
@@ -1127,7 +1163,7 @@ final class KeyboardViewController: UIInputViewController {
         loadCachedTranscriptionConfig()
 
         // Priority 1: Direct in-keyboard WebAudioCapture (NEVER switches apps & cuts mic immediately on Stop!)
-        if let config = cachedConfig, config.isUsable {
+        if let config = cachedConfig, Self.isAcceptableConfig(config) {
             guard AVAudioApplication.shared.recordPermission == .granted else {
                 flashStatus("Ouvre TalkFlow pour autoriser le micro")
                 return
@@ -1153,7 +1189,7 @@ final class KeyboardViewController: UIInputViewController {
         if hasRemoteFlowSession {
             startRemoteHostDictation()
         } else {
-            flashStatus("Ouvre TalkFlow 1 fois pour synchroniser la clé")
+            flashStatus("Ouvre TalkFlow pour te connecter")
         }
     }
 
@@ -1228,9 +1264,9 @@ final class KeyboardViewController: UIInputViewController {
             flashStatus("Audio trop court")
             return
         }
-        guard let config = dictationSession.activeConfig ?? cachedConfig, config.isUsable else {
+        guard let config = dictationSession.activeConfig ?? cachedConfig, Self.isAcceptableConfig(config) else {
             setDictationMode(.idle)
-            flashStatus("Clé API manquante")
+            flashStatus("Connecte-toi dans l'app TalkFlow")
             return
         }
 
@@ -1286,7 +1322,7 @@ final class KeyboardViewController: UIInputViewController {
             durationSeconds: durationSeconds,
             style: style,
             audioFormat: "wav",
-            lastError: "Transcription interrompue — appuie sur Réessayer",
+            lastError: "Transcription interrompue, appuie sur Réessayer",
             sourceWasKeyboard: true
         )
         let effectivePrompt = config.effectiveSystemPrompt(for: style)
@@ -1296,7 +1332,7 @@ final class KeyboardViewController: UIInputViewController {
                 KeyboardDictationSession.shared.activeTranscriptionTask = nil
             }
             do {
-                let text = try await client.transcribe(
+                let output = try await client.transcribeDetailed(
                     audioData: wavData,
                     audioFormat: "wav",
                     provider: config.provider,
@@ -1308,6 +1344,7 @@ final class KeyboardViewController: UIInputViewController {
                     device: "keyboard",
                     durationSeconds: durationSeconds
                 )
+                let text = output.text
 
                 // Transcription succeeded -> remove the write-ahead backup WAV
                 if let savedID = writeAheadRecord?.id {
@@ -1316,11 +1353,13 @@ final class KeyboardViewController: UIInputViewController {
 
                 // Always persist atomically into shared History & Bridge so nothing is ever lost
                 let record = TranscriptionRecord(
+                    id: output.serverRecordID.map(ServerHistoryMapper.uuid(from:)) ?? UUID(),
                     text: text,
                     durationSeconds: durationSeconds,
                     provider: config.provider,
                     model: config.model,
-                    style: style
+                    style: style,
+                    serverID: output.serverRecordID
                 )
                 bridge.appendKeyboardHistoryRecord(record)
                 let payload = SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
@@ -1351,10 +1390,14 @@ final class KeyboardViewController: UIInputViewController {
                 let activeSession = KeyboardDictationSession.shared
                 activeSession.dictationMode = .idle
                 activeSession.recordingSeconds = 0
+                let loginRequired = Self.isTalkFlowLoginRequired(error)
+                if loginRequired {
+                    Self.purgeKeyboardSessionCache()
+                }
                 if let controller = activeSession.activeController {
                     controller.setDictationMode(.idle)
                     let status: String
-                    if Self.isTalkFlowLoginRequired(error) {
+                    if loginRequired {
                         status = "Connecte-toi dans l'app TalkFlow"
                     } else {
                         status = "Audio sauvé (Réessayer dans TalkFlow)"
@@ -1362,6 +1405,30 @@ final class KeyboardViewController: UIInputViewController {
                     controller.flashStatus(status)
                 }
             }
+        }
+    }
+
+    /// The host app is transcribing a dictation this keyboard instance did not start (or lost track of):
+    /// poll `/health` until the host leaves `.transcribing`, so the bar never stays stuck on "Nettoyage…".
+    private func startRemoteTranscribingPoll() {
+        remoteTranscribingPollTask?.cancel()
+        remoteTranscribingPollTask = Task { @MainActor [weak self] in
+            for _ in 0..<120 {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                guard self.dictationMode == .transcribing,
+                      KeyboardDictationSession.shared.activeTranscriptionTask == nil
+                else { return }
+                let health = await self.flowClient.checkHealth(timeout: 0.5)
+                guard let health, health.active, health.status == .transcribing else {
+                    self.setDictationMode(.idle)
+                    if health == nil {
+                        self.hasRemoteFlowSession = false
+                    }
+                    return
+                }
+            }
+            self?.setDictationMode(.idle)
         }
     }
 

@@ -135,7 +135,8 @@ struct TalkFlowServerClientTests {
             device: "keyboard",
             durationSeconds: 3.5
         )
-        #expect(text == "Bonjour le monde")
+        #expect(text.text == "Bonjour le monde")
+        #expect(text.id == nil)
     }
 
     @Test("List models decodes catalog and default id")
@@ -184,7 +185,7 @@ struct TalkFlowServerClientTests {
             device: "iphone",
             durationSeconds: 1
         )
-        #expect(text == "ok")
+        #expect(text.text == "ok")
     }
 
     @Test("Profile PUT sends model json body")
@@ -327,6 +328,89 @@ struct TalkFlowServerClientTests {
         }
         let client = TalkFlowServerClient(session: makeSession())
         try await client.deleteHistoryItem(baseURL: base, token: "tok", id: targetID)
+    }
+
+    @Test("Transcribe surfaces the created history record id")
+    func transcribeReturnsRecordID() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        ServerMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"text":"Salut","id":"0f8c9a2e-1111-4222-8333-444455556666"}"#.utf8))
+        }
+        let client = TalkFlowServerClient(session: makeSession())
+        let result = try await client.transcribe(
+            baseURL: base, token: "tok", audioData: Data([1]), model: "m",
+            style: .natural, systemPrompt: "p", device: "iphone", durationSeconds: 1
+        )
+        #expect(result == ServerTranscriptionResult(text: "Salut", id: "0f8c9a2e-1111-4222-8333-444455556666"))
+    }
+
+    @Test("Transcribe maps HTTP 413 to audioTooLarge")
+    func transcribe413() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        ServerMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 413, httpVersion: nil, headerFields: nil)!
+            return (response, Data("Request Entity Too Large".utf8))
+        }
+        let client = TalkFlowServerClient(session: makeSession())
+        do {
+            _ = try await client.transcribe(
+                baseURL: base, token: "tok", audioData: Data([1]), model: "m",
+                style: .natural, systemPrompt: "p", device: "iphone", durationSeconds: 1
+            )
+            Issue.record("expected error")
+        } catch let error as TranscriptionError {
+            guard case .audioTooLarge = error else {
+                Issue.record("unexpected \(error)")
+                return
+            }
+        }
+    }
+
+    @Test("Login 401 means wrong credentials, other 401 means session expired")
+    func login401Mapping() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        ServerMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"detail":"Invalid credentials"}"#.utf8))
+        }
+        let client = TalkFlowServerClient(session: makeSession())
+        await #expect(throws: TranscriptionError.invalidCredentials) {
+            _ = try await client.login(baseURL: base, email: "a@b.c", password: "x", deviceName: "iPhone")
+        }
+        #expect(TranscriptionError.invalidCredentials.errorDescription == "Email ou mot de passe incorrect.")
+        await #expect(throws: TranscriptionError.sessionExpired(.talkflowServer)) {
+            _ = try await client.fetchMe(baseURL: base, token: "tok")
+        }
+    }
+
+    @Test("FastAPI 422 detail arrays become a readable message")
+    func validationErrorMessage() {
+        let body = Data(#"{"detail":[{"loc":["body","new_password"],"msg":"String should have at least 10 characters","type":"string_too_short"},{"loc":["body",0],"msg":"Field required"}]}"#.utf8)
+        let message = TalkFlowServerClient.extractAPIErrorMessage(from: body)
+        #expect(message == "new_password : String should have at least 10 characters ; Field required")
+        let error = TalkFlowServerClient.mapServerHTTPError(statusCode: 422, data: body, path: "/v1/auth/change-password")
+        #expect(error == .serverError(statusCode: 422, message: message))
+        #expect(TalkFlowServerClient.mapServerHTTPError(statusCode: 413, data: Data(), path: "/v1/transcribe") == .audioTooLarge(sizeMB: 0, maxMB: 50))
+    }
+
+    @Test("Admin patch decodes temporary_password and percent-encodes the user id")
+    func adminPatchDecode() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let json = """
+        {"user":{"id":"u 2/x","email":"t@t.c","display_name":"T","is_admin":false,"disabled":false,"created_at":"2020-01-01","total_dictations":3},"temporary_password":"Reset-Pass-123"}
+        """
+        ServerMockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "PATCH")
+            let raw = request.url?.absoluteString ?? ""
+            #expect(raw.hasSuffix("/v1/admin/users/u%202%2Fx"))
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(json.utf8))
+        }
+        let client = TalkFlowServerClient(session: makeSession())
+        let patched = try await client.patchAdminUser(baseURL: base, token: "tok", userID: "u 2/x", resetPassword: true)
+        #expect(patched.temporaryPassword == "Reset-Pass-123")
+        #expect(patched.user.totalDictations == 3)
     }
 
     @Test("Admin create user decodes temporary password")

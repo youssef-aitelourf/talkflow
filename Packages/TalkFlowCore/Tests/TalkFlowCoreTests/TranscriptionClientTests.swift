@@ -464,4 +464,11 @@ struct TranscriptionClientTests {
         let proPrompt = DictationStyle.professional.buildSystemPrompt()
         #expect(proPrompt.contains("EXECUTIVE-READY WRITTEN PROSE"))
     }
+
+    @Test("sanitizeOutput keeps numeric en-dash ranges as ASCII ranges")
+    func sanitizeNumericRanges() {
+        #expect(TranscriptionClient.sanitizeOutput("Entre 10–15 minutes") == "Entre 10-15 minutes")
+        #expect(TranscriptionClient.sanitizeOutput("Pages 3 – 7") == "Pages 3-7")
+        #expect(TranscriptionClient.sanitizeOutput("Oui – bien sûr") == "Oui, bien sûr")
+    }
 }
