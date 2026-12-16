@@ -15,7 +15,6 @@ struct SettingsView: View {
     @State private var serverConfirmPasswordDraft: String = ""
     @State private var serverAuthBusy: Bool = false
     @State private var serverAuthFeedback: String?
-    @State private var modelDraft: String = ""
     @State private var newWordDraft: String = ""
     @State private var newSnippetTrigger: String = ""
     @State private var newSnippetExpansion: String = ""
@@ -30,11 +29,10 @@ struct SettingsView: View {
                 providerSection
                 if viewModel.settings.provider == .talkflowServer {
                     serverAccountSection
+                    ServerCatalogModelPickerSection(viewModel: viewModel)
                 } else {
                     apiKeySection
-                }
-                if viewModel.settings.provider != .talkflowServer {
-                    modelSection
+                    LocalDirectModelPickerSection(viewModel: viewModel)
                 }
                 styleSection
                 dictionarySection
@@ -401,43 +399,6 @@ struct SettingsView: View {
         }
     }
 
-    private var modelSection: some View {
-        Section {
-            TextField(viewModel.settings.provider.defaultModel, text: $modelDraft)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.body.monospaced())
-                .onSubmit {
-                    commitDrafts()
-                }
-                .onChange(of: modelDraft) { _, newValue in
-                    viewModel.settings.setModel(newValue, for: viewModel.settings.provider)
-                }
-
-            ForEach(viewModel.settings.provider.suggestedModels, id: \.self) { suggested in
-                Button {
-                    modelDraft = suggested
-                    viewModel.settings.setModel(suggested, for: viewModel.settings.provider)
-                } label: {
-                    HStack {
-                        Text(suggested)
-                            .font(.footnote.monospaced())
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if viewModel.settings.activeModel == suggested {
-                            Image(systemName: "checkmark")
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                }
-            }
-        } header: {
-            Text("Modèle audio")
-        } footer: {
-            Text("gemini-3.8-flash : meilleur équilibre qualité/prix (~0,0013 $/paragraphe). gemini-3.5-flash-lite : ultra-rapide (~1,4 s).")
-        }
-    }
-
     private var styleSection: some View {
         Section {
             Picker("Style par défaut", selection: $viewModel.settings.style) {
@@ -621,11 +582,9 @@ struct SettingsView: View {
         apiKeyDraft = ""
         serverURLDraft = viewModel.settings.resolvedTalkflowServerBaseURL
         serverAuthFeedback = nil
-        modelDraft = viewModel.settings.activeModel
     }
 
     private func commitDrafts() {
-        viewModel.settings.setModel(modelDraft, for: viewModel.settings.provider)
         commitServerURL()
     }
 

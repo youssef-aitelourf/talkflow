@@ -60,22 +60,65 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
         switch self {
         case .talkflowServer:
             return [
-                "gemini-3.8-flash",
+                defaultModel,
             ]
         case .googleAIStudio:
             return [
                 "gemini-3.8-flash",
-                "gemini-3.5-flash",
+                "gemini-3.7-flash",
+                "gemini-3.6-flash",
                 "gemini-3.5-flash-lite",
-                "gemini-flash-latest",
+                "gemini-3.1-flash-lite",
             ]
         case .openRouter:
             return [
                 "google/gemini-3.8-flash",
-                "google/gemini-3.5-flash",
-                "google/gemini-3.5-flash-lite",
+                "google/gemini-3.6-flash",
+                "openai/gpt-audio-mini",
             ]
         }
+    }
+
+    /// Suggested models plus the saved model when it is no longer in the catalog (legacy installs).
+    public func modelPickerChoices(savedModel: String) -> [String] {
+        let trimmed = savedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        var choices = suggestedModels
+        if !trimmed.isEmpty, !choices.contains(trimmed) {
+            choices.insert(trimmed, at: 0)
+        }
+        return choices
+    }
+
+    public func normalizedServerModelList(
+        catalog: ServerModelsListResponse,
+        savedModel: String
+    ) -> (models: [ServerModel], selectedID: String) {
+        let trimmedSaved = savedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultID = catalog.defaultModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackID = defaultID.isEmpty ? defaultModel : defaultID
+
+        var models = catalog.models
+        if !trimmedSaved.isEmpty, !models.contains(where: { $0.id == trimmedSaved }) {
+            let legacy = ServerModel(
+                id: trimmedSaved,
+                label: trimmedSaved,
+                provider: "legacy",
+                description: "Modèle enregistré localement (hors catalogue serveur).",
+                speed: "moyen",
+                costPerMinCents: 0
+            )
+            models.insert(legacy, at: 0)
+        }
+
+        let selected: String
+        if !trimmedSaved.isEmpty {
+            selected = trimmedSaved
+        } else if models.contains(where: { $0.id == fallbackID }) {
+            selected = fallbackID
+        } else {
+            selected = models.first?.id ?? fallbackID
+        }
+        return (models, selected)
     }
 
     /// Keychain account for API keys or, for `.talkflowServer`, the session Bearer token.

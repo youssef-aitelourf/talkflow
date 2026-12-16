@@ -129,12 +129,84 @@ struct TalkFlowServerClientTests {
             baseURL: base,
             token: "session_token",
             audioData: audio,
+            model: "gemini-3.8-flash",
             style: .natural,
             systemPrompt: prompt,
             device: "keyboard",
             durationSeconds: 3.5
         )
         #expect(text == "Bonjour le monde")
+    }
+
+    @Test("List models decodes catalog and default id")
+    func listModelsDecode() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let json = """
+        {"default":"gemini-3.8-flash","models":[{"id":"gemini-3.8-flash","label":"Gemini 3.8 Flash","provider":"gemini","description":"Rapide","speed":"rapide","cost_per_min_cents":0.26}]}
+        """
+        ServerMockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/v1/models")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer session_token")
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(json.utf8))
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        let catalog = try await client.listModels(baseURL: base, token: "session_token")
+        #expect(catalog.defaultModelID == "gemini-3.8-flash")
+        #expect(catalog.models.count == 1)
+        #expect(catalog.models[0].label == "Gemini 3.8 Flash")
+        #expect(catalog.models[0].costPerMinCents == 0.26)
+    }
+
+    @Test("Transcribe multipart includes model field")
+    func transcribeIncludesModelField() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let audio = Data([0x01])
+        ServerMockURLProtocol.setHandler { request in
+            let body = try #require(requestBodyData(from: request))
+            let bodyText = String(decoding: body, as: UTF8.self)
+            #expect(bodyText.contains("name=\"model\""))
+            #expect(bodyText.contains("gemini-3.6-flash"))
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"text":"ok"}"#.utf8))
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        let text = try await client.transcribe(
+            baseURL: base,
+            token: "session_token",
+            audioData: audio,
+            model: "gemini-3.6-flash",
+            style: .natural,
+            systemPrompt: "p",
+            device: "iphone",
+            durationSeconds: 1
+        )
+        #expect(text == "ok")
+    }
+
+    @Test("Profile PUT sends model json body")
+    func updateProfileModelBody() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        ServerMockURLProtocol.setHandler { request in
+            #expect(request.httpMethod == "PUT")
+            #expect(request.url?.path == "/v1/profile")
+            let body = try #require(requestBodyData(from: request))
+            let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+            #expect(json?["model"] as? String == "gemini-3.8-flash")
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"model":"gemini-3.8-flash"}"#.utf8))
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        let profile = try await client.updateProfileModel(
+            baseURL: base,
+            token: "session_token",
+            model: "gemini-3.8-flash"
+        )
+        #expect(profile.model == "gemini-3.8-flash")
     }
 
     @Test("401 maps to sessionExpired")
