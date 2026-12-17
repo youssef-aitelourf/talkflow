@@ -97,6 +97,36 @@ final class MacMeetingViewModel {
             let active = dictationViewModel.settings.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
             self.selectedModelID = active.isEmpty ? TranscriptionProvider.talkflowServer.defaultModel : active
         }
+
+        dictationViewModel.onClearServerSession = { [weak self] in
+            self?.clearForLogout()
+        }
+    }
+
+    func clearForLogout() {
+        activeTask?.cancel()
+        activeTask = nil
+        statusClearTask?.cancel()
+        statusClearTask = nil
+        isProcessing = false
+        isReconciling = false
+        isSyncingCloud = false
+        progress = nil
+        preparationProgress = 0
+        records = []
+        recordStore.clearAll()
+        selectedRecordID = nil
+        selectedFileURL = nil
+        fileMetadata = nil
+        costEstimate = nil
+        participants = []
+        newParticipantName = ""
+        newParticipantRole = ""
+        meetingContext = ""
+        directAPIKey = ""
+        availableServerModels = []
+        errorMessage = nil
+        statusMessage = nil
     }
 
     var isServerLoggedIn: Bool {
@@ -195,6 +225,10 @@ final class MacMeetingViewModel {
     }
 
     func syncWithServer() async {
+        await syncWithServer(allowConflictRefresh: true)
+    }
+
+    private func syncWithServer(allowConflictRefresh: Bool) async {
         guard dictationViewModel.isServerLoggedIn, !isSyncingCloud else { return }
         let token = dictationViewModel.credential(for: .talkflowServer)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -208,6 +242,7 @@ final class MacMeetingViewModel {
             let pageSize = 50
             var offset = 0
             var remoteRecords: [MeetingRecord] = []
+            var remoteDeletedIDs: Set<UUID> = []
             for _ in 0..<20 {
                 let page = try await serverClient.listMeetings(
                     baseURL: baseURL,
@@ -215,22 +250,44 @@ final class MacMeetingViewModel {
                     limit: pageSize,
                     offset: offset
                 )
-                remoteRecords.append(contentsOf: page)
-                if page.count < pageSize {
+                remoteRecords.append(contentsOf: page.items)
+                remoteDeletedIDs.formUnion(page.deletedIDs)
+                if page.items.count < pageSize {
                     break
                 }
-                offset += page.count
+                offset += page.items.count
             }
 
-            let (merged, toUpload) = MeetingRecordStore.merge(local: records, remote: remoteRecords)
+            let pendingDeleted = recordStore.loadPendingDeletedIDs()
+            for id in pendingDeleted where remoteDeletedIDs.contains(id) {
+                recordStore.clearPendingDeleted(id: id)
+            }
+            let remainingPendingDeleted = recordStore.loadPendingDeletedIDs()
+
+            let (merged, toUpload) = MeetingRecordStore.merge(
+                local: records,
+                remote: remoteRecords,
+                remoteDeletedIDs: remoteDeletedIDs,
+                pendingDeletedIDs: remainingPendingDeleted
+            )
             records = merged
             recordStore.save(merged)
             if let selectedRecordID, !merged.contains(where: { $0.id == selectedRecordID }) {
                 self.selectedRecordID = nil
             }
 
+            let remoteIDs = Set(remoteRecords.map(\.id))
+            for pendingID in remainingPendingDeleted where remoteIDs.contains(pendingID) {
+                deleteMeetingInBackground(id: pendingID)
+            }
+
             if !toUpload.isEmpty {
-                uploadMeetingsInBackground(toUpload, baseURL: baseURL, token: token)
+                uploadMeetingsInBackground(
+                    toUpload,
+                    baseURL: baseURL,
+                    token: token,
+                    allowConflictRefresh: allowConflictRefresh
+                )
             }
         } catch {
             dictationViewModel.handleAuxiliaryServerError(error)
@@ -643,11 +700,13 @@ final class MacMeetingViewModel {
     private func uploadMeetingsInBackground(
         _ items: [MeetingRecord],
         baseURL: String,
-        token: String
+        token: String,
+        allowConflictRefresh: Bool = true
     ) {
         guard !items.isEmpty else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            var didHandleConflict = false
             for item in items {
                 do {
                     let synced = try await self.serverClient.upsertMeeting(
@@ -656,6 +715,17 @@ final class MacMeetingViewModel {
                         record: item
                     )
                     self.applyServerSyncedMetadataIfCurrent(synced, uploadedRecord: item)
+                } catch TranscriptionError.serverError(statusCode: 410, _) {
+                    self.records = self.recordStore.delete(id: item.id, recordTombstone: false)
+                    self.recordStore.clearPendingDeleted(id: item.id)
+                    if self.selectedRecordID == item.id {
+                        self.selectedRecordID = nil
+                    }
+                } catch TranscriptionError.serverError(statusCode: 409, _) {
+                    if allowConflictRefresh && !didHandleConflict {
+                        didHandleConflict = true
+                        await self.syncWithServer(allowConflictRefresh: false)
+                    }
                 } catch {
                     self.dictationViewModel.handleAuxiliaryServerError(error)
                 }
@@ -664,17 +734,20 @@ final class MacMeetingViewModel {
     }
 
     private func applyServerSyncedMetadataIfCurrent(_ synced: MeetingRecord, uploadedRecord: MeetingRecord) {
-        guard let syncedUpdatedAt = synced.updatedAt,
-              let index = records.firstIndex(where: { $0.id == synced.id })
-        else { return }
+        guard let index = records.firstIndex(where: { $0.id == synced.id }) else { return }
         let current = records[index]
         let currentTimestamp = current.updatedAt ?? current.createdAt
         let uploadedTimestamp = uploadedRecord.updatedAt ?? uploadedRecord.createdAt
-        guard currentTimestamp <= uploadedTimestamp, current.updatedAt != syncedUpdatedAt else { return }
+        guard currentTimestamp <= uploadedTimestamp else { return }
 
         var updated = current
-        updated.updatedAt = syncedUpdatedAt
-        records = recordStore.upsert(updated)
+        if let syncedUpdatedAt = synced.updatedAt {
+            updated.updatedAt = syncedUpdatedAt
+        }
+        updated.revision = synced.revision
+        if updated != current {
+            records = recordStore.upsert(updated)
+        }
     }
 
     private func deleteMeetingInBackground(id: UUID) {
@@ -691,6 +764,7 @@ final class MacMeetingViewModel {
                     token: token,
                     id: id
                 )
+                self.recordStore.clearPendingDeleted(id: id)
             } catch {
                 self.dictationViewModel.handleAuxiliaryServerError(error)
             }

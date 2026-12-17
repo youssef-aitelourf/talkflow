@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import TalkFlowCore
 import UIKit
 
@@ -46,6 +47,7 @@ final class IOSMeetingViewModel {
     private(set) var isLoadingCatalog: Bool = false
     private(set) var isSyncingCloud: Bool = false
     private(set) var isImportingFile: Bool = false
+    private(set) var isExporting: Bool = false
     private(set) var isProcessing: Bool = false
     private(set) var isReconciling: Bool = false
     private(set) var progress: MeetingTranscriptionProgress?
@@ -77,6 +79,37 @@ final class IOSMeetingViewModel {
 
         let active = dictationViewModel.settings.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.selectedModelID = active.isEmpty ? dictationViewModel.settings.provider.defaultModel : active
+        dictationViewModel.onClearServerSession = { [weak self] in
+            self?.clearForLogout()
+        }
+    }
+
+    func clearForLogout() {
+        activeTask?.cancel()
+        activeTask = nil
+        statusClearTask?.cancel()
+        statusClearTask = nil
+        isProcessing = false
+        isReconciling = false
+        isSyncingCloud = false
+        isImportingFile = false
+        isExporting = false
+        progress = nil
+        preparationProgress = 0
+        records = []
+        recordStore.clearAll()
+        navigationPath = []
+        clearManagedTempFile()
+        selectedFileURL = nil
+        fileMetadata = nil
+        costEstimate = nil
+        participants = []
+        newParticipantName = ""
+        newParticipantRole = ""
+        meetingContext = ""
+        availableServerModels = []
+        errorMessage = nil
+        statusMessage = nil
     }
 
     var activeProvider: TranscriptionProvider {
@@ -170,6 +203,10 @@ final class IOSMeetingViewModel {
     }
 
     func syncWithServer() async {
+        await syncWithServer(allowConflictRefresh: true)
+    }
+
+    private func syncWithServer(allowConflictRefresh: Bool) async {
         guard !isSyncingCloud, let credentials = resolvedServerCredentials() else { return }
 
         isSyncingCloud = true
@@ -179,6 +216,7 @@ final class IOSMeetingViewModel {
             let pageSize = 50
             var offset = 0
             var remoteRecords: [MeetingRecord] = []
+            var remoteDeletedIDs: Set<UUID> = []
             for _ in 0..<20 {
                 let page = try await serverClient.listMeetings(
                     baseURL: credentials.baseURL,
@@ -186,14 +224,26 @@ final class IOSMeetingViewModel {
                     limit: pageSize,
                     offset: offset
                 )
-                remoteRecords.append(contentsOf: page)
-                if page.count < pageSize {
+                remoteRecords.append(contentsOf: page.items)
+                remoteDeletedIDs.formUnion(page.deletedIDs)
+                if page.items.count < pageSize {
                     break
                 }
-                offset += page.count
+                offset += page.items.count
             }
 
-            let (merged, toUpload) = MeetingRecordStore.merge(local: records, remote: remoteRecords)
+            let pendingDeleted = recordStore.loadPendingDeletedIDs()
+            for id in pendingDeleted where remoteDeletedIDs.contains(id) {
+                recordStore.clearPendingDeleted(id: id)
+            }
+            let remainingPendingDeleted = recordStore.loadPendingDeletedIDs()
+
+            let (merged, toUpload) = MeetingRecordStore.merge(
+                local: records,
+                remote: remoteRecords,
+                remoteDeletedIDs: remoteDeletedIDs,
+                pendingDeletedIDs: remainingPendingDeleted
+            )
             records = merged
             recordStore.save(merged)
             navigationPath.removeAll { route in
@@ -203,8 +253,18 @@ final class IOSMeetingViewModel {
                 return false
             }
 
+            let remoteIDs = Set(remoteRecords.map(\.id))
+            for pendingID in remainingPendingDeleted where remoteIDs.contains(pendingID) {
+                deleteMeetingInBackground(id: pendingID)
+            }
+
             if !toUpload.isEmpty {
-                uploadMeetingsInBackground(toUpload, baseURL: credentials.baseURL, token: credentials.token)
+                uploadMeetingsInBackground(
+                    toUpload,
+                    baseURL: credentials.baseURL,
+                    token: credentials.token,
+                    allowConflictRefresh: allowConflictRefresh
+                )
             }
         } catch {
             dictationViewModel.handleAuxiliaryServerError(error)
@@ -253,7 +313,9 @@ final class IOSMeetingViewModel {
         defer { isImportingFile = false }
 
         do {
-            let localCopyURL = try IOSMeetingAudioPreparer.copyToManagedTempFile(from: url)
+            let localCopyURL = try await Task.detached(priority: .userInitiated) {
+                try IOSMeetingAudioPreparer.copyToManagedTempFile(from: url)
+            }.value
             if let previous = managedTempFileURL, previous != localCopyURL {
                 IOSMeetingAudioPreparer.removeManagedTempFile(at: previous)
             }
@@ -365,6 +427,36 @@ final class IOSMeetingViewModel {
         activeTask?.cancel()
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            UIApplication.shared.isIdleTimerDisabled = true
+            let bgTaskLock = OSAllocatedUnfairLock(initialState: UIBackgroundTaskIdentifier.invalid)
+            let endBackgroundTaskIfNeeded: @Sendable () -> Void = {
+                let taskID = bgTaskLock.withLock { id -> UIBackgroundTaskIdentifier in
+                    let current = id
+                    id = .invalid
+                    return current
+                }
+                if taskID != .invalid {
+                    Task { @MainActor in
+                        UIApplication.shared.endBackgroundTask(taskID)
+                    }
+                }
+            }
+            let startedTaskID = UIApplication.shared.beginBackgroundTask(withName: "TalkFlowMeetingTranscription") {
+                endBackgroundTaskIfNeeded()
+            }
+            bgTaskLock.withLock { $0 = startedTaskID }
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = false
+                let taskID = bgTaskLock.withLock { id -> UIBackgroundTaskIdentifier in
+                    let current = id
+                    id = .invalid
+                    return current
+                }
+                if taskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(taskID)
+                }
+            }
+
             do {
                 let chunks = try await self.audioPreparer.prepareChunks(
                     from: fileURL,
@@ -570,14 +662,20 @@ final class IOSMeetingViewModel {
         showStatus("Transcription copiée")
     }
 
-    func exportShareFileURL(for record: MeetingRecord, format: IOSMeetingExportFormat) -> URL? {
+    func exportShareFileURL(for record: MeetingRecord, format: IOSMeetingExportFormat) async -> URL? {
+        guard !isExporting else { return nil }
         errorMessage = nil
+        isExporting = true
+        defer { isExporting = false }
+        let includeTOC = includeTableOfContents
         do {
-            return try IOSMeetingExporter.writeTemporaryExportFile(
-                record: record,
-                format: format,
-                includeTableOfContents: includeTableOfContents
-            )
+            return try await Task.detached(priority: .userInitiated) {
+                try IOSMeetingExporter.writeTemporaryExportFile(
+                    record: record,
+                    format: format,
+                    includeTableOfContents: includeTOC
+                )
+            }.value
         } catch {
             errorMessage = error.localizedDescription
             return nil
@@ -637,11 +735,13 @@ final class IOSMeetingViewModel {
     private func uploadMeetingsInBackground(
         _ items: [MeetingRecord],
         baseURL: String,
-        token: String
+        token: String,
+        allowConflictRefresh: Bool = true
     ) {
         guard !items.isEmpty else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            var didHandleConflict = false
             for item in items {
                 do {
                     let synced = try await self.serverClient.upsertMeeting(
@@ -650,6 +750,20 @@ final class IOSMeetingViewModel {
                         record: item
                     )
                     self.applyServerSyncedMetadataIfCurrent(synced, uploadedRecord: item)
+                } catch TranscriptionError.serverError(statusCode: 410, _) {
+                    self.records = self.recordStore.delete(id: item.id, recordTombstone: false)
+                    self.recordStore.clearPendingDeleted(id: item.id)
+                    self.navigationPath.removeAll { route in
+                        if case .detail(let routeID) = route {
+                            return routeID == item.id
+                        }
+                        return false
+                    }
+                } catch TranscriptionError.serverError(statusCode: 409, _) {
+                    if allowConflictRefresh && !didHandleConflict {
+                        didHandleConflict = true
+                        await self.syncWithServer(allowConflictRefresh: false)
+                    }
                 } catch {
                     self.dictationViewModel.handleAuxiliaryServerError(error)
                 }
@@ -658,17 +772,20 @@ final class IOSMeetingViewModel {
     }
 
     private func applyServerSyncedMetadataIfCurrent(_ synced: MeetingRecord, uploadedRecord: MeetingRecord) {
-        guard let syncedUpdatedAt = synced.updatedAt,
-              let index = records.firstIndex(where: { $0.id == synced.id })
-        else { return }
+        guard let index = records.firstIndex(where: { $0.id == synced.id }) else { return }
         let current = records[index]
         let currentTimestamp = current.updatedAt ?? current.createdAt
         let uploadedTimestamp = uploadedRecord.updatedAt ?? uploadedRecord.createdAt
-        guard currentTimestamp <= uploadedTimestamp, current.updatedAt != syncedUpdatedAt else { return }
+        guard currentTimestamp <= uploadedTimestamp else { return }
 
         var updated = current
-        updated.updatedAt = syncedUpdatedAt
-        records = recordStore.upsert(updated)
+        if let syncedUpdatedAt = synced.updatedAt {
+            updated.updatedAt = syncedUpdatedAt
+        }
+        updated.revision = synced.revision
+        if updated != current {
+            records = recordStore.upsert(updated)
+        }
     }
 
     private func deleteMeetingInBackground(id: UUID) {
@@ -681,6 +798,7 @@ final class IOSMeetingViewModel {
                     token: credentials.token,
                     id: id
                 )
+                self.recordStore.clearPendingDeleted(id: id)
             } catch {
                 self.dictationViewModel.handleAuxiliaryServerError(error)
             }

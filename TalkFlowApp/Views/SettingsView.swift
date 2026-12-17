@@ -20,6 +20,7 @@ struct SettingsView: View {
     @State private var showResetCorrectorAlert: Bool = false
     @State private var correctorResetFeedback: String?
     @State private var keyboardSyncProbeText: String = ""
+    @State private var keyboardPairingSucceeded: Bool = false
     @FocusState private var isKeyboardSyncProbeFocused: Bool
 
     var body: some View {
@@ -193,17 +194,38 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     TextField("Touche ici avec le clavier TalkFlow…", text: $keyboardSyncProbeText)
                         .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .focused($isKeyboardSyncProbeFocused)
                         .simultaneousGesture(
                             TapGesture().onEnded {
                                 viewModel.activateBackgroundBridge()
+                                if !keyboardSyncProbeText.hasPrefix("TFPAIR:") {
+                                    keyboardSyncProbeText = "TFPAIR:"
+                                }
                             }
                         )
                         .onChange(of: isKeyboardSyncProbeFocused) { _, isFocused in
                             if isFocused {
                                 viewModel.activateBackgroundBridge()
+                                if !keyboardSyncProbeText.hasPrefix("TFPAIR:") {
+                                    keyboardSyncProbeText = "TFPAIR:"
+                                }
                             }
                         }
+                        .onChange(of: keyboardSyncProbeText) { _, newValue in
+                            if let token = SharedTranscriptionBridge.extractPairingToken(from: newValue) {
+                                viewModel.completeKeyboardPairing(bridgeToken: token)
+                                keyboardSyncProbeText = ""
+                                keyboardPairingSucceeded = true
+                            }
+                        }
+
+                    if keyboardPairingSucceeded || viewModel.isKeyboardPaired {
+                        Label("✓ Clavier appairé", systemImage: "checkmark.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.green)
+                    }
 
                     Text("Sous SideStore sans App Group, touche ce champ avec le clavier TalkFlow pour lui transmettre ta session en 1 seconde.")
                         .font(.footnote)

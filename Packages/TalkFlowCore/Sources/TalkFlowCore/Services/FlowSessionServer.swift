@@ -24,18 +24,41 @@ public struct FlowActionResponse: Codable, Equatable, Sendable {
     public let text: String?
     public let error: String?
     public let needsForeground: Bool
+    public let payloadID: String?
 
     public init(
         ok: Bool,
         text: String? = nil,
         error: String? = nil,
-        needsForeground: Bool = false
+        needsForeground: Bool = false,
+        payloadID: String? = nil
     ) {
         self.ok = ok
         self.text = text
         self.error = error
         self.needsForeground = needsForeground
+        self.payloadID = payloadID
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, text, error, needsForeground, payloadID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try container.decode(Bool.self, forKey: .ok)
+        self.text = try container.decodeIfPresent(String.self, forKey: .text)
+        self.error = try container.decodeIfPresent(String.self, forKey: .error)
+        self.needsForeground = try container.decodeIfPresent(Bool.self, forKey: .needsForeground) ?? false
+        self.payloadID = try container.decodeIfPresent(String.self, forKey: .payloadID)
+    }
+}
+
+public enum FlowConfigFetchResult: Equatable, Sendable {
+    case config(SharedKeyboardTranscriptionConfig)
+    case noSession
+    case unauthorized
+    case unreachable
 }
 
 public protocol FlowSessionRequestHandling: Sendable {
@@ -99,10 +122,22 @@ public final class FlowSessionServer: @unchecked Sendable {
         let newListener = try NWListener(using: params)
         newListener.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            if case .ready = state {
+            switch state {
+            case .ready:
                 self.lock.lock()
-                self.boundPort = newListener.port?.rawValue
+                if self.listener === newListener {
+                    self.boundPort = newListener.port?.rawValue
+                }
                 self.lock.unlock()
+            case .failed, .cancelled:
+                self.lock.lock()
+                if self.listener === newListener {
+                    self.listener = nil
+                    self.boundPort = nil
+                }
+                self.lock.unlock()
+            default:
+                break
             }
         }
         newListener.newConnectionHandler = { [weak self] connection in
@@ -279,17 +314,34 @@ public struct FlowSessionClient: Sendable {
         return decoded
     }
 
-    public func fetchConfig(timeout: TimeInterval = 0.5) async -> SharedKeyboardTranscriptionConfig? {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/config") else { return nil }
+    public func fetchConfigResult(timeout: TimeInterval = 0.5) async -> FlowConfigFetchResult {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/config") else { return .unreachable }
         let req = authorizedRequest(url: url, method: "GET", timeout: timeout)
         guard let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              http.statusCode == 200,
-              let decoded = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: data)
+              let http = resp as? HTTPURLResponse
         else {
-            return nil
+            return .unreachable
         }
-        return decoded
+        switch http.statusCode {
+        case 200:
+            if let decoded = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: data) {
+                return .config(decoded)
+            }
+            return .unreachable
+        case 401, 403:
+            return .unauthorized
+        case 404:
+            return .noSession
+        default:
+            return .unreachable
+        }
+    }
+
+    public func fetchConfig(timeout: TimeInterval = 0.5) async -> SharedKeyboardTranscriptionConfig? {
+        if case .config(let config) = await fetchConfigResult(timeout: timeout) {
+            return config
+        }
+        return nil
     }
 
     public func startRecording(style: DictationStyle, timeout: TimeInterval = 2.0) async -> FlowActionResponse? {

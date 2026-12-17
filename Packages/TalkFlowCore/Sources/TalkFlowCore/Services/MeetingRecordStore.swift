@@ -2,6 +2,7 @@ import Foundation
 
 public final class MeetingRecordStore {
     private let fileURL: URL
+    private let deletedFileURL: URL
     private let fileManager: FileManager
 
     public init(
@@ -9,7 +10,9 @@ public final class MeetingRecordStore {
         fileManager: FileManager = .default
     ) {
         self.fileManager = fileManager
-        self.fileURL = fileURL ?? Self.defaultFileURL(fileManager: fileManager)
+        let resolvedURL = fileURL ?? Self.defaultFileURL(fileManager: fileManager)
+        self.fileURL = resolvedURL
+        self.deletedFileURL = Self.deletedCompanionURL(for: resolvedURL)
     }
 
     public static func defaultFileURL(fileManager: FileManager = .default) -> URL {
@@ -18,6 +21,12 @@ public final class MeetingRecordStore {
         return appSupport
             .appendingPathComponent("TalkFlow", isDirectory: true)
             .appendingPathComponent("meetings.json")
+    }
+
+    private static func deletedCompanionURL(for recordsURL: URL) -> URL {
+        let baseName = recordsURL.deletingPathExtension().lastPathComponent
+        let fileName = baseName == "meetings" ? "meetings_deleted.json" : "\(baseName)_deleted.json"
+        return recordsURL.deletingLastPathComponent().appendingPathComponent(fileName)
     }
 
     private static var secureWriteOptions: Data.WritingOptions {
@@ -79,21 +88,71 @@ public final class MeetingRecordStore {
     }
 
     @discardableResult
-    public func delete(id: UUID) -> [MeetingRecord] {
+    public func delete(id: UUID, recordTombstone: Bool = true) -> [MeetingRecord] {
         var records = load()
         records.removeAll { $0.id == id }
         save(records)
+        if recordTombstone {
+            markPendingDeleted(id: id)
+        }
         return records
     }
 
-    /// Merges local and remote meeting records by `id` using `updatedAt ?? createdAt` (last write wins).
-    /// Local-only records and locally newer records are returned in `toUpload` so they sync to the cloud.
+    public func loadPendingDeletedIDs() -> Set<UUID> {
+        guard let data = try? Data(contentsOf: deletedFileURL),
+              let raw = try? JSONDecoder().decode([String].self, from: data)
+        else {
+            return []
+        }
+        return Set(raw.compactMap { UUID(uuidString: $0) })
+    }
+
+    public func savePendingDeletedIDs(_ ids: Set<UUID>) {
+        if ids.isEmpty {
+            try? fileManager.removeItem(at: deletedFileURL)
+            return
+        }
+        let parentDir = deletedFileURL.deletingLastPathComponent()
+        try? fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        Self.excludeFromBackup(parentDir)
+        let sorted = ids.map { $0.uuidString.lowercased() }.sorted()
+        guard let data = try? JSONEncoder().encode(sorted) else { return }
+        try? data.write(to: deletedFileURL, options: Self.secureWriteOptions)
+        Self.excludeFromBackup(deletedFileURL)
+    }
+
+    public func markPendingDeleted(id: UUID) {
+        var ids = loadPendingDeletedIDs()
+        if ids.insert(id).inserted {
+            savePendingDeletedIDs(ids)
+        }
+    }
+
+    public func clearPendingDeleted(id: UUID) {
+        var ids = loadPendingDeletedIDs()
+        if ids.remove(id) != nil {
+            savePendingDeletedIDs(ids)
+        }
+    }
+
+    public func clearAll() {
+        try? fileManager.removeItem(at: fileURL)
+        try? fileManager.removeItem(at: deletedFileURL)
+    }
+
+    /// Merges local and remote meeting records by `id` using `updatedAt ?? createdAt` (last write wins),
+    /// while respecting both remote tombstones (`remoteDeletedIDs`) and local pending deletes (`pendingDeletedIDs`)
+    /// so a deleted meeting is never resurrected.
     public static func merge(
         local: [MeetingRecord],
-        remote: [MeetingRecord]
+        remote: [MeetingRecord],
+        remoteDeletedIDs: Set<UUID> = [],
+        pendingDeletedIDs: Set<UUID> = []
     ) -> (merged: [MeetingRecord], toUpload: [MeetingRecord]) {
+        let tombstones = remoteDeletedIDs.union(pendingDeletedIDs)
+
         var localByID: [UUID: MeetingRecord] = [:]
-        for record in local {
+        for record in local where !tombstones.contains(record.id) {
             if let existing = localByID[record.id] {
                 if (record.updatedAt ?? record.createdAt) > (existing.updatedAt ?? existing.createdAt) {
                     localByID[record.id] = record
@@ -104,7 +163,7 @@ public final class MeetingRecordStore {
         }
 
         var remoteByID: [UUID: MeetingRecord] = [:]
-        for record in remote {
+        for record in remote where !tombstones.contains(record.id) {
             if let existing = remoteByID[record.id] {
                 if (record.updatedAt ?? record.createdAt) > (existing.updatedAt ?? existing.createdAt) {
                     remoteByID[record.id] = record

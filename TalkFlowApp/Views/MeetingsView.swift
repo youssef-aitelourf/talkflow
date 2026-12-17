@@ -794,8 +794,10 @@ private struct MeetingDetailView: View {
                 Menu {
                     ForEach(IOSMeetingExportFormat.allCases) { format in
                         Button(format.displayName) {
-                            if let url = viewModel.exportShareFileURL(for: record, format: format) {
-                                shareFileItem = ShareableFileItem(url: url)
+                            Task {
+                                if let url = await viewModel.exportShareFileURL(for: record, format: format) {
+                                    shareFileItem = ShareableFileItem(url: url)
+                                }
                             }
                         }
                     }

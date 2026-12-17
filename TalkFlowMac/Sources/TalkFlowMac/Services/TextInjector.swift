@@ -59,10 +59,9 @@ final class TextInjector {
         let savedItems: [[(NSPasteboard.PasteboardType, PasteboardRepresentation)]]
         if restoreTask != nil,
            let lastInjectedChangeCount,
-           pasteboard.changeCount == lastInjectedChangeCount,
-           !pendingRestoreItems.isEmpty
+           pasteboard.changeCount == lastInjectedChangeCount
         {
-            // Previous transient paste hasn't restored yet; keep the user's original clipboard snapshot.
+            // Previous transient paste hasn't restored yet; keep the user's original clipboard snapshot (even if empty).
             savedItems = pendingRestoreItems
         } else {
             savedItems = snapshotPasteboard(pasteboard)
@@ -84,18 +83,20 @@ final class TextInjector {
 
         postCommandV()
 
-        if !savedItems.isEmpty {
-            restoreTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(Self.restoreDelayMilliseconds))
-                guard !Task.isCancelled, let self else { return }
-                if pasteboard.changeCount == injectedChangeCount {
+        restoreTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Self.restoreDelayMilliseconds))
+            guard !Task.isCancelled, let self else { return }
+            if pasteboard.changeCount == injectedChangeCount {
+                if savedItems.isEmpty {
+                    pasteboard.clearContents()
+                } else {
                     self.restorePasteboard(pasteboard, items: savedItems)
                 }
-                if self.lastInjectedChangeCount == injectedChangeCount {
-                    self.pendingRestoreItems = []
-                    self.lastInjectedChangeCount = nil
-                    self.restoreTask = nil
-                }
+            }
+            if self.lastInjectedChangeCount == injectedChangeCount {
+                self.pendingRestoreItems = []
+                self.lastInjectedChangeCount = nil
+                self.restoreTask = nil
             }
         }
 

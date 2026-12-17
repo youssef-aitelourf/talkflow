@@ -563,6 +563,7 @@ struct MeetingTranscriptionTests {
         let decoded = try decoder.decode(MeetingRecord.self, from: legacyData)
         #expect(decoded.reconciliationNotes == nil)
         #expect(decoded.updatedAt == nil)
+        #expect(decoded.revision == 1)
         #expect(decoded.summary.title == "Legacy")
 
         let renamed = decoded.renamingSpeaker(from: "Alice", to: "Alicia")
@@ -1069,9 +1070,12 @@ struct MeetingTranscriptionTests {
         let client = TalkFlowServerClient(session: makeSession())
         let baseURL = "https://talk.test.example.com"
 
-        let listed = try await client.listMeetings(baseURL: baseURL, token: "tok_cloud", limit: 25, offset: 5)
+        let deletedID = UUID(uuidString: "22222222-3333-4444-8555-666666667777")!
+        let listedPage = try await client.listMeetings(baseURL: baseURL, token: "tok_cloud", limit: 25, offset: 5)
+        let listed = listedPage.items
         #expect(listed.count == 1)
         #expect(listed[0].id == meetingID)
+        #expect(listed[0].revision == 1)
         #expect(listed[0].updatedAt != nil)
         #expect(listed[0].sourceFileName == "Campus Cyber.m4a")
         #expect(listed[0].participants.first?.name == "Youssef")
@@ -1080,6 +1084,8 @@ struct MeetingTranscriptionTests {
         #expect(listed[0].summary.actionItems.first?.due == "Demain")
         #expect(listed[0].actualUsage?.totalTokens == 620)
         #expect(listed[0].reconciliationNotes == "Intervenant 1 associé à Youssef.")
+        #expect(listedPage.deletedIDs.isEmpty)
+        _ = deletedID
 
         let recordToPut = listed[0]
         let upserted = try await client.upsertMeeting(baseURL: baseURL, token: "tok_cloud", record: recordToPut)
@@ -1093,6 +1099,7 @@ struct MeetingTranscriptionTests {
         #expect(sentBody["meeting_context"] as? String == "Sécurité")
         #expect(sentBody["model"] as? String == "gemini-3.8-flash")
         #expect(sentBody["reconciliation_notes"] as? String == "Intervenant 1 associé à Youssef.")
+        #expect(sentBody["expected_revision"] as? Int == 1)
         let sentSummary = try #require(sentBody["summary"] as? [String: Any])
         #expect(sentSummary["title"] as? String == "Point Cyber")
         #expect(sentSummary["executive_summary"] as? String == "Revue architecture.")
@@ -1107,5 +1114,265 @@ struct MeetingTranscriptionTests {
         await #expect(throws: TranscriptionError.self) {
             try await client.deleteMeeting(baseURL: baseURL, token: "tok_cloud", id: missingID)
         }
+    }
+
+    @Test("MeetingRecordStore.merge respects remoteDeletedIDs and pendingDeletedIDs tombstones")
+    func recordStoreMergeTombstonesAndPersistence() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MeetingTombstoneTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = MeetingRecordStore(fileURL: tempDir.appendingPathComponent("meetings.json"))
+
+        let remotelyDeletedID = UUID()
+        let locallyDeletedID = UUID()
+        let survivingID = UUID()
+
+        let remotelyDeleted = MeetingRecord(
+            id: remotelyDeletedID,
+            createdAt: Date(timeIntervalSince1970: 1_000),
+            updatedAt: Date(timeIntervalSince1970: 5_000),
+            sourceFileName: "del-remote.m4a",
+            durationSeconds: 60,
+            model: "gemini-3.8-flash",
+            segments: [],
+            summary: MeetingSummary(title: "Deleted Remotely", executiveSummary: "Should vanish")
+        )
+        let locallyDeleted = MeetingRecord(
+            id: locallyDeletedID,
+            createdAt: Date(timeIntervalSince1970: 2_000),
+            sourceFileName: "del-local.m4a",
+            durationSeconds: 60,
+            model: "gemini-3.8-flash",
+            segments: [],
+            summary: MeetingSummary(title: "Deleted Locally", executiveSummary: "Should stay deleted")
+        )
+        let surviving = MeetingRecord(
+            id: survivingID,
+            createdAt: Date(timeIntervalSince1970: 3_000),
+            sourceFileName: "keep.m4a",
+            durationSeconds: 60,
+            model: "gemini-3.8-flash",
+            segments: [],
+            summary: MeetingSummary(title: "Keep", executiveSummary: "OK")
+        )
+
+        store.upsert(remotelyDeleted)
+        store.upsert(locallyDeleted)
+        store.upsert(surviving)
+
+        // Delete locally -> creates tombstone in meetings_deleted.json
+        store.delete(id: locallyDeletedID)
+        #expect(store.loadPendingDeletedIDs() == [locallyDeletedID])
+
+        let mergeResult = MeetingRecordStore.merge(
+            local: store.load(),
+            remote: [locallyDeleted, surviving],
+            remoteDeletedIDs: [remotelyDeletedID],
+            pendingDeletedIDs: store.loadPendingDeletedIDs()
+        )
+        #expect(mergeResult.merged.map(\.id) == [survivingID])
+        #expect(mergeResult.toUpload.isEmpty)
+
+        store.clearAll()
+        #expect(store.load().isEmpty)
+        #expect(store.loadPendingDeletedIDs().isEmpty)
+    }
+
+    @Test("TalkFlowServerClient decodes deleted_ids, revision and maps 409/410 errors")
+    func serverClientDeletedIDsRevisionAndConflictErrors() async throws {
+        defer { MeetingMockURLProtocol.reset() }
+
+        let deletedID = UUID(uuidString: "33333333-4444-4555-8666-777777778888")!
+        let conflictID = UUID(uuidString: "44444444-5555-4666-8777-888888889999")!
+        let goneID = UUID(uuidString: "55555555-6666-4777-8888-999999990000")!
+
+        MeetingMockURLProtocol.setHandler { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET" && path == "/v1/meetings" {
+                let json = """
+                {
+                  "items": [
+                    {
+                      "id": "\(conflictID.uuidString.lowercased())",
+                      "created_at": "2026-12-16T10:00:00Z",
+                      "source_file_name": "rev.m4a",
+                      "duration_seconds": 60,
+                      "model": "gemini-3.8-flash",
+                      "segments": [],
+                      "summary": {"title": "Rev", "executive_summary": "OK"},
+                      "revision": 4
+                    }
+                  ],
+                  "total": 1,
+                  "deleted_ids": ["\(deletedID.uuidString.lowercased())"]
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(json.utf8))
+            }
+            if request.httpMethod == "PUT" && path.contains(conflictID.uuidString.lowercased()) {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(#"{"detail":"Revision mismatch"}"#.utf8))
+            }
+            if request.httpMethod == "PUT" && path.contains(goneID.uuidString.lowercased()) {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 410, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            throw URLError(.badURL)
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        let baseURL = "https://talk.test.example.com"
+
+        let page = try await client.listMeetings(baseURL: baseURL, token: "tok")
+        #expect(page.deletedIDs == [deletedID])
+        #expect(page.items.first?.revision == 4)
+
+        let conflictRecord = page.items[0]
+        await #expect(throws: TranscriptionError.serverError(statusCode: 409, message: "Revision mismatch")) {
+            _ = try await client.upsertMeeting(baseURL: baseURL, token: "tok", record: conflictRecord)
+        }
+
+        let goneRecord = MeetingRecord(
+            id: goneID,
+            sourceFileName: "gone.m4a",
+            durationSeconds: 30,
+            model: "gemini-3.8-flash",
+            segments: [],
+            summary: MeetingSummary(title: "Gone", executiveSummary: "")
+        )
+        do {
+            _ = try await client.upsertMeeting(baseURL: baseURL, token: "tok", record: goneRecord)
+            Issue.record("Expected 410 error")
+        } catch TranscriptionError.serverError(statusCode: 410, message: let msg) {
+            #expect(!msg.isEmpty)
+        }
+    }
+
+    @Test("MeetingTranscriptionService truncates previousContext <= 3800 keeping latest turns and meetingContext <= 2000")
+    func contextTruncationBounds() {
+        let longText = String(repeating: "Mot ", count: 1_500) // 6,000 chars
+        let segments = [
+            MeetingSegment(startSeconds: 0, endSeconds: 10, speaker: "Alice", text: "ANCIEN_DEBUT " + longText),
+            MeetingSegment(startSeconds: 10, endSeconds: 20, speaker: "Bob", text: longText + " DERNIERE_REPLIQUE"),
+        ]
+        let prev = MeetingTranscriptionService.buildPreviousContext(from: segments)
+        #expect(prev.count <= 3_800)
+        #expect(prev.contains("DERNIERE_REPLIQUE"))
+
+        let longMeetingContext = String(repeating: "Contexte ", count: 500) // 4,500 chars
+        let truncatedCtx = MeetingTranscriptionService.truncatedMeetingContext(longMeetingContext)
+        #expect(truncatedCtx.count == 2_000)
+    }
+
+    @Test("MeetingTranscriptionService retries transient 503 errors and resumes from segment checkpoint")
+    func retry503AndCheckpointResume() async throws {
+        defer { MeetingMockURLProtocol.reset() }
+
+        let tempCheckpointDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MeetingCheckpointTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempCheckpointDir) }
+
+        let chunkCalls = LockedBox<[Int]>([])
+        let shouldFailChunk1 = LockedBox<Bool>(true)
+        let chunk0AttemptsBefore200 = LockedBox<Int>(0)
+
+        MeetingMockURLProtocol.setHandler { request in
+            let path = request.url?.path ?? ""
+            if path == "/v1/meetings/transcribe-chunk" {
+                let body = try #require(requestBodyData(from: request))
+                let text = String(decoding: body, as: UTF8.self)
+                let isChunk0 = text.contains("name=\"chunk_index\"\r\n\r\n0\r\n")
+                let chunkIndex = isChunk0 ? 0 : 1
+                chunkCalls.withLock { $0.append(chunkIndex) }
+
+                if isChunk0 {
+                    // Fail twice with 503, then succeed on 3rd attempt
+                    let attempt = chunk0AttemptsBefore200.withLock { val -> Int in
+                        val += 1
+                        return val
+                    }
+                    if attempt <= 2 {
+                        let resp = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                        return (resp, Data(#"{"detail":"Service unavailable"}"#.utf8))
+                    }
+                    let json = """
+                    {
+                      "segments": [{"start_seconds": 0.0, "end_seconds": 5.0, "speaker": "Alice", "text": "Segment zéro"}],
+                      "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "estimated_cost_usd": 0.001}
+                    }
+                    """
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (resp, Data(json.utf8))
+                } else {
+                    if shouldFailChunk1.withLock({ $0 }) {
+                        // Return non-retryable 400 to halt run 1 after chunk 0 checkpoint was written
+                        let resp = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                        return (resp, Data(#"{"detail":"Simulated failure"}"#.utf8))
+                    }
+                    let json = """
+                    {
+                      "segments": [{"start_seconds": 60.0, "end_seconds": 65.0, "speaker": "Bob", "text": "Segment un"}],
+                      "usage": {"input_tokens": 150, "output_tokens": 30, "total_tokens": 180, "estimated_cost_usd": 0.002}
+                    }
+                    """
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (resp, Data(json.utf8))
+                }
+            }
+            if path == "/v1/meetings/reconcile-speakers" {
+                let json = #"{"speaker_map":[],"segment_overrides":[],"notes":"","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"estimated_cost_usd":0}}"#
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(json.utf8))
+            }
+            if path == "/v1/meetings/summarize" {
+                let json = #"{"title":"Resumed","executive_summary":"OK","key_points":[],"decisions":[],"action_items":[],"usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60,"estimated_cost_usd":0.0005}}"#
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(json.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let service = MeetingTranscriptionService(
+            session: makeSession(),
+            retryDelays: [0.01, 0.02, 0.04],
+            checkpointDirectoryURL: tempCheckpointDir
+        )
+        let chunks = [
+            MeetingAudioChunk(data: Data([0x01]), audioFormat: "m4a", offsetSeconds: 0, durationSeconds: 60, chunkIndex: 0, totalChunks: 2),
+            MeetingAudioChunk(data: Data([0x02]), audioFormat: "m4a", offsetSeconds: 60, durationSeconds: 60, chunkIndex: 1, totalChunks: 2),
+        ]
+        let req = MeetingTranscriptionRequest(
+            sourceFileName: "resume.m4a",
+            totalDurationSeconds: 120,
+            chunks: chunks,
+            provider: .talkflowServer,
+            model: "gemini-3.8-flash",
+            apiKeyOrToken: "tok_retry",
+            serverBaseURL: "https://talk.test.example.com"
+        )
+
+        // Run 1: Chunk 0 retries 503 twice then succeeds and checkpoints; Chunk 1 fails with 400
+        await #expect(throws: TranscriptionError.self) {
+            _ = try await service.transcribeAndSummarize(req)
+        }
+        #expect(chunkCalls.withLock { $0 } == [0, 0, 0, 1])
+
+        let checkpointFiles = try FileManager.default.contentsOfDirectory(at: tempCheckpointDir, includingPropertiesForKeys: nil)
+        #expect(checkpointFiles.count == 1)
+
+        // Run 2: Resume same meeting -> Chunk 0 must NOT be called again!
+        shouldFailChunk1.withLock { $0 = false }
+        chunkCalls.withLock { $0.removeAll() }
+
+        let record = try await service.transcribeAndSummarize(req)
+        #expect(chunkCalls.withLock { $0 } == [1])
+        #expect(record.segments.map(\.text) == ["Segment zéro", "Segment un"])
+        #expect(record.actualUsage?.totalTokens == 360)
+
+        // Checkpoint must be cleaned up after completion
+        let remainingFiles = try FileManager.default.contentsOfDirectory(at: tempCheckpointDir, includingPropertiesForKeys: nil)
+        #expect(remainingFiles.isEmpty)
     }
 }

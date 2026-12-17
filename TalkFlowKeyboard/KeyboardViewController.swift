@@ -173,7 +173,10 @@ final class KeyboardViewController: UIInputViewController {
     private var cachedConfig: SharedKeyboardTranscriptionConfig?
     private var hasRemoteFlowSession = false
     private var remoteTranscribingPollTask: Task<Void, Never>?
+    private var remoteRecordingPollTask: Task<Void, Never>?
+    private var isPairingInProgress = false
     private static let maxKeyboardRecordingSeconds = 240 // 4 min (~7.6 MB PCM, safely under 10 MB inline API cap)
+    private static let pendingAudioMaxAgeSeconds: TimeInterval = 86_400 // 24 h
 
     // Native iPhone UILexicon (Contacts + Text Replacements) + TalkFlow personal dictionary + learned words
     private var lexiconReplacements: [String: String] = [:]
@@ -253,6 +256,7 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.onAccentReplaceTap = { [weak self] accent in self?.handleAccentReplaceTap(accent) }
         topBarView.onCloseAccents = { [weak self] in self?.setActiveAccents([]) }
         topBarView.onInsertAvailableText = { [weak self] text in self?.insertDictatedText(text) }
+        topBarView.onRetryPendingAudio = { [weak self] in self?.retryLatestPendingAudio() }
         topBarView.onCycleOneHandedMode = { [weak self] in self?.cycleOneHandedMode() }
         topBarView.onTogglePrivateMode = { [weak self] in self?.togglePrivateMode() }
         contentContainerView.addSubview(topBarView)
@@ -356,6 +360,7 @@ final class KeyboardViewController: UIInputViewController {
         if hasFullAccess {
             userProfile = bridge.readUserProfile()
             loadCachedTranscriptionConfig()
+            refreshPendingAudioRetryBanner()
             probeHostConfigAndSession()
         }
 
@@ -374,6 +379,7 @@ final class KeyboardViewController: UIInputViewController {
         if hasFullAccess && cachedConfig == nil {
             probeHostConfigAndSession()
         }
+        attemptOneTapPairingIfNeeded()
     }
 
     @objc private func handleHostWillEnterForeground() {
@@ -412,6 +418,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         stopBackspaceRepeat()
         stopRecordingTimer()
+        remoteTranscribingPollTask?.cancel()
+        remoteTranscribingPollTask = nil
         suggestionTask?.cancel()
         statusTask?.cancel()
 
@@ -483,6 +491,7 @@ final class KeyboardViewController: UIInputViewController {
         cachedAutoCorrectCheck = nil
         refreshFieldTraitsAndSync(forceAutoCapReset: true, respectManualOverride: !contextMoved)
         scheduleSuggestionUpdate(delayMs: 35)
+        attemptOneTapPairingIfNeeded()
     }
 
     override func textWillChange(_ textInput: (any UITextInput)?) {
@@ -508,6 +517,7 @@ final class KeyboardViewController: UIInputViewController {
         cachedAutoCorrectCheck = nil
         refreshFieldTraitsAndSync(forceAutoCapReset: true, respectManualOverride: !contextChanged)
         scheduleSuggestionUpdate(delayMs: 40)
+        attemptOneTapPairingIfNeeded()
     }
 
     private func refreshFieldTraitsAndSync(forceAutoCapReset: Bool, respectManualOverride: Bool = true) {
@@ -1020,24 +1030,51 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    private func attemptOneTapPairingIfNeeded() {
+        guard !bridge.isAppGroupAvailable, hasFullAccess, !isPairingInProgress else { return }
+        guard let before = textDocumentProxy.documentContextBeforeInput,
+              before.hasSuffix("TFPAIR:")
+        else { return }
+        isPairingInProgress = true
+        let token = SharedTranscriptionBridge.generateRandomBridgeToken()
+        bridge.savePairedBridgeToken(token)
+        flowClient = FlowSessionClient(authToken: token)
+        recordExpectedLocalEdit(contextBefore: before, inserted: token)
+        textDocumentProxy.insertText(token)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self else { return }
+            self.isPairingInProgress = false
+            self.probeHostConfigAndSession()
+        }
+    }
+
     private func probeHostConfigAndSession() {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            async let fetchedConfig = self.flowClient.fetchConfig(timeout: 0.5)
+            async let fetchedConfigResult = self.flowClient.fetchConfigResult(timeout: 0.5)
             async let healthCheck = self.flowClient.checkHealth(timeout: 0.5)
 
-            let fresh = await fetchedConfig
+            let configResult = await fetchedConfigResult
             let health = await healthCheck
-            if let fresh, Self.isAcceptableConfig(fresh) {
-                let wasDisconnected = self.cachedConfig == nil || self.cachedConfig?.apiKey != fresh.apiKey
-                self.cachedConfig = fresh
-                self.persistLocalConfig(fresh)
-                if wasDisconnected && self.dictationMode == .idle {
-                    self.flashStatus("✓ Clavier connecté")
+            switch configResult {
+            case .config(let fresh):
+                if Self.isAcceptableConfig(fresh) {
+                    let wasDisconnected = self.cachedConfig == nil || self.cachedConfig?.apiKey != fresh.apiKey
+                    self.cachedConfig = fresh
+                    self.persistLocalConfig(fresh)
+                    self.refreshPendingAudioRetryBanner()
+                    if wasDisconnected && self.dictationMode == .idle {
+                        self.flashStatus("✓ Clavier connecté")
+                    }
                 }
-            } else if health != nil {
-                // The host app answered but has no TalkFlow session: it logged out or the session expired.
+            case .noSession:
+                // Host app explicitly returned 404 (no TalkFlow session): purge keyboard cache.
                 self.purgeCachedTranscriptionConfig()
+                self.refreshPendingAudioRetryBanner()
+            case .unauthorized, .unreachable:
+                // Never purge Keychain cache on simple timeout/network error or unauthenticated loopback.
+                break
             }
             if let health, health.active {
                 self.hasRemoteFlowSession = true
@@ -1061,6 +1098,49 @@ final class KeyboardViewController: UIInputViewController {
                 self.hasRemoteFlowSession = false
             }
         }
+    }
+
+    private func refreshPendingAudioRetryBanner() {
+        guard !bridge.isAppGroupAvailable else {
+            topBarView.setPendingRetryTitle(nil)
+            return
+        }
+        let validRecords = pendingAudioStore.purgeExpired(maxAgeSeconds: Self.pendingAudioMaxAgeSeconds)
+        if !validRecords.isEmpty, let config = cachedConfig, Self.isAcceptableConfig(config) {
+            topBarView.setPendingRetryTitle("Réessayer la dictée")
+        } else {
+            topBarView.setPendingRetryTitle(nil)
+        }
+    }
+
+    private func retryLatestPendingAudio() {
+        guard dictationMode == .idle,
+              hasFullAccess,
+              !bridge.isAppGroupAvailable,
+              let config = cachedConfig,
+              Self.isAcceptableConfig(config)
+        else { return }
+        let validRecords = pendingAudioStore.purgeExpired(maxAgeSeconds: Self.pendingAudioMaxAgeSeconds)
+        guard let pending = validRecords.first,
+              let wavData = pendingAudioStore.readAudioData(for: pending.id)
+        else {
+            topBarView.setPendingRetryTitle(nil)
+            return
+        }
+        statusTask?.cancel()
+        topBarView.setStatusMessage(nil)
+        topBarView.setPendingRetryTitle(nil)
+        triggerKeyHaptic(strong: true)
+        Self.runCrashProofSessionTranscription(
+            wavData: wavData,
+            durationSeconds: pending.durationSeconds,
+            config: config,
+            style: pending.style,
+            bridge: bridge,
+            pendingStore: pendingAudioStore,
+            client: transcriptionClient,
+            existingPendingID: pending.id
+        )
     }
 
     // MARK: - Zero-Switch In-Keyboard Dictation (Lazy WebAudioCapture + 5s Auto-Stop + Rotation Continuity)
@@ -1221,26 +1301,7 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         setDictationMode(.transcribing)
-        let flowClient = self.flowClient
-        KeyboardDictationSession.shared.activeTranscriptionTask = Task { @MainActor in
-            let resp = await flowClient.stopAndTranscribe()
-            let session = KeyboardDictationSession.shared
-            session.dictationMode = .idle
-            session.recordingSeconds = 0
-            session.activeTranscriptionTask = nil
-            guard let controller = session.activeController else { return }
-            controller.setDictationMode(.idle)
-            guard let resp else {
-                controller.hasRemoteFlowSession = false
-                controller.flashStatus("Session expirée")
-                return
-            }
-            if resp.ok, let text = resp.text, !text.isEmpty {
-                controller.insertDictatedText(text)
-            } else {
-                controller.flashStatus(resp.error ?? "Erreur transcription")
-            }
-        }
+        fetchRemoteStopResultFromHost()
     }
 
     private func cancelInPlaceDictation(statusMessage: String? = nil) {
@@ -1317,21 +1378,28 @@ final class KeyboardViewController: UIInputViewController {
         style: DictationStyle,
         bridge: SharedTranscriptionBridge,
         pendingStore: PendingAudioStore,
-        client: TranscriptionClient
+        client: TranscriptionClient,
+        existingPendingID: UUID? = nil
     ) {
         let session = KeyboardDictationSession.shared
         session.dictationMode = .transcribing
         session.activeController?.setDictationMode(.transcribing)
 
-        // Write-ahead persistence BEFORE network upload: guarantees recovery in TalkFlow History if killed mid-flight
-        let writeAheadRecord = pendingStore.save(
-            audioData: wavData,
-            durationSeconds: durationSeconds,
-            style: style,
-            audioFormat: "wav",
-            lastError: "Transcription interrompue, appuie sur Réessayer",
-            sourceWasKeyboard: true
-        )
+        // Write-ahead persistence BEFORE network upload: guarantees recovery in TalkFlow History (or keyboard) if killed mid-flight
+        let writeAheadRecord: PendingAudioRecord?
+        if let existingPendingID,
+           let existing = pendingStore.load().first(where: { $0.id == existingPendingID }) {
+            writeAheadRecord = existing
+        } else {
+            writeAheadRecord = pendingStore.save(
+                audioData: wavData,
+                durationSeconds: durationSeconds,
+                style: style,
+                audioFormat: "wav",
+                lastError: "Transcription interrompue, appuie sur Réessayer",
+                sourceWasKeyboard: true
+            )
+        }
         let effectivePrompt = config.effectiveSystemPrompt(for: style)
 
         session.activeTranscriptionTask = Task { @MainActor in
@@ -1378,10 +1446,11 @@ final class KeyboardViewController: UIInputViewController {
 
                 if let controller = activeSession.activeController, activeSession.isVisible {
                     controller.setDictationMode(.idle)
+                    controller.refreshPendingAudioRetryBanner()
                     controller.insertDictatedText(text, markBridgeID: payload.id)
                 }
             } catch {
-                // Keep the write-ahead WAV on disk and record the exact failure reason for 1-tap retry in TalkFlow History
+                // Keep the write-ahead WAV on disk and record the exact failure reason for 1-tap retry
                 if let savedID = writeAheadRecord?.id {
                     pendingStore.updateError(id: savedID, message: error.localizedDescription)
                 } else {
@@ -1403,13 +1472,73 @@ final class KeyboardViewController: UIInputViewController {
                 }
                 if let controller = activeSession.activeController {
                     controller.setDictationMode(.idle)
-                    let status: String
                     if loginRequired {
-                        status = "Connecte-toi dans l'app TalkFlow"
+                        controller.topBarView.setPendingRetryTitle(nil)
+                        controller.flashStatus("Connecte-toi dans l'app TalkFlow")
+                    } else if !bridge.isAppGroupAvailable {
+                        controller.statusTask?.cancel()
+                        controller.topBarView.setStatusMessage(nil)
+                        controller.topBarView.setPendingRetryTitle("Échec réseau — Réessayer")
                     } else {
-                        status = "Audio sauvé (Réessayer dans TalkFlow)"
+                        controller.flashStatus("Audio sauvé (Réessayer dans TalkFlow)")
                     }
-                    controller.flashStatus(status)
+                }
+            }
+        }
+    }
+
+    private func fetchRemoteStopResultFromHost() {
+        stopRecordingTimer()
+        setDictationMode(.transcribing)
+        let flowClient = self.flowClient
+        KeyboardDictationSession.shared.activeTranscriptionTask = Task { @MainActor in
+            let resp = await flowClient.stopAndTranscribe()
+            let session = KeyboardDictationSession.shared
+            session.dictationMode = .idle
+            session.recordingSeconds = 0
+            session.activeTranscriptionTask = nil
+            guard let controller = session.activeController else { return }
+            controller.setDictationMode(.idle)
+            guard let resp else {
+                controller.hasRemoteFlowSession = false
+                controller.flashStatus("Session expirée")
+                return
+            }
+            if resp.ok, let text = resp.text, !text.isEmpty {
+                let markID = resp.payloadID.flatMap(UUID.init(uuidString:))
+                if let markID, controller.bridge.isMarkedInserted(id: markID) {
+                    return
+                }
+                controller.insertDictatedText(text, markBridgeID: markID)
+            } else if let error = resp.error, error != "Aucun enregistrement actif" {
+                controller.flashStatus(error)
+            }
+        }
+    }
+
+    private func startRemoteRecordingHealthPoll() {
+        remoteRecordingPollTask?.cancel()
+        remoteRecordingPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, let self else { return }
+                guard self.dictationMode == .recording,
+                      !self.dictationSession.usingWebAudioCapture
+                else { return }
+
+                guard let health = await self.flowClient.checkHealth(timeout: 0.5) else {
+                    continue
+                }
+                switch health.status {
+                case .recording:
+                    if health.elapsedSeconds > self.recordingSeconds {
+                        self.recordingSeconds = health.elapsedSeconds
+                        self.dictationSession.recordingSeconds = health.elapsedSeconds
+                        self.topBarView.updateRecordingSeconds(health.elapsedSeconds)
+                    }
+                case .transcribing, .idle:
+                    self.fetchRemoteStopResultFromHost()
+                    return
                 }
             }
         }
@@ -1428,9 +1557,13 @@ final class KeyboardViewController: UIInputViewController {
                 else { return }
                 let health = await self.flowClient.checkHealth(timeout: 0.5)
                 guard let health, health.active, health.status == .transcribing else {
-                    self.setDictationMode(.idle)
-                    if health == nil {
-                        self.hasRemoteFlowSession = false
+                    if let health, health.status == .idle {
+                        self.fetchRemoteStopResultFromHost()
+                    } else {
+                        self.setDictationMode(.idle)
+                        if health == nil {
+                            self.hasRemoteFlowSession = false
+                        }
                     }
                     return
                 }
@@ -1461,6 +1594,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private func startRecordingTimer() {
         stopRecordingTimer()
+        if !dictationSession.usingWebAudioCapture {
+            startRemoteRecordingHealthPoll()
+        }
         recordingTimerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -1486,6 +1622,8 @@ final class KeyboardViewController: UIInputViewController {
     private func stopRecordingTimer() {
         recordingTimerTask?.cancel()
         recordingTimerTask = nil
+        remoteRecordingPollTask?.cancel()
+        remoteRecordingPollTask = nil
     }
 
     // MARK: - Debounced Cached Bilingual FR/EN Auto-Correction
@@ -1704,6 +1842,11 @@ final class KeyboardViewController: UIInputViewController {
         if let rawToken = KeyboardLayoutEngine.currentRawTokenBeforeCursor(contextBeforeInput: resolvedContext),
            let shortcutExpansion = lexiconReplacements[rawToken.lowercased()],
            !ignoredWords.contains(rawToken.lowercased()) {
+            recordExpectedLocalEdit(
+                contextBefore: resolvedContext,
+                deletedCount: rawToken.count,
+                inserted: shortcutExpansion
+            )
             for _ in 0..<rawToken.count {
                 textDocumentProxy.deleteBackward()
             }
