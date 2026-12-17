@@ -427,12 +427,16 @@ public final class SharedTranscriptionBridge {
         return Self.derivedFallbackBridgeToken(bundleIdentifier: Bundle.main.bundleIdentifier)
     }
 
-    public static func derivedFallbackBridgeToken(bundleIdentifier: String?) -> String {
+    public static func normalizedRootBundleID(from bundleIdentifier: String?) -> String {
         let trimmed = (bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped = trimmed.hasSuffix(".keyboard")
-            ? String(trimmed.dropLast(".keyboard".count))
-            : trimmed
-        let rootBundleID = stripped.isEmpty ? "com.youssef.talkflow" : stripped
+        guard !trimmed.isEmpty else { return "com.youssef.talkflow" }
+        let segments = trimmed.split(separator: ".").filter { $0 != "keyboard" }
+        let normalized = segments.joined(separator: ".")
+        return normalized.isEmpty ? "com.youssef.talkflow" : normalized
+    }
+
+    public static func derivedFallbackBridgeToken(bundleIdentifier: String?) -> String {
+        let rootBundleID = normalizedRootBundleID(from: bundleIdentifier)
         let digest = SHA256.hash(data: Data("talkflow.sidestore.loopback.v1:\(rootBundleID)".utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
@@ -552,12 +556,7 @@ public final class SharedTranscriptionBridge {
         }
 
         if let bundleID = bundle.bundleIdentifier, !bundleID.isEmpty {
-            let rootBundleID: String
-            if bundleID.hasSuffix(".keyboard") {
-                rootBundleID = String(bundleID.dropLast(".keyboard".count))
-            } else {
-                rootBundleID = bundleID
-            }
+            let rootBundleID = normalizedRootBundleID(from: bundleID)
             candidates.append("group.\(rootBundleID)")
         }
 
