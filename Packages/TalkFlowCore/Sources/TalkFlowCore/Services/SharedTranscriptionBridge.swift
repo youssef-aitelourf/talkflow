@@ -400,6 +400,8 @@ public final class SharedTranscriptionBridge {
 
     /// Per-install random 256-bit secret shared strictly between TalkFlowApp and TalkFlowKeyboard
     /// to authenticate local loopback FlowSessionServer calls.
+    /// When no App Group container or UserDefaults suite is provisioned (e.g. free SideStore builds),
+    /// falls back to a deterministic per-install token derived from the root bundle identifier.
     public func loadOrCreateFlowBridgeToken() -> String {
         if let dir = ensureSecureContainerDir() {
             let tokenURL = dir.appendingPathComponent(Self.bridgeAuthTokenFileName)
@@ -413,13 +415,26 @@ public final class SharedTranscriptionBridge {
             Self.excludeFromBackup(tokenURL)
             return generated
         }
-        let fallbackKey = "talkflow.bridge.flowToken.v1"
-        if let existing = defaults?.string(forKey: fallbackKey), existing.count >= 32 {
-            return existing
+        if let defaults {
+            let fallbackKey = "talkflow.bridge.flowToken.v1"
+            if let existing = defaults.string(forKey: fallbackKey), existing.count >= 32 {
+                return existing
+            }
+            let generated = Self.randomHexToken(byteCount: 32)
+            defaults.set(generated, forKey: fallbackKey)
+            return generated
         }
-        let generated = Self.randomHexToken(byteCount: 32)
-        defaults?.set(generated, forKey: fallbackKey)
-        return generated
+        return Self.derivedFallbackBridgeToken(bundleIdentifier: Bundle.main.bundleIdentifier)
+    }
+
+    public static func derivedFallbackBridgeToken(bundleIdentifier: String?) -> String {
+        let trimmed = (bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = trimmed.hasSuffix(".keyboard")
+            ? String(trimmed.dropLast(".keyboard".count))
+            : trimmed
+        let rootBundleID = stripped.isEmpty ? "com.youssef.talkflow" : stripped
+        let digest = SHA256.hash(data: Data("talkflow.sidestore.loopback.v1:\(rootBundleID)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     private func ensureSecureContainerDir() -> URL? {

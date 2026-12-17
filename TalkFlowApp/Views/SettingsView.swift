@@ -19,6 +19,8 @@ struct SettingsView: View {
     @State private var newSnippetExpansion: String = ""
     @State private var showResetCorrectorAlert: Bool = false
     @State private var correctorResetFeedback: String?
+    @State private var keyboardSyncProbeText: String = ""
+    @FocusState private var isKeyboardSyncProbeFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -182,6 +184,29 @@ struct SettingsView: View {
                 Text(viewModel.isAppGroupActive ? "OK" : "Indisponible")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(viewModel.isAppGroupActive ? .green : .orange)
+            }
+
+            if !viewModel.isAppGroupActive && viewModel.isServerLoggedIn {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Touche ici avec le clavier TalkFlow…", text: $keyboardSyncProbeText)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($isKeyboardSyncProbeFocused)
+                        .simultaneousGesture(
+                            TapGesture().onEnded {
+                                viewModel.activateBackgroundBridge()
+                            }
+                        )
+                        .onChange(of: isKeyboardSyncProbeFocused) { _, isFocused in
+                            if isFocused {
+                                viewModel.activateBackgroundBridge()
+                            }
+                        }
+
+                    Text("Sous SideStore sans App Group, touche ce champ avec le clavier TalkFlow pour lui transmettre ta session en 1 seconde.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
             }
         } footer: {
             Text("Sous SideStore, ce pont peut être indisponible : l'historique et les stats viennent alors uniquement de ton compte TalkFlow.")

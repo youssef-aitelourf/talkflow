@@ -1026,8 +1026,12 @@ final class KeyboardViewController: UIInputViewController {
             let fresh = await fetchedConfig
             let health = await healthCheck
             if let fresh, Self.isAcceptableConfig(fresh) {
+                let wasDisconnected = self.cachedConfig == nil || self.cachedConfig?.apiKey != fresh.apiKey
                 self.cachedConfig = fresh
                 self.persistLocalConfig(fresh)
+                if wasDisconnected && self.dictationMode == .idle {
+                    self.flashStatus("✓ Clavier connecté")
+                }
             } else if health != nil {
                 // The host app answered but has no TalkFlow session: it logged out or the session expired.
                 self.purgeCachedTranscriptionConfig()
