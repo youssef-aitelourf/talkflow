@@ -3,6 +3,7 @@ import TalkFlowCore
 
 enum MacSidebarTab: String, CaseIterable, Identifiable {
     case home = "Accueil"
+    case meetings = "Réunions"
     case history = "Historique"
     case stats = "Stats"
     case dictionary = "Dictionnaire"
@@ -13,6 +14,7 @@ enum MacSidebarTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .home: "waveform"
+        case .meetings: "person.2.wave.2"
         case .history: "clock"
         case .stats: "chart.bar.xaxis"
         case .dictionary: "text.book.closed"
@@ -23,6 +25,7 @@ enum MacSidebarTab: String, CaseIterable, Identifiable {
 
 struct MainWindowView: View {
     @Bindable var viewModel: MacDictationViewModel
+    @Bindable var meetingViewModel: MacMeetingViewModel
     @State private var selectedTab: MacSidebarTab = .home
 
     var body: some View {
@@ -37,6 +40,8 @@ struct MainWindowView: View {
             switch selectedTab {
             case .home:
                 MacHomeTabView(viewModel: viewModel)
+            case .meetings:
+                MacMeetingsTabView(viewModel: meetingViewModel, dictationViewModel: viewModel)
             case .history:
                 MacHistoryTabView(viewModel: viewModel)
             case .stats:

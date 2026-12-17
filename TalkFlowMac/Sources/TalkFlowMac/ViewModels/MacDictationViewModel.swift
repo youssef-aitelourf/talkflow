@@ -87,6 +87,7 @@ final class MacDictationViewModel {
     private(set) var hudToastIsError: Bool = false
     private(set) var isServerLoggedIn: Bool = false
     private(set) var serverUser: ServerUser?
+    private(set) var availableServerModels: [ServerModel] = []
     private(set) var serverStats: ServerStats?
     private(set) var isLoadingStats: Bool = false
     private(set) var isLoadingHistory: Bool = false
@@ -686,6 +687,25 @@ final class MacDictationViewModel {
         return token
     }
 
+    /// Reads the stored session token or direct API key for the requested provider.
+    func credential(for provider: TranscriptionProvider) -> String {
+        if provider == .talkflowServer {
+            return serverToken()
+        }
+        return (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+    }
+
+    /// Saves a direct-provider API key (Google AI Studio / OpenRouter) into the Keychain.
+    func saveDirectAPIKey(_ key: String, for provider: TranscriptionProvider) throws {
+        guard !provider.usesSessionToken else { return }
+        try secretStore.saveSecret(key, for: provider.keychainAccount)
+    }
+
+    /// Handles a server session expiration from auxiliary features (e.g., Meetings).
+    func handleAuxiliaryServerError(_ error: Error) {
+        handleServerSessionError(error)
+    }
+
     func refreshLoginState() {
         isServerLoggedIn = !serverToken().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -758,9 +778,11 @@ final class MacDictationViewModel {
 
     func fetchServerModelCatalog() async throws -> ServerModelsListResponse {
         let baseURL = settings.resolvedTalkflowServerBaseURL
-        return try await withServerToken { token in
+        let response = try await withServerToken { token in
             try await self.client.talkFlowServerAPI.listModels(baseURL: baseURL, token: token)
         }
+        availableServerModels = response.models
+        return response
     }
 
     func selectServerTranscriptionModel(id: String) async throws {
@@ -802,6 +824,7 @@ final class MacDictationViewModel {
         cachedServerToken = ""
         serverUser = nil
         serverAccountStore.clear()
+        availableServerModels = []
         statsCacheStore.clear()
         serverStats = nil
         statsErrorMessage = nil
