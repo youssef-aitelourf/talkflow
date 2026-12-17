@@ -177,6 +177,94 @@ public struct MeetingSummary: Codable, Hashable, Sendable {
     }
 }
 
+public struct MeetingSpeakerMapping: Codable, Hashable, Sendable {
+    public var fromLabel: String
+    public var toSpeaker: String
+
+    public init(fromLabel: String, toSpeaker: String) {
+        self.fromLabel = fromLabel
+        self.toSpeaker = toSpeaker
+    }
+}
+
+public struct MeetingSpeakerOverride: Codable, Hashable, Sendable {
+    public var index: Int
+    public var speaker: String
+
+    public init(index: Int, speaker: String) {
+        self.index = index
+        self.speaker = speaker
+    }
+}
+
+public struct MeetingSpeakerReconciliation: Codable, Hashable, Sendable {
+    public var speakerMap: [MeetingSpeakerMapping]
+    public var segmentOverrides: [MeetingSpeakerOverride]
+    public var notes: String
+
+    public init(
+        speakerMap: [MeetingSpeakerMapping] = [],
+        segmentOverrides: [MeetingSpeakerOverride] = [],
+        notes: String = ""
+    ) {
+        self.speakerMap = speakerMap
+        self.segmentOverrides = segmentOverrides
+        self.notes = notes
+    }
+
+    /// Applies global label mappings first, then targeted segment index overrides,
+    /// without ever modifying segment text or timestamps.
+    public func applying(to segments: [MeetingSegment]) -> [MeetingSegment] {
+        guard !segments.isEmpty else { return [] }
+        let lookup = buildSpeakerLookup()
+
+        var result = segments.map { segment -> MeetingSegment in
+            guard let mapped = mappedSpeaker(for: segment.speaker, using: lookup) else {
+                return segment
+            }
+            var copy = segment
+            copy.speaker = mapped
+            return copy
+        }
+
+        for item in segmentOverrides {
+            guard item.index >= 0, item.index < result.count else { continue }
+            let trimmedSpeaker = item.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedSpeaker.isEmpty else { continue }
+            result[item.index].speaker = trimmedSpeaker
+        }
+
+        return result
+    }
+
+    /// Applies `speakerMap` to a single label (e.g. an action item owner) when not regenerating the summary.
+    func applyingSpeakerMap(to label: String) -> String {
+        mappedSpeaker(for: label, using: buildSpeakerLookup()) ?? label
+    }
+
+    private func buildSpeakerLookup() -> (exact: [String: String], folded: [String: String]) {
+        var exact: [String: String] = [:]
+        var folded: [String: String] = [:]
+        for mapping in speakerMap {
+            let from = mapping.fromLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let to = mapping.toSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !from.isEmpty, !to.isEmpty else { continue }
+            exact[from] = to
+            folded[from.lowercased()] = to
+        }
+        return (exact, folded)
+    }
+
+    private func mappedSpeaker(
+        for label: String,
+        using lookup: (exact: [String: String], folded: [String: String])
+    ) -> String? {
+        let current = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty else { return nil }
+        return lookup.exact[current] ?? lookup.folded[current.lowercased()]
+    }
+}
+
 public struct MeetingTokenUsage: Codable, Hashable, Sendable {
     public var inputTokens: Int
     public var outputTokens: Int
@@ -356,6 +444,7 @@ public struct MeetingExportMetadataItem: Hashable, Sendable {
 public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let createdAt: Date
+    public var updatedAt: Date?
     public var sourceFileName: String
     public var durationSeconds: Double
     public var participants: [MeetingParticipant]
@@ -364,10 +453,12 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
     public var segments: [MeetingSegment]
     public var summary: MeetingSummary
     public var actualUsage: MeetingTokenUsage?
+    public var reconciliationNotes: String?
 
     public init(
         id: UUID = UUID(),
         createdAt: Date = Date(),
+        updatedAt: Date? = nil,
         sourceFileName: String,
         durationSeconds: Double,
         participants: [MeetingParticipant] = [],
@@ -375,10 +466,12 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
         model: String,
         segments: [MeetingSegment],
         summary: MeetingSummary,
-        actualUsage: MeetingTokenUsage? = nil
+        actualUsage: MeetingTokenUsage? = nil,
+        reconciliationNotes: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
+        self.updatedAt = updatedAt
         self.sourceFileName = sourceFileName
         self.durationSeconds = durationSeconds
         self.participants = participants
@@ -387,6 +480,41 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
         self.segments = segments
         self.summary = summary
         self.actualUsage = actualUsage
+        let trimmedNotes = reconciliationNotes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reconciliationNotes = (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case createdAt
+        case updatedAt
+        case sourceFileName
+        case durationSeconds
+        case participants
+        case meetingContext
+        case model
+        case segments
+        case summary
+        case actualUsage
+        case reconciliationNotes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
+        self.sourceFileName = try container.decode(String.self, forKey: .sourceFileName)
+        self.durationSeconds = try container.decode(Double.self, forKey: .durationSeconds)
+        self.participants = try container.decodeIfPresent([MeetingParticipant].self, forKey: .participants) ?? []
+        self.meetingContext = try container.decodeIfPresent(String.self, forKey: .meetingContext) ?? ""
+        self.model = try container.decode(String.self, forKey: .model)
+        self.segments = try container.decode([MeetingSegment].self, forKey: .segments)
+        self.summary = try container.decode(MeetingSummary.self, forKey: .summary)
+        self.actualUsage = try container.decodeIfPresent(MeetingTokenUsage.self, forKey: .actualUsage)
+        let rawNotes = try container.decodeIfPresent(String.self, forKey: .reconciliationNotes)
+        let trimmedNotes = rawNotes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reconciliationNotes = (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
     }
 
     /// Unique speaker labels in order of first appearance across `segments`.
@@ -423,6 +551,9 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
             var copy = item
             copy.owner = trimmedNew
             return copy
+        }
+        if updated != self {
+            updated.updatedAt = Date()
         }
         return updated
     }

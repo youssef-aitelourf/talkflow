@@ -40,6 +40,9 @@ struct TalkFlowMacApp: App {
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
+                    for window in NSApp.windows where !(window is NSPanel) && window.title == "TalkFlow" {
+                        window.collectionBehavior.insert(.fullScreenPrimary)
+                    }
                 }
                 .onDisappear {
                     // Return to clean menu-bar-only mode when the main window is closed
@@ -53,7 +56,9 @@ struct TalkFlowMacApp: App {
                     }
                 }
         }
-        .defaultSize(width: 820, height: 580)
+        .defaultSize(width: 1200, height: 800)
+        .windowResizability(.contentMinSize)
+        .windowToolbarStyle(.unified(showsTitle: false))
     }
 
     @ViewBuilder

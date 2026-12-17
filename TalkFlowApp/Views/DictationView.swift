@@ -3,6 +3,7 @@ import TalkFlowCore
 
 struct DictationView: View {
     @Bindable var viewModel: DictationViewModel
+    @Bindable var meetingViewModel: IOSMeetingViewModel
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -70,6 +71,16 @@ struct DictationView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        viewModel.showMeetingsSheet = true
+                    } label: {
+                        Image(systemName: "person.2.wave.2")
+                    }
+                    .accessibilityLabel("Réunions")
+                    .accessibilityIdentifier("meetingsButton")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
                         viewModel.showSettingsSheet = true
                     } label: {
                         Image(systemName: "gearshape")
@@ -95,6 +106,9 @@ struct DictationView: View {
             }
             .sheet(isPresented: $viewModel.showStatsSheet) {
                 StatsView(viewModel: viewModel)
+            }
+            .sheet(isPresented: $viewModel.showMeetingsSheet) {
+                MeetingsView(viewModel: meetingViewModel, dictationViewModel: viewModel)
             }
             .sheet(isPresented: $viewModel.showOnboardingSheet) {
                 OnboardingView(viewModel: viewModel)

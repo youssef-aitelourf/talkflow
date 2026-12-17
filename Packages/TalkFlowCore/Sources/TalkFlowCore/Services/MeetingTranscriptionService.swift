@@ -3,6 +3,7 @@ import Foundation
 public enum MeetingTranscriptionProgress: Equatable, Sendable {
     case preparingAudio
     case transcribingChunk(current: Int, total: Int)
+    case reconcilingSpeakers
     case summarizing
     case completed
 }
@@ -146,44 +147,44 @@ public struct MeetingTranscriptionService: Sendable {
             throw TranscriptionError.emptyResponse
         }
 
-        onProgress(.summarizing)
-        let fullTranscript = allSegments
-            .map { seg in
-                "[\(MeetingSegment.formatLongTimestamp(seg.startSeconds))] \(seg.speaker): \(seg.text)"
+        onProgress(.reconcilingSpeakers)
+        var reconciliationNotes: String?
+        do {
+            try Task.checkCancellation()
+            let reconcileResult = try await reconcileSpeakers(
+                segments: allSegments,
+                participants: request.participants,
+                meetingContext: request.meetingContext,
+                provider: request.provider,
+                model: resolvedModel,
+                credential: trimmedCredential,
+                serverBaseURL: request.serverBaseURL
+            )
+            try Task.checkCancellation()
+            allSegments = reconcileResult.reconciliation.applying(to: allSegments)
+            totalUsage = totalUsage + reconcileResult.usage
+            let cleanedNotes = TranscriptionClient.sanitizeOutput(reconcileResult.reconciliation.notes)
+            if !cleanedNotes.isEmpty {
+                reconciliationNotes = cleanedNotes
             }
-            .joined(separator: "\n")
-
-        let summaryResult: (summary: MeetingSummary, usage: MeetingTokenUsage)
-        switch request.provider {
-        case .talkflowServer:
-            let response = try await serverClient.summarizeMeeting(
-                baseURL: request.serverBaseURL,
-                token: trimmedCredential,
-                transcript: fullTranscript,
-                participants: request.participants,
-                meetingContext: request.meetingContext,
-                model: resolvedModel
-            )
-            summaryResult = (Self.sanitizeSummary(response.summary), response.usage)
-
-        case .googleAIStudio:
-            summaryResult = try await summarizeWithGoogleAIStudio(
-                transcript: fullTranscript,
-                participants: request.participants,
-                meetingContext: request.meetingContext,
-                model: resolvedModel,
-                apiKey: trimmedCredential
-            )
-
-        case .openRouter:
-            summaryResult = try await summarizeWithOpenRouter(
-                transcript: fullTranscript,
-                participants: request.participants,
-                meetingContext: request.meetingContext,
-                model: resolvedModel,
-                apiKey: trimmedCredential
-            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            // Graceful degradation: preserve existing segments if speaker reconciliation fails (e.g., 404 on older servers).
         }
+
+        try Task.checkCancellation()
+        onProgress(.summarizing)
+        let summaryResult = try await summarize(
+            segments: allSegments,
+            participants: request.participants,
+            meetingContext: request.meetingContext,
+            provider: request.provider,
+            model: resolvedModel,
+            credential: trimmedCredential,
+            serverBaseURL: request.serverBaseURL
+        )
 
         try Task.checkCancellation()
         totalUsage = totalUsage + summaryResult.usage
@@ -198,8 +199,180 @@ public struct MeetingTranscriptionService: Sendable {
             model: resolvedModel,
             segments: allSegments,
             summary: summaryResult.summary,
-            actualUsage: totalUsage
+            actualUsage: totalUsage,
+            reconciliationNotes: reconciliationNotes
         )
+    }
+
+    public func reconcileAndResummarize(
+        record: MeetingRecord,
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        provider: TranscriptionProvider,
+        model: String,
+        apiKeyOrToken: String,
+        serverBaseURL: String = TranscriptionSettings.defaultTalkflowServerBaseURL,
+        regenerateSummary: Bool = true,
+        onProgress: @Sendable (MeetingTranscriptionProgress) -> Void = { _ in }
+    ) async throws -> MeetingRecord {
+        let trimmedCredential = apiKeyOrToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCredential.isEmpty else {
+            throw TranscriptionError.missingAPIKey(provider)
+        }
+        guard !record.segments.isEmpty else {
+            throw TranscriptionError.emptyResponse
+        }
+
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? provider.defaultModel
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        try Task.checkCancellation()
+        onProgress(.reconcilingSpeakers)
+        let reconcileResult = try await reconcileSpeakers(
+            segments: record.segments,
+            participants: participants,
+            meetingContext: meetingContext,
+            provider: provider,
+            model: resolvedModel,
+            credential: trimmedCredential,
+            serverBaseURL: serverBaseURL
+        )
+
+        try Task.checkCancellation()
+        let reconciledSegments = reconcileResult.reconciliation.applying(to: record.segments)
+        var addedUsage = reconcileResult.usage
+        let cleanedNotes = TranscriptionClient.sanitizeOutput(reconcileResult.reconciliation.notes)
+
+        var updatedSummary = record.summary
+        if regenerateSummary {
+            try Task.checkCancellation()
+            onProgress(.summarizing)
+            let summaryResult = try await summarize(
+                segments: reconciledSegments,
+                participants: participants,
+                meetingContext: meetingContext,
+                provider: provider,
+                model: resolvedModel,
+                credential: trimmedCredential,
+                serverBaseURL: serverBaseURL
+            )
+            try Task.checkCancellation()
+            updatedSummary = summaryResult.summary
+            addedUsage = addedUsage + summaryResult.usage
+        } else if !reconcileResult.reconciliation.speakerMap.isEmpty {
+            updatedSummary.actionItems = updatedSummary.actionItems.map { item in
+                var copy = item
+                copy.owner = reconcileResult.reconciliation.applyingSpeakerMap(to: item.owner)
+                return copy
+            }
+        }
+
+        onProgress(.completed)
+
+        var updated = record
+        updated.updatedAt = Date()
+        updated.participants = participants
+        updated.meetingContext = meetingContext
+        updated.segments = reconciledSegments
+        updated.summary = updatedSummary
+        if let existingUsage = record.actualUsage {
+            updated.actualUsage = existingUsage + addedUsage
+        } else if addedUsage.totalTokens > 0 || addedUsage.estimatedCostUSD > 0 {
+            updated.actualUsage = addedUsage
+        }
+        updated.reconciliationNotes = cleanedNotes.isEmpty ? nil : cleanedNotes
+        return updated
+    }
+
+    // MARK: - Shared Orchestration Helpers
+
+    private func reconcileSpeakers(
+        segments: [MeetingSegment],
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        provider: TranscriptionProvider,
+        model: String,
+        credential: String,
+        serverBaseURL: String
+    ) async throws -> (reconciliation: MeetingSpeakerReconciliation, usage: MeetingTokenUsage) {
+        switch provider {
+        case .talkflowServer:
+            let response = try await serverClient.reconcileMeetingSpeakers(
+                baseURL: serverBaseURL,
+                token: credential,
+                segments: segments,
+                participants: participants,
+                meetingContext: meetingContext,
+                model: model
+            )
+            return (response.reconciliation, response.usage)
+
+        case .googleAIStudio:
+            return try await reconcileWithGoogleAIStudio(
+                segments: segments,
+                participants: participants,
+                meetingContext: meetingContext,
+                model: model,
+                apiKey: credential
+            )
+
+        case .openRouter:
+            return try await reconcileWithOpenRouter(
+                segments: segments,
+                participants: participants,
+                meetingContext: meetingContext,
+                model: model,
+                apiKey: credential
+            )
+        }
+    }
+
+    private func summarize(
+        segments: [MeetingSegment],
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        provider: TranscriptionProvider,
+        model: String,
+        credential: String,
+        serverBaseURL: String
+    ) async throws -> (summary: MeetingSummary, usage: MeetingTokenUsage) {
+        let fullTranscript = segments
+            .map { seg in
+                "[\(MeetingSegment.formatLongTimestamp(seg.startSeconds))] \(seg.speaker): \(seg.text)"
+            }
+            .joined(separator: "\n")
+
+        switch provider {
+        case .talkflowServer:
+            let response = try await serverClient.summarizeMeeting(
+                baseURL: serverBaseURL,
+                token: credential,
+                transcript: fullTranscript,
+                participants: participants,
+                meetingContext: meetingContext,
+                model: model
+            )
+            return (Self.sanitizeSummary(response.summary), response.usage)
+
+        case .googleAIStudio:
+            return try await summarizeWithGoogleAIStudio(
+                transcript: fullTranscript,
+                participants: participants,
+                meetingContext: meetingContext,
+                model: model,
+                apiKey: credential
+            )
+
+        case .openRouter:
+            return try await summarizeWithOpenRouter(
+                transcript: fullTranscript,
+                participants: participants,
+                meetingContext: meetingContext,
+                model: model,
+                apiKey: credential
+            )
+        }
     }
 
     // MARK: - Direct Provider Implementations
@@ -327,6 +500,64 @@ public struct MeetingTranscriptionService: Sendable {
         return (Self.sanitizeSummary(summary), result.usage)
     }
 
+    private func reconcileWithGoogleAIStudio(
+        segments: [MeetingSegment],
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        model: String,
+        apiKey: String
+    ) async throws -> (reconciliation: MeetingSpeakerReconciliation, usage: MeetingTokenUsage) {
+        let systemPrompt = Self.reconciliationSystemPrompt(
+            participants: participants,
+            meetingContext: meetingContext
+        )
+        let userText = Self.reconciliationUserText(segments: segments, includeJSONExample: false)
+
+        let result = try await transcriptionClient.sendNativeGeminiGenerateContentWithUsage(
+            model: model,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            userText: userText,
+            audioData: nil,
+            audioFormat: "m4a",
+            temperature: 0.1,
+            maxOutputTokens: 8_192,
+            responseSchema: .meetingSpeakerReconciliationObject,
+            responseMimeType: "application/json"
+        )
+
+        let reconciliation = try Self.parseReconciliationJSON(result.text)
+        return (reconciliation, result.usage)
+    }
+
+    private func reconcileWithOpenRouter(
+        segments: [MeetingSegment],
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        model: String,
+        apiKey: String
+    ) async throws -> (reconciliation: MeetingSpeakerReconciliation, usage: MeetingTokenUsage) {
+        let systemPrompt = Self.reconciliationSystemPrompt(
+            participants: participants,
+            meetingContext: meetingContext
+        )
+        let userText = Self.reconciliationUserText(segments: segments, includeJSONExample: true)
+
+        let result = try await transcriptionClient.sendOpenRouterMeetingJSON(
+            model: model,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            userText: userText,
+            audioData: nil,
+            audioFormat: "m4a",
+            temperature: 0.1,
+            maxTokens: 8_192
+        )
+
+        let reconciliation = try Self.parseReconciliationJSON(result.text)
+        return (reconciliation, result.usage)
+    }
+
     // MARK: - Context, Prompts & JSON Parsing
 
     static func buildPreviousContext(from segments: [MeetingSegment]) -> String {
@@ -367,13 +598,7 @@ public struct MeetingTranscriptionService: Sendable {
             "- Réponds uniquement en JSON valide.",
         ]
 
-        if !participants.isEmpty {
-            let list = participants.map { p in
-                if let role = p.role, !role.isEmpty {
-                    return "\(p.name) (\(role))"
-                }
-                return p.name
-            }.joined(separator: ", ")
+        if let list = formattedParticipantsList(participants) {
             lines.append("Participants attendus : \(list)")
         }
 
@@ -401,13 +626,7 @@ public struct MeetingTranscriptionService: Sendable {
             "N'invente jamais de chiffres, décisions ou actions absents de la transcription. N'utilise jamais de tiret cadratin (—) ni de doubles espaces.",
         ]
 
-        if !participants.isEmpty {
-            let list = participants.map { p in
-                if let role = p.role, !role.isEmpty {
-                    return "\(p.name) (\(role))"
-                }
-                return p.name
-            }.joined(separator: ", ")
+        if let list = formattedParticipantsList(participants) {
             lines.append("Participants : \(list)")
         }
 
@@ -417,6 +636,64 @@ public struct MeetingTranscriptionService: Sendable {
         }
 
         return lines.joined(separator: "\n")
+    }
+
+    private static func reconciliationSystemPrompt(
+        participants: [MeetingParticipant],
+        meetingContext: String
+    ) -> String {
+        var lines: [String] = [
+            "Tu es un assistant expert en analyse de transcriptions diarisées de réunions.",
+            "Ta mission est d'effectuer une passe globale de recoupement des intervenants sur l'ensemble des segments, sans jamais modifier ni inventer le texte ou les horodatages.",
+            "Règles strictes :",
+            "- Analyse les indices dans les dialogues (interpellations par prénom, présentations, sujets abordés, arrivée en cours de réunion), la liste des participants et le contexte.",
+            "- Remplis `speaker_map` pour remplacer globalement un libellé générique ou incohérent (ex. 'Intervenant 1' -> 'Aymen').",
+            "- Remplis `segment_overrides` uniquement pour des corrections ciblées sur un index de segment précis (index base 0).",
+            "- Remplis `notes` avec une courte phrase en français résumant les corrections effectuées (ou chaîne vide si aucune correction n'est nécessaire).",
+            "- N'utilise jamais de tiret cadratin (—) ni de doubles espaces. Réponds uniquement en JSON valide.",
+        ]
+
+        if let list = formattedParticipantsList(participants) {
+            lines.append("Participants et indices : \(list)")
+        }
+
+        let trimmedContext = meetingContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedContext.isEmpty {
+            lines.append("Contexte de la réunion : \(trimmedContext)")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    private static func formattedParticipantsList(_ participants: [MeetingParticipant]) -> String? {
+        guard !participants.isEmpty else { return nil }
+        return participants.map { p in
+            if let role = p.role, !role.isEmpty {
+                return "\(p.name) (\(role))"
+            }
+            return p.name
+        }.joined(separator: ", ")
+    }
+
+    private static func reconciliationUserText(
+        segments: [MeetingSegment],
+        includeJSONExample: Bool
+    ) -> String {
+        let formattedSegments = segments.enumerated().map { index, segment in
+            "[\(index)] [\(segment.formattedLongTimestamp)] \(segment.speaker): \(segment.text)"
+        }.joined(separator: "\n")
+
+        if includeJSONExample {
+            return """
+            Analyse ces segments et retourne le recoupement en JSON strict :
+            {"speaker_map":[{"from_label":"Intervenant 1","to_speaker":"Aymen"}],"segment_overrides":[{"index":2,"speaker":"Yanis"}],"notes":"..."}
+
+            Segments :
+            \(formattedSegments)
+            """
+        }
+
+        return "Voici les segments diarisés numérotés (index base 0) à recouper :\n\n\(formattedSegments)"
     }
 
     private static func extractJSONObjectData(from rawText: String) -> Data? {
@@ -515,6 +792,46 @@ public struct MeetingTranscriptionService: Sendable {
             keyPoints: decoded.key_points ?? [],
             decisions: decoded.decisions ?? [],
             actionItems: actions
+        )
+    }
+
+    static func parseReconciliationJSON(_ rawText: String) throws -> MeetingSpeakerReconciliation {
+        struct WireMapping: Decodable {
+            let from_label: String
+            let to_speaker: String
+        }
+        struct WireOverride: Decodable {
+            let index: Int
+            let speaker: String
+        }
+        struct WireReconciliation: Decodable {
+            let speaker_map: [WireMapping]?
+            let segment_overrides: [WireOverride]?
+            let notes: String?
+        }
+
+        guard let data = extractJSONObjectData(from: rawText),
+              let decoded = try? JSONDecoder().decode(WireReconciliation.self, from: data)
+        else {
+            throw TranscriptionError.invalidResponse
+        }
+
+        let mappings = (decoded.speaker_map ?? []).compactMap { item -> MeetingSpeakerMapping? in
+            let from = item.from_label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let to = item.to_speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !from.isEmpty, !to.isEmpty else { return nil }
+            return MeetingSpeakerMapping(fromLabel: from, toSpeaker: to)
+        }
+        let overrides = (decoded.segment_overrides ?? []).compactMap { item -> MeetingSpeakerOverride? in
+            let speaker = item.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard item.index >= 0, !speaker.isEmpty else { return nil }
+            return MeetingSpeakerOverride(index: item.index, speaker: speaker)
+        }
+        let notes = TranscriptionClient.sanitizeOutput(decoded.notes ?? "")
+        return MeetingSpeakerReconciliation(
+            speakerMap: mappings,
+            segmentOverrides: overrides,
+            notes: notes
         )
     }
 
