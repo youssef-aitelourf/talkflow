@@ -12,6 +12,44 @@ public struct ServerTranscriptionResult: Equatable, Sendable {
     }
 }
 
+public struct MeetingChunkTranscriptionResponse: Equatable, Sendable {
+    public let segments: [MeetingSegment]
+    public let provider: String?
+    public let model: String?
+    public let usage: MeetingTokenUsage
+
+    public init(
+        segments: [MeetingSegment],
+        provider: String?,
+        model: String?,
+        usage: MeetingTokenUsage
+    ) {
+        self.segments = segments
+        self.provider = provider
+        self.model = model
+        self.usage = usage
+    }
+}
+
+public struct MeetingSummaryResponse: Equatable, Sendable {
+    public let summary: MeetingSummary
+    public let provider: String?
+    public let model: String?
+    public let usage: MeetingTokenUsage
+
+    public init(
+        summary: MeetingSummary,
+        provider: String?,
+        model: String?,
+        usage: MeetingTokenUsage
+    ) {
+        self.summary = summary
+        self.provider = provider
+        self.model = model
+        self.usage = usage
+    }
+}
+
 public struct TalkFlowServerClient: Sendable {
     public static let defaultTimeoutSeconds: TimeInterval = 90
 
@@ -235,6 +273,155 @@ public struct TalkFlowServerClient: Sendable {
         }
     }
 
+    public func transcribeMeetingChunk(
+        baseURL: String,
+        token: String,
+        chunk: MeetingAudioChunk,
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        previousContext: String,
+        model: String
+    ) async throws -> MeetingChunkTranscriptionResponse {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.missingAPIKey(.talkflowServer)
+        }
+        guard !chunk.data.isEmpty else {
+            throw TranscriptionError.emptyRecording
+        }
+
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/meetings/transcribe-chunk")
+        let boundary = "Boundary-\(UUID().uuidString)"
+
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? TranscriptionProvider.talkflowServer.defaultModel
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let participantPayload = participants.map {
+            MeetingParticipantWire(name: $0.name, role: $0.role)
+        }
+        let participantsJSONData = try JSONEncoder().encode(participantPayload)
+        let participantsJSON = String(data: participantsJSONData, encoding: .utf8) ?? "[]"
+
+        var body = Data()
+        func appendField(name: String, value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+
+        appendField(name: "duration_seconds", value: String(format: "%.2f", max(0, chunk.durationSeconds)))
+        appendField(name: "offset_seconds", value: String(format: "%.2f", max(0, chunk.offsetSeconds)))
+        appendField(name: "chunk_index", value: String(chunk.chunkIndex))
+        appendField(name: "total_chunks", value: String(chunk.totalChunks))
+        appendField(name: "participants", value: participantsJSON)
+        appendField(name: "meeting_context", value: meetingContext)
+        appendField(name: "previous_context", value: previousContext)
+        appendField(name: "model", value: resolvedModel)
+
+        let ext = chunk.audioFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fileExt = ext.isEmpty ? "m4a" : ext
+        let mimeType = TranscriptionClient.audioMimeType(for: fileExt)
+
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"audio\"; filename=\"chunk_\(chunk.chunkIndex).\(fileExt)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(chunk.data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = max(timeoutSeconds, 240)
+        request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+
+        let data = try await executeRawRequest(request, endpointPath: endpoint.path, payloadSizeBytes: chunk.data.count)
+
+        do {
+            let decoded = try JSONDecoder().decode(ServerMeetingChunkResponseWire.self, from: data)
+            let segments = decoded.segments.map { seg in
+                MeetingSegment(
+                    startSeconds: seg.start_seconds,
+                    endSeconds: seg.end_seconds,
+                    speaker: seg.speaker,
+                    text: seg.text
+                )
+            }
+            return MeetingChunkTranscriptionResponse(
+                segments: segments,
+                provider: decoded.provider,
+                model: decoded.model,
+                usage: decoded.usage?.toDomain() ?? .zero
+            )
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func summarizeMeeting(
+        baseURL: String,
+        token: String,
+        transcript: String,
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        model: String
+    ) async throws -> MeetingSummaryResponse {
+        struct Body: Encodable {
+            let transcript: String
+            let participants: [MeetingParticipantWire]
+            let meeting_context: String
+            let model: String
+        }
+
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.missingAPIKey(.talkflowServer)
+        }
+
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? TranscriptionProvider.talkflowServer.defaultModel
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/meetings/summarize")
+        let body = Body(
+            transcript: transcript,
+            participants: participants.map { MeetingParticipantWire(name: $0.name, role: $0.role) },
+            meeting_context: meetingContext,
+            model: resolvedModel
+        )
+
+        let data = try await sendJSON(
+            url: endpoint,
+            method: "POST",
+            token: trimmed,
+            body: body,
+            timeoutInterval: max(timeoutSeconds, 180)
+        )
+
+        do {
+            let decoded = try JSONDecoder().decode(ServerMeetingSummaryResponseWire.self, from: data)
+            let actions = (decoded.action_items ?? []).map {
+                MeetingActionItem(owner: $0.owner, task: $0.task, due: $0.due)
+            }
+            let summary = MeetingSummary(
+                title: decoded.title,
+                executiveSummary: decoded.executive_summary,
+                keyPoints: decoded.key_points ?? [],
+                decisions: decoded.decisions ?? [],
+                actionItems: actions
+            )
+            return MeetingSummaryResponse(
+                summary: summary,
+                provider: decoded.provider,
+                model: decoded.model,
+                usage: decoded.usage?.toDomain() ?? .zero
+            )
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
     public func fetchStats(
         baseURL: String,
         token: String,
@@ -419,7 +606,8 @@ public struct TalkFlowServerClient: Sendable {
         url: URL,
         method: String,
         token: String?,
-        body: T
+        body: T,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> Data {
         let encoded = try JSONEncoder().encode(body)
         return try await sendRequest(
@@ -427,7 +615,8 @@ public struct TalkFlowServerClient: Sendable {
             method: method,
             token: token,
             bodyData: encoded,
-            contentType: "application/json"
+            contentType: "application/json",
+            timeoutInterval: timeoutInterval
         )
     }
 
@@ -436,11 +625,12 @@ public struct TalkFlowServerClient: Sendable {
         method: String,
         token: String?,
         bodyData: Data?,
-        contentType: String?
+        contentType: String?,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = min(timeoutSeconds, 30)
+        request.timeoutInterval = timeoutInterval ?? min(timeoutSeconds, 30)
         if let token, !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -449,6 +639,14 @@ public struct TalkFlowServerClient: Sendable {
         }
         request.httpBody = bodyData
 
+        return try await executeRawRequest(request, endpointPath: url.path, payloadSizeBytes: nil)
+    }
+
+    private func executeRawRequest(
+        _ request: URLRequest,
+        endpointPath: String,
+        payloadSizeBytes: Int?
+    ) async throws -> Data {
         let data: Data
         let response: URLResponse
         do {
@@ -463,7 +661,13 @@ public struct TalkFlowServerClient: Sendable {
             throw TranscriptionError.invalidResponse
         }
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw Self.mapServerHTTPError(statusCode: httpResponse.statusCode, data: data, path: url.path)
+            if httpResponse.statusCode == 413, let payloadSizeBytes {
+                throw TranscriptionError.audioTooLarge(
+                    sizeMB: Double(payloadSizeBytes) / (1024.0 * 1024.0),
+                    maxMB: TranscriptionClient.defaultMaxAudioBytes / (1024 * 1024)
+                )
+            }
+            throw Self.mapServerHTTPError(statusCode: httpResponse.statusCode, data: data, path: endpointPath)
         }
         return data
     }
@@ -576,4 +780,59 @@ private struct OpenAIErrorEnvelope: Decodable {
 
 private struct OpenAIErrorBody: Decodable {
     let message: String?
+}
+
+private struct MeetingParticipantWire: Encodable {
+    let name: String
+    let role: String?
+}
+
+private struct ServerMeetingUsageWire: Decodable {
+    let input_tokens: Int?
+    let output_tokens: Int?
+    let total_tokens: Int?
+    let estimated_cost_usd: Double?
+
+    func toDomain() -> MeetingTokenUsage {
+        let input = input_tokens ?? 0
+        let output = output_tokens ?? 0
+        let total = total_tokens ?? (input + output)
+        return MeetingTokenUsage(
+            inputTokens: input,
+            outputTokens: output,
+            totalTokens: total,
+            estimatedCostUSD: estimated_cost_usd ?? 0
+        )
+    }
+}
+
+private struct ServerMeetingSegmentWire: Decodable {
+    let start_seconds: Double
+    let end_seconds: Double
+    let speaker: String
+    let text: String
+}
+
+private struct ServerMeetingChunkResponseWire: Decodable {
+    let segments: [ServerMeetingSegmentWire]
+    let provider: String?
+    let model: String?
+    let usage: ServerMeetingUsageWire?
+}
+
+private struct ServerMeetingActionItemWire: Decodable {
+    let owner: String
+    let task: String
+    let due: String?
+}
+
+private struct ServerMeetingSummaryResponseWire: Decodable {
+    let title: String
+    let executive_summary: String
+    let key_points: [String]?
+    let decisions: [String]?
+    let action_items: [ServerMeetingActionItemWire]?
+    let provider: String?
+    let model: String?
+    let usage: ServerMeetingUsageWire?
 }

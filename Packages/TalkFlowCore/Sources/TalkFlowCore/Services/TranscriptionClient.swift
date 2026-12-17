@@ -306,10 +306,11 @@ public struct TranscriptionClient: Sendable {
         return lower.contains("gemini-3") || lower.contains("gemini-2.5")
     }
 
-    private static func audioMimeType(for format: String) -> String {
+    static func audioMimeType(for format: String) -> String {
         switch format.lowercased() {
         case "wav": "audio/wav"
         case "m4a", "mp4": "audio/mp4"
+        case "aac": "audio/aac"
         case "mp3": "audio/mp3"
         case "ogg": "audio/ogg"
         case "flac": "audio/flac"
@@ -319,7 +320,7 @@ public struct TranscriptionClient: Sendable {
 
     // MARK: - Native Google AI Studio (Structured JSON Output + Gemini Files API > 10 MB)
 
-    private func sendNativeGeminiGenerateContent(
+    func sendNativeGeminiGenerateContent(
         model: String,
         apiKey: String,
         systemPrompt: String?,
@@ -330,6 +331,32 @@ public struct TranscriptionClient: Sendable {
         maxOutputTokens: Int?,
         structuredJSON: Bool
     ) async throws -> String {
+        try await sendNativeGeminiGenerateContentWithUsage(
+            model: model,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            userText: userText,
+            audioData: audioData,
+            audioFormat: audioFormat,
+            temperature: temperature,
+            maxOutputTokens: maxOutputTokens,
+            responseSchema: structuredJSON ? .transcriptObject : nil,
+            responseMimeType: structuredJSON ? "application/json" : nil
+        ).text
+    }
+
+    func sendNativeGeminiGenerateContentWithUsage(
+        model: String,
+        apiKey: String,
+        systemPrompt: String?,
+        userText: String,
+        audioData: Data?,
+        audioFormat: String,
+        temperature: Double,
+        maxOutputTokens: Int?,
+        responseSchema: GeminiResponseSchema?,
+        responseMimeType: String?
+    ) async throws -> (text: String, usage: MeetingTokenUsage) {
         let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst("models/".count)) : model
         let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanModel
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):generateContent") else {
@@ -369,8 +396,8 @@ public struct TranscriptionClient: Sendable {
             generationConfig: GeminiGenerationConfig(
                 temperature: temperature,
                 maxOutputTokens: maxOutputTokens,
-                responseMimeType: structuredJSON ? "application/json" : nil,
-                responseSchema: structuredJSON ? .transcriptObject : nil,
+                responseMimeType: responseMimeType,
+                responseSchema: responseSchema,
                 thinkingConfig: thinkingConfig
             )
         )
@@ -427,7 +454,17 @@ public struct TranscriptionClient: Sendable {
         guard !nonThoughtText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TranscriptionError.emptyResponse
         }
-        return nonThoughtText
+        let inputTokens = decoded.usageMetadata?.promptTokenCount ?? 0
+        let outputTokens = decoded.usageMetadata?.candidatesTokenCount ?? 0
+        let totalTokens = decoded.usageMetadata?.totalTokenCount ?? (inputTokens + outputTokens)
+        let estimatedCostUSD = (Double(inputTokens) * 0.30 + Double(outputTokens) * 2.50) / 1_000_000.0
+        let usage = MeetingTokenUsage(
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
+            totalTokens: totalTokens,
+            estimatedCostUSD: estimatedCostUSD
+        )
+        return (nonThoughtText, usage)
     }
 
     private func uploadViaGeminiFilesAPI(
@@ -520,11 +557,56 @@ public struct TranscriptionClient: Sendable {
 
     // MARK: - OpenRouter (OpenAI-compatible)
 
+    func sendOpenRouterMeetingJSON(
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        userText: String,
+        audioData: Data?,
+        audioFormat: String,
+        temperature: Double = 0.15,
+        maxTokens: Int? = nil
+    ) async throws -> (text: String, usage: MeetingTokenUsage) {
+        let reasoningEffort = Self.defaultReasoningEffort(for: model, provider: .openRouter)
+        let userMessage: ChatMessage
+        if let audioData {
+            userMessage = .multimodal(
+                role: "user",
+                parts: [
+                    .text(userText),
+                    .inputAudio(data: audioData.base64EncodedString(), format: audioFormat),
+                ]
+            )
+        } else {
+            userMessage = .text(role: "user", text: userText)
+        }
+        let payload = ChatCompletionRequest(
+            model: model,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            reasoningEffort: reasoningEffort,
+            responseFormat: ChatResponseFormat(type: "json_object"),
+            messages: [
+                .text(role: "system", text: systemPrompt),
+                userMessage,
+            ]
+        )
+        return try await sendOpenAICompatWithUsage(payload: payload, provider: .openRouter, apiKey: apiKey)
+    }
+
     private func sendOpenAICompat(
         payload: ChatCompletionRequest,
         provider: TranscriptionProvider,
         apiKey: String
     ) async throws -> String {
+        try await sendOpenAICompatWithUsage(payload: payload, provider: provider, apiKey: apiKey).text
+    }
+
+    private func sendOpenAICompatWithUsage(
+        payload: ChatCompletionRequest,
+        provider: TranscriptionProvider,
+        apiKey: String
+    ) async throws -> (text: String, usage: MeetingTokenUsage) {
         var request = URLRequest(url: provider.endpointURL)
         request.httpMethod = "POST"
         request.timeoutInterval = timeoutSeconds
@@ -568,7 +650,19 @@ public struct TranscriptionClient: Sendable {
             throw TranscriptionError.emptyResponse
         }
 
-        return content
+        let inputTokens = decoded.usage?.promptTokens ?? 0
+        let outputTokens = decoded.usage?.completionTokens ?? 0
+        let totalTokens = decoded.usage?.totalTokens ?? (inputTokens + outputTokens)
+        let cost = decoded.usage?.cost ?? 0
+        return (
+            content,
+            MeetingTokenUsage(
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                totalTokens: totalTokens,
+                estimatedCostUSD: cost
+            )
+        )
     }
 
     private func mapURLError(_ error: URLError) -> TranscriptionError {
@@ -729,7 +823,22 @@ private struct ChatCompletionResponse: Decodable {
         let message: Message
     }
 
+    struct Usage: Decodable {
+        let promptTokens: Int?
+        let completionTokens: Int?
+        let totalTokens: Int?
+        let cost: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case promptTokens = "prompt_tokens"
+            case completionTokens = "completion_tokens"
+            case totalTokens = "total_tokens"
+            case cost
+        }
+    }
+
     let choices: [Choice]
+    let usage: Usage?
 }
 
 private enum ResponseContent: Decodable {
@@ -828,19 +937,77 @@ private enum GeminiRequestPart: Encodable {
     }
 }
 
-private struct GeminiResponseSchema: Encodable {
-    struct Property: Encodable {
-        let type: String
-    }
-
+final class GeminiResponseSchema: Encodable, Sendable {
     let type: String
-    let properties: [String: Property]
-    let required: [String]
+    let properties: [String: GeminiResponseSchema]?
+    let items: GeminiResponseSchema?
+    let required: [String]?
+
+    init(
+        type: String,
+        properties: [String: GeminiResponseSchema]? = nil,
+        items: GeminiResponseSchema? = nil,
+        required: [String]? = nil
+    ) {
+        self.type = type
+        self.properties = properties
+        self.items = items
+        self.required = required
+    }
 
     static let transcriptObject = GeminiResponseSchema(
         type: "OBJECT",
-        properties: ["transcript": Property(type: "STRING")],
+        properties: ["transcript": GeminiResponseSchema(type: "STRING")],
         required: ["transcript"]
+    )
+
+    static let meetingSegmentsObject = GeminiResponseSchema(
+        type: "OBJECT",
+        properties: [
+            "segments": GeminiResponseSchema(
+                type: "ARRAY",
+                items: GeminiResponseSchema(
+                    type: "OBJECT",
+                    properties: [
+                        "start_seconds": GeminiResponseSchema(type: "NUMBER"),
+                        "end_seconds": GeminiResponseSchema(type: "NUMBER"),
+                        "speaker": GeminiResponseSchema(type: "STRING"),
+                        "text": GeminiResponseSchema(type: "STRING"),
+                    ],
+                    required: ["start_seconds", "end_seconds", "speaker", "text"]
+                )
+            ),
+        ],
+        required: ["segments"]
+    )
+
+    static let meetingSummaryObject = GeminiResponseSchema(
+        type: "OBJECT",
+        properties: [
+            "title": GeminiResponseSchema(type: "STRING"),
+            "executive_summary": GeminiResponseSchema(type: "STRING"),
+            "key_points": GeminiResponseSchema(
+                type: "ARRAY",
+                items: GeminiResponseSchema(type: "STRING")
+            ),
+            "decisions": GeminiResponseSchema(
+                type: "ARRAY",
+                items: GeminiResponseSchema(type: "STRING")
+            ),
+            "action_items": GeminiResponseSchema(
+                type: "ARRAY",
+                items: GeminiResponseSchema(
+                    type: "OBJECT",
+                    properties: [
+                        "owner": GeminiResponseSchema(type: "STRING"),
+                        "task": GeminiResponseSchema(type: "STRING"),
+                        "due": GeminiResponseSchema(type: "STRING"),
+                    ],
+                    required: ["owner", "task"]
+                )
+            ),
+        ],
+        required: ["title", "executive_summary", "key_points", "decisions", "action_items"]
     )
 }
 
@@ -871,7 +1038,14 @@ private struct GeminiGenerateContentResponse: Decodable {
         let content: Content?
     }
 
+    struct UsageMetadata: Decodable {
+        let promptTokenCount: Int?
+        let candidatesTokenCount: Int?
+        let totalTokenCount: Int?
+    }
+
     let candidates: [Candidate]?
+    let usageMetadata: UsageMetadata?
 }
 
 private struct GeminiFileUploadResponse: Decodable {

@@ -5,6 +5,7 @@ import TalkFlowCore
 @MainActor
 final class TalkFlowMacAppDelegate: NSObject, NSApplicationDelegate {
     let viewModel = MacDictationViewModel()
+    lazy var meetingViewModel = MacMeetingViewModel(dictationViewModel: viewModel)
     private var hudController: FloatingHUDController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -35,7 +36,7 @@ struct TalkFlowMacApp: App {
         }
 
         Window("TalkFlow", id: "main") {
-            MainWindowView(viewModel: appDelegate.viewModel)
+            MainWindowView(viewModel: appDelegate.viewModel, meetingViewModel: appDelegate.meetingViewModel)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
