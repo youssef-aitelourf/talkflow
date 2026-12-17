@@ -160,4 +160,21 @@ struct FlowSessionServerTests {
         #expect(drained.map(\.text) == ["Premier test clavier", "Deuxième test clavier"])
         #expect(bridge.drainKeyboardHistoryRecords().isEmpty)
     }
+
+    @Test("SharedTranscriptionBridge derives matching 64-char hex fallback token across app and keyboard")
+    func derivedFallbackBridgeToken() {
+        let appToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.ABC123")
+        let keyboardToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.ABC123.keyboard")
+        let otherInstallToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.XYZ789")
+        let defaultFallbackToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: nil)
+
+        #expect(appToken == keyboardToken)
+        #expect(appToken.count == 64)
+        #expect(appToken.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) })
+        #expect(appToken != otherInstallToken)
+        #expect(defaultFallbackToken.count == 64)
+
+        let noGroupBridge = SharedTranscriptionBridge(appGroupID: nil)
+        #expect(noGroupBridge.loadOrCreateFlowBridgeToken() == SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: Bundle.main.bundleIdentifier))
+    }
 }
