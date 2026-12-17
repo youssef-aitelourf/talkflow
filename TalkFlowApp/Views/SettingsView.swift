@@ -49,6 +49,9 @@ struct SettingsView: View {
             .onAppear {
                 syncDraftsForCurrentProvider()
                 viewModel.refreshLearnedKeyboardWords()
+                if viewModel.isServerLoggedIn {
+                    viewModel.activateBackgroundBridge()
+                }
             }
             .task {
                 if viewModel.isServerLoggedIn {

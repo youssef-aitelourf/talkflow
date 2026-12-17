@@ -163,15 +163,22 @@ struct FlowSessionServerTests {
 
     @Test("SharedTranscriptionBridge derives matching 64-char hex fallback token across app and keyboard")
     func derivedFallbackBridgeToken() {
-        let appToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.ABC123")
-        let keyboardToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.ABC123.keyboard")
+        let sideStoreAppToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.ABC123DEF4")
+        let sideStoreKeyboardToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.keyboard.ABC123DEF4")
+        let altStoreKeyboardToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.ABC123DEF4.keyboard")
+        let xcodeAppToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow")
+        let xcodeKeyboardToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.keyboard")
         let otherInstallToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.XYZ789")
         let defaultFallbackToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: nil)
 
-        #expect(appToken == keyboardToken)
-        #expect(appToken.count == 64)
-        #expect(appToken.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) })
-        #expect(appToken != otherInstallToken)
+        #expect(sideStoreAppToken == sideStoreKeyboardToken)
+        #expect(sideStoreAppToken == altStoreKeyboardToken)
+        #expect(xcodeAppToken == xcodeKeyboardToken)
+        #expect(sideStoreAppToken.count == 64)
+        #expect(sideStoreAppToken.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) })
+        #expect(sideStoreAppToken != otherInstallToken)
+        #expect(sideStoreAppToken != xcodeAppToken)
+        #expect(defaultFallbackToken == xcodeAppToken)
         #expect(defaultFallbackToken.count == 64)
 
         let noGroupBridge = SharedTranscriptionBridge(appGroupID: nil)

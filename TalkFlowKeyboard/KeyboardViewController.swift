@@ -371,6 +371,9 @@ final class KeyboardViewController: UIInputViewController {
         if !hasTypedInCurrentPresentation && !hasManualShiftOverride {
             refreshFieldTraitsAndSync(forceAutoCapReset: true)
         }
+        if hasFullAccess && cachedConfig == nil {
+            probeHostConfigAndSession()
+        }
     }
 
     @objc private func handleHostWillEnterForeground() {
