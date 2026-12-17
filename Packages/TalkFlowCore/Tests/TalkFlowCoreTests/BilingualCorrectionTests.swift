@@ -415,6 +415,96 @@ struct BilingualCorrectionTests {
         #expect(secureField.bar.isEmpty)
     }
 
+    // MARK: - Bugs #6, #7, #8: Contextual Accent Restoration, Unapostrophed Elisions & Glued-Word Splitting
+
+    @Test("Bug #6: Contextual auxiliary + past participle and 'venir de' + infinitive rules")
+    func contextualAccentAndVenirDeRules() {
+        let engine = makeEngine()
+
+        // Auxiliary + past participle -> prefers -é form instead of -e noun/present form
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "c'etait regle", layoutMode: .azerty).autoCorrection == "réglé")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "c’était regle", layoutMode: .azerty).autoCorrection == "réglé")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "Il a ete regle", layoutMode: .azerty).autoCorrection == "réglé")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "il a verifie", layoutMode: .azerty).autoCorrection == "vérifié")
+
+        // Non-auxiliary keeps noun/present preference or ambiguity in bar
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "c'est une regle", layoutMode: .azerty).autoCorrection == "règle")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "faut que je verifie", layoutMode: .azerty).autoCorrection == "vérifie")
+
+        // Ambiguous accent forms without contextual rule do NOT force auto-correction
+        let eleve = engine.computeSuggestionBar(contextBeforeInput: "C'est un eleve", layoutMode: .azerty)
+        #expect(eleve.autoCorrection == nil)
+        let eleveTitles = Set(eleve.bar.map(\.replacementText))
+        #expect(eleveTitles.contains("élevé") && eleveTitles.contains("élève"))
+
+        // "venir de" + vowel-initial infinitive -> proposes "d'..." before accent restoration
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "Je viens decrire", layoutMode: .azerty).autoCorrection == "d'écrire")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "Il vient darriver", layoutMode: .azerty).autoCorrection == "d'arriver")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "Je viens daller", layoutMode: .azerty).autoCorrection == "d'aller")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "Je viens douvrir", layoutMode: .azerty).autoCorrection == "d'ouvrir")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "Je viens dentendre", layoutMode: .azerty).autoCorrection == "d'entendre")
+
+        // Genuine French verbs starting with d + vowel after "viens" are NOT broken
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "Je viens dire", layoutMode: .azerty).autoCorrection == nil)
+    }
+
+    @Test("Bug #7: Generic French elision without apostrophe after subject pronouns without false positives")
+    func contextualFrenchElisionWithoutApostrophe() {
+        let engine = makeEngine()
+
+        // Missing apostrophe after subject pronouns -> auto-corrected
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "tu mas", layoutMode: .azerty).autoCorrection == "m'as")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "qu'il ma", layoutMode: .azerty).autoCorrection == "m'a")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "qu’il ma", layoutMode: .azerty).autoCorrection == "m'a")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "il ma", layoutMode: .azerty).autoCorrection == "m'a")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "tu mavais", layoutMode: .azerty).autoCorrection == "m'avais")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "il maurait", layoutMode: .azerty).autoCorrection == "m'aurait")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "tu tas", layoutMode: .azerty).autoCorrection == "t'as")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "je tai", layoutMode: .azerty).autoCorrection == "t'ai")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "tu las", layoutMode: .azerty).autoCorrection == "l'as")
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "je lai", layoutMode: .azerty).autoCorrection == "l'ai")
+
+        // "on la" offers "l'a" in bar without forcing auto-correction (preserves "on la voit")
+        let onLa = engine.computeSuggestionBar(contextBeforeInput: "oui on la", layoutMode: .azerty)
+        #expect(onLa.autoCorrection == nil)
+        #expect(onLa.bar.contains { $0.replacementText == "l'a" })
+
+        // False-positive guards: possessives & genuine verb conjugations must stay untouched
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "dans ma maison", layoutMode: .azerty).autoCorrection == nil)
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "c'est ma voiture", layoutMode: .azerty).autoCorrection == nil)
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "dans la maison", layoutMode: .azerty).autoCorrection == nil)
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "tu savais", layoutMode: .azerty).autoCorrection == nil)
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "vous savez", layoutMode: .azerty).autoCorrection == nil)
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "ils sont", layoutMode: .azerty).autoCorrection == nil)
+        #expect(engine.computeSuggestionBar(contextBeforeInput: "vous lavez", layoutMode: .azerty).autoCorrection == nil)
+    }
+
+    @Test("Bug #8: Compound glued-word splitting proposes multi-word splits in suggestion bar")
+    func gluedWordCompoundSplitting() {
+        let engine = makeEngine()
+
+        let nesgaps = engine.computeSuggestionBar(contextBeforeInput: "ce nesgaps", layoutMode: .azerty)
+        #expect(nesgaps.autoCorrection == nil)
+        #expect(nesgaps.bar.contains { $0.replacementText == "n'est pas" })
+
+        let ceNestpas = engine.computeSuggestionBar(contextBeforeInput: "ce nestpas", layoutMode: .azerty)
+        #expect(ceNestpas.bar.contains { $0.replacementText == "n'est pas" })
+
+        let nestpas = engine.computeSuggestionBar(contextBeforeInput: "nestpas", layoutMode: .azerty)
+        #expect(nestpas.bar.contains { $0.replacementText == "n'est pas" })
+
+        let cestpas = engine.computeSuggestionBar(contextBeforeInput: "cestpas", layoutMode: .azerty)
+        #expect(cestpas.bar.contains { $0.replacementText == "c'est pas" })
+
+        let jenesais = engine.computeSuggestionBar(contextBeforeInput: "jenesais", layoutMode: .azerty)
+        #expect(jenesais.bar.contains { $0.replacementText == "je ne sais" })
+
+        // Proper nouns mid-sentence must still stay untouched
+        let proper = engine.computeSuggestionBar(contextBeforeInput: "avec Sidestore", layoutMode: .azerty)
+        #expect(proper.autoCorrection == nil)
+        #expect(!proper.bar.contains { $0.replacementText.contains(" ") })
+    }
+
     // MARK: - Performance & Memory Budget Tests
 
     @Test("Performance: 1000 computeSuggestionBar calls complete in well under 5 seconds")

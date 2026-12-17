@@ -102,7 +102,9 @@ public final class BilingualCorrectionEngine {
     ///
     /// Only fires when the unaccented spelling is rare in French compared to the accented one,
     /// so genuine pairs such as ou/où, la/là, a/à, du/dû, sur/sûr or marche/marché are left alone.
-    public func accentRestorationCandidate(for word: String) -> AccentRestoration? {
+    /// When `previousWord` is a French auxiliary, past-participle forms ending in `-é/-ée/-és/-ées`
+    /// are preferred over competing accented forms (e.g. `"c'etait regle"` -> `"réglé"` instead of `"règle"`).
+    public func accentRestorationCandidate(for word: String, previousWord: String? = nil) -> AccentRestoration? {
         guard word.count >= 3,
               word.unicodeScalars.allSatisfy({ $0.isASCII && CharacterSet.letters.contains($0) }),
               let fr = frenchDictionary
@@ -116,6 +118,27 @@ public final class BilingualCorrectionEngine {
               best.zipf >= Self.accentMinZipf,
               best.zipf - typedZipf >= Self.accentMinGainOverTyped
         else { return nil }
+
+        let englishZipf = englishDictionary?.zipfFrequency(of: lower) ?? 0
+        if let prev = previousWord?.lowercased().replacingOccurrences(of: "\u{2019}", with: "'"),
+           Self.frenchPastParticipleAuxiliaries.contains(prev),
+           let participle = accented.first(where: {
+               Self.isPastParticipleSuffix($0.word)
+                   && $0.zipf >= 3.0
+                   && $0.zipf - typedZipf >= Self.accentMinGainOverTyped
+           }) {
+            let alternatives = accented
+                .filter { $0.word != participle.word && (best.zipf - $0.zipf < 1.0 || $0.zipf >= Self.accentMinZipf) }
+                .prefix(2)
+                .map(\.word)
+            return AccentRestoration(
+                word: participle.word,
+                alternatives: Array(alternatives),
+                isUnambiguous: true,
+                englishZipf: englishZipf
+            )
+        }
+
         let runnerUp = accented.dropFirst().first
         let isUnambiguous = runnerUp.map { best.zipf - $0.zipf >= Self.accentAmbiguityMargin } ?? true
         let alternatives = accented.dropFirst()
@@ -126,13 +149,62 @@ public final class BilingualCorrectionEngine {
             word: best.word,
             alternatives: Array(alternatives),
             isUnambiguous: isUnambiguous,
-            englishZipf: englishDictionary?.zipfFrequency(of: lower) ?? 0
+            englishZipf: englishZipf
         )
     }
 
     private static let accentMinZipf: Float = 3.5
     private static let accentMinGainOverTyped: Float = 1.5
     private static let accentAmbiguityMargin: Float = 0.5
+
+    private static let frenchPastParticipleAuxiliaries: Set<String> = [
+        "été", "ete", "était", "etait", "étaient", "etaient",
+        "est", "a", "ai", "as", "avons", "avez", "ont", "sont",
+        "être", "etre", "suis", "es", "sommes", "êtes", "etes",
+        "c'était", "c'etait", "c'est", "cest", "cetait",
+        "j'ai", "jai", "n'est", "nest", "s'est", "sest", "n'a",
+        "soit", "serait", "sera", "seront", "seraient",
+        "avait", "avais", "avaient", "aura", "aurait",
+    ]
+
+    private static let frenchVenirForms: Set<String> = [
+        "viens", "vient", "venons", "venez", "viennent",
+        "venais", "venait", "venaient", "venir", "venu", "venue",
+    ]
+
+    private static let frenchVowelOrH: Set<Character> = [
+        "a", "e", "é", "è", "ê", "i", "o", "u", "y", "h",
+    ]
+
+    private static func isPastParticipleSuffix(_ word: String) -> Bool {
+        word.hasSuffix("é") || word.hasSuffix("ée") || word.hasSuffix("és") || word.hasSuffix("ées")
+    }
+
+    /// Detects `"venir de"` + vowel-initial infinitive typed without apostrophe (e.g. `"Je viens decrire"` -> `"d'écrire"`).
+    private func venirDeInfinitiveCandidate(for word: String, previousWord: String?) -> (elided: String, accentAlternative: String?)? {
+        guard let prev = previousWord?.lowercased().replacingOccurrences(of: "\u{2019}", with: "'"),
+              Self.frenchVenirForms.contains(prev),
+              let fr = frenchDictionary
+        else { return nil }
+        let lower = word.lowercased()
+        guard lower.hasPrefix("d"), lower.count >= 5 else { return nil }
+        let afterD = lower.dropFirst()
+        guard let secondChar = afterD.first, Self.frenchVowelOrH.contains(secondChar) else { return nil }
+        // Preserve genuine high-frequency words like "dire", "dîner", or deliberately accented "décrire".
+        guard fr.zipfFrequency(of: lower) < 3.5 else { return nil }
+
+        let rest = String(afterD)
+        let infinitiveMatches = fr.foldedMatches(for: rest).filter { entry in
+            entry.zipf >= 3.5
+                && entry.word.count >= 4
+                && entry.word != "entre"
+                && (entry.word.hasSuffix("er") || entry.word.hasSuffix("ir") || entry.word.hasSuffix("re") || entry.word.hasSuffix("oir"))
+        }
+        guard let bestInfinitive = infinitiveMatches.first else { return nil }
+        let accentAlt = fr.foldedMatches(for: lower)
+            .first(where: { $0.word != lower && $0.zipf >= Self.accentMinZipf })?.word
+        return ("d'\(bestInfinitive.word)", accentAlt)
+    }
 
     /// Computes QuickType suggestions and optional auto-correction for the current cursor context.
     public func computeSuggestionBar(
@@ -464,24 +536,40 @@ public final class BilingualCorrectionEngine {
             return AutoCorrectionDecision(autoCorrection: shortcut, replaceCount: nil, extraSuggestions: [])
         }
 
-        // 1b. French accent restoration ("probleme" -> "problème", "cafe" -> "café").
+        // 1b. Contextual "venir de" + infinitive ("Je viens decrire" -> "d'écrire") and
+        // French accent restoration ("probleme" -> "problème", "c'etait regle" -> "réglé").
         // Runs before learned vocabulary and the "valid in any language" rule: an unaccented copy of a
         // common French word may have been learned by mistake, or exist in English ("cafe", "hotel").
         // Contacts and the user's TalkFlow dictionary still win.
         var accentSuggestions: [KeyboardSuggestion] = []
         if knownWords[lower] == nil,
-           !KeyboardLayoutEngine.shouldExcludeFromAutoCorrection(word: word, rawToken: rawToken),
-           let restoration = accentRestorationCandidate(for: word) {
-            let requiredFrench = restoration.englishZipf >= 3.0 ? 0.85 : 0.5
-            if probs.french >= requiredFrench {
-                let cased = KeyboardLayoutEngine.matchCasing(of: restoration.word, to: word)
-                if restoration.isUnambiguous {
-                    return AutoCorrectionDecision(autoCorrection: cased, replaceCount: nil, extraSuggestions: [])
-                }
-                accentSuggestions.append(KeyboardSuggestion(displayTitle: cased, replacementText: cased))
-                for alt in restoration.alternatives {
+           !KeyboardLayoutEngine.shouldExcludeFromAutoCorrection(word: word, rawToken: rawToken) {
+            if probs.french >= 0.50,
+               let venir = venirDeInfinitiveCandidate(for: word, previousWord: previousWord) {
+                let cased = KeyboardLayoutEngine.matchCasing(of: venir.elided, to: word)
+                var venirAlts: [KeyboardSuggestion] = []
+                if let alt = venir.accentAlternative {
                     let casedAlt = KeyboardLayoutEngine.matchCasing(of: alt, to: word)
-                    accentSuggestions.append(KeyboardSuggestion(displayTitle: casedAlt, replacementText: casedAlt))
+                    venirAlts.append(KeyboardSuggestion(displayTitle: casedAlt, replacementText: casedAlt))
+                }
+                return AutoCorrectionDecision(autoCorrection: cased, replaceCount: nil, extraSuggestions: venirAlts)
+            }
+            if let restoration = accentRestorationCandidate(for: word, previousWord: previousWord) {
+                let requiredFrench = restoration.englishZipf >= 3.0 ? 0.85 : 0.5
+                if probs.french >= requiredFrench {
+                    let cased = KeyboardLayoutEngine.matchCasing(of: restoration.word, to: word)
+                    if restoration.isUnambiguous {
+                        let alts = restoration.alternatives.map { alt -> KeyboardSuggestion in
+                            let casedAlt = KeyboardLayoutEngine.matchCasing(of: alt, to: word)
+                            return KeyboardSuggestion(displayTitle: casedAlt, replacementText: casedAlt)
+                        }
+                        return AutoCorrectionDecision(autoCorrection: cased, replaceCount: nil, extraSuggestions: alts)
+                    }
+                    accentSuggestions.append(KeyboardSuggestion(displayTitle: cased, replacementText: cased))
+                    for alt in restoration.alternatives {
+                        let casedAlt = KeyboardLayoutEngine.matchCasing(of: alt, to: word)
+                        accentSuggestions.append(KeyboardSuggestion(displayTitle: casedAlt, replacementText: casedAlt))
+                    }
                 }
             }
         }
@@ -555,6 +643,19 @@ public final class BilingualCorrectionEngine {
             }
         }
 
+        // Ambiguous accent restoration (close frequencies, no contextual rule or fast-correction settled it):
+        // propose forms in the bar without forcing auto-correction in step 7.
+        if !accentSuggestions.isEmpty {
+            return AutoCorrectionDecision(autoCorrection: nil, replaceCount: nil, extraSuggestions: accentSuggestions)
+        }
+
+        // 4f. Contextual French elision without apostrophe ("tu mas" -> "m'as", "qu'il ma" -> "m'a", "tu mavais" -> "m'avais")
+        if probs.french >= 0.70,
+           let elided = contextualFrenchElision(for: word, previousWord: previousWord) {
+            let cased = KeyboardLayoutEngine.matchCasing(of: elided, to: word)
+            return AutoCorrectionDecision(autoCorrection: cased, replaceCount: nil, extraSuggestions: extraSuggestions)
+        }
+
         // 5. If the typed word is valid in either FR or EN, do NOT auto-correct (P4)
         if isWordValidInAnyLanguage(word, backing: backing) {
             return AutoCorrectionDecision(autoCorrection: nil, replaceCount: nil, extraSuggestions: extraSuggestions)
@@ -610,6 +711,32 @@ public final class BilingualCorrectionEngine {
         }
 
         // Low-confidence / ambiguous: do NOT auto-apply, put top candidates in bar (neutral)
+        let isMidSentenceCapitalized = !isStartOfSentence && (word.first?.isUppercase == true)
+        let hasAcceptableMonoWord: Bool = {
+            guard let top = ranked.first else { return false }
+            if word.count <= 4 {
+                return top.rawEdits <= 1 && top.spatialCost <= 1.65
+            }
+            return top.rawEdits <= 1 || (top.rawEdits == 2 && top.spatialCost <= 1.85)
+        }()
+
+        // 8. Compound glued-word split fallback ("ce nesgaps" -> "n'est pas", "nestpas" -> "n'est pas", "cestpas" -> "c'est pas")
+        if !hasAcceptableMonoWord,
+           !isMidSentenceCapitalized,
+           word.count >= 5,
+           word.count <= 20,
+           word.allSatisfy(\.isLetter) {
+            let splits = splitGluedWordCandidates(
+                for: word,
+                layoutMode: layoutMode,
+                languageProbabilities: probs
+            )
+            for split in splits.prefix(2) {
+                let cased = KeyboardLayoutEngine.matchCasing(of: split, to: word)
+                extraSuggestions.append(KeyboardSuggestion(displayTitle: cased, replacementText: cased))
+            }
+        }
+
         for cand in ranked.prefix(2) {
             let cased = KeyboardLayoutEngine.matchCasing(of: cand.word, to: word)
             if cased.caseInsensitiveCompare(word) != .orderedSame {
@@ -617,6 +744,206 @@ public final class BilingualCorrectionEngine {
             }
         }
         return AutoCorrectionDecision(autoCorrection: nil, replaceCount: nil, extraSuggestions: extraSuggestions)
+    }
+
+    // MARK: - Contextual French Elision Without Apostrophe (Bug #7) & Glued-Word Split (Bug #8)
+
+    private static let frenchElisionSubjectContexts: Set<String> = [
+        "je", "tu", "il", "elle", "on", "ça", "ca", "qui", "ne",
+        "qu'il", "qu'elle", "qu'on", "nous", "vous", "ils", "elles",
+    ]
+
+    private static let frenchLElisionSubjectContexts: Set<String> = [
+        "je", "tu", "il", "elle", "on", "qui", "qu'il", "qu'elle", "qu'on", "ça", "ca", "ne", "ils", "elles",
+    ]
+
+    private static let frenchElisionVerbForms: [String: String] = [
+        "as": "as", "a": "a", "ai": "ai",
+        "avais": "avais", "avait": "avait", "avaient": "avaient",
+        "avez": "avez", "avons": "avons",
+        "est": "est", "était": "était", "etait": "était",
+        "en": "en", "y": "y", "ont": "ont",
+        "aura": "aura", "aurait": "aurait", "aurez": "aurez",
+    ]
+
+    private static let frenchSElisionVerbForms: Set<String> = ["est", "était", "etait", "en", "y"]
+    private static let frenchLElisionVerbForms: Set<String> = ["a", "as", "ai", "avais", "avait", "est", "était", "etait", "aura", "aurait"]
+
+    private func contextualFrenchElision(for word: String, previousWord: String?) -> String? {
+        guard let prev = previousWord?.lowercased().replacingOccurrences(of: "\u{2019}", with: "'"),
+              Self.frenchElisionSubjectContexts.contains(prev)
+        else { return nil }
+        let lower = word.lowercased()
+        guard lower.count >= 2, let elisionChar = lower.first else { return nil }
+        let rest = String(lower.dropFirst())
+        guard let normalizedVerb = Self.frenchElisionVerbForms[rest] else { return nil }
+
+        switch elisionChar {
+        case "m":
+            // "je m'a/m'as/m'ai" is ungrammatical; after "je" only "m'en"/"m'y" are valid
+            if prev == "je" && rest != "en" && rest != "y" { return nil }
+            if prev == "nous" && rest == "avons" { return nil }
+            return "m'\(normalizedVerb)"
+        case "t":
+            return "t'\(normalizedVerb)"
+        case "s":
+            // Guard against real verb forms of savoir ("savais", "savait", "savez", "savons", "saura", "saurait") and "sont"/"sa"
+            guard Self.frenchSElisionVerbForms.contains(rest) else { return nil }
+            return "s'\(normalizedVerb)"
+        case "l":
+            // Restrict l' to subject contexts and safe verb forms (never break "la" or "vous lavez")
+            guard Self.frenchLElisionSubjectContexts.contains(prev),
+                  Self.frenchLElisionVerbForms.contains(rest),
+                  lower != "la"
+            else { return nil }
+            return "l'\(normalizedVerb)"
+        case "n":
+            return "n'\(normalizedVerb)"
+        default:
+            return nil
+        }
+    }
+
+    private struct SplitPiece {
+        let word: String
+        let language: BilingualLanguage
+        let zipf: Float
+        let rawEdits: Int
+        let spatialCost: Double
+    }
+
+    private func splitGluedWordCandidates(
+        for word: String,
+        layoutMode: KeyboardLayoutMode,
+        languageProbabilities probs: LanguageProbabilities
+    ) -> [String] {
+        let lower = word.lowercased()
+        let chars = Array(lower)
+        guard chars.count >= 5 else { return [] }
+
+        var candidates: [(text: String, score: Double)] = []
+        let minLeftFreq2: Float = 5.0
+        let minLeftFreq3: Float = 4.2
+
+        func fastCorrectionPiece(for raw: String, allowTruncatedPrefix: Bool) -> [SplitPiece] {
+            var out: [SplitPiece] = []
+            if allowTruncatedPrefix && raw == "nes" && probs.french >= 0.40 {
+                out.append(SplitPiece(word: "n'est", language: .french, zipf: 6.8, rawEdits: 1, spatialCost: 1.0))
+            }
+            if let frSafe = BilingualFastCorrections.frenchSafe[raw] {
+                out.append(SplitPiece(word: frSafe, language: .french, zipf: 6.8, rawEdits: 0, spatialCost: 0.25))
+            }
+            if probs.french >= 0.40, let frColl = BilingualFastCorrections.frenchColliding[raw] {
+                out.append(SplitPiece(word: frColl, language: .french, zipf: 6.8, rawEdits: 0, spatialCost: 0.25))
+            }
+            if probs.english >= 0.40 {
+                if let enSafe = BilingualFastCorrections.englishSafe[raw] {
+                    out.append(SplitPiece(word: enSafe, language: .english, zipf: 6.8, rawEdits: 0, spatialCost: 0.25))
+                }
+                if let enColl = BilingualFastCorrections.englishCollidingFrench[raw] {
+                    out.append(SplitPiece(word: enColl, language: .english, zipf: 6.8, rawEdits: 0, spatialCost: 0.25))
+                }
+            }
+            return out
+        }
+
+        func exactPieces(for raw: String, minFreq2: Float, minFreq3: Float) -> [SplitPiece] {
+            var out: [SplitPiece] = []
+            let minZipf = raw.count <= 2 ? minFreq2 : minFreq3
+            for lang in BilingualLanguage.allCases {
+                guard let dict = dictionary(for: lang) else { continue }
+                if let exact = dict.exactEntry(for: raw), exact.zipf >= minZipf {
+                    out.append(SplitPiece(word: exact.word, language: lang, zipf: exact.zipf, rawEdits: 0, spatialCost: 0.0))
+                } else if raw.count >= 3,
+                          let folded = dict.foldedMatches(for: raw).first,
+                          folded.zipf >= max(minZipf, 4.5) {
+                    out.append(SplitPiece(word: folded.word, language: lang, zipf: folded.zipf, rawEdits: 0, spatialCost: 0.22))
+                }
+            }
+            return out
+        }
+
+        for splitIdx in 2..<(chars.count - 1) {
+            let leftRaw = String(chars[0..<splitIdx])
+            let rightRaw = String(chars[splitIdx..<chars.count])
+
+            var leftPieces = fastCorrectionPiece(for: leftRaw, allowTruncatedPrefix: true)
+            leftPieces.append(contentsOf: exactPieces(for: leftRaw, minFreq2: minLeftFreq2, minFreq3: minLeftFreq3))
+            guard !leftPieces.isEmpty else { continue }
+
+            var rightPieces = fastCorrectionPiece(for: rightRaw, allowTruncatedPrefix: false)
+            rightPieces.append(contentsOf: exactPieces(for: rightRaw, minFreq2: 5.0, minFreq3: 4.2))
+
+            // Fuzzy right-hand word match against high-frequency words (e.g. "gaps" -> "pas")
+            if rightRaw.count >= 3 {
+                let maxEdits = rightRaw.count <= 3 ? 1 : 2
+                for lang in BilingualLanguage.allCases {
+                    guard let dict = dictionary(for: lang) else { continue }
+                    for entry in dict.symSpellCandidates(for: rightRaw, maxDistance: maxEdits, maxCandidates: 12) {
+                        guard entry.zipf >= 4.8, entry.word != rightRaw else { continue }
+                        let metrics = SpatialKeyboardModel.distance(typed: rightRaw, candidate: entry.word, layout: layoutMode)
+                        guard metrics.rawEdits <= maxEdits, metrics.spatialCost <= 2.45 else { continue }
+                        rightPieces.append(SplitPiece(
+                            word: entry.word,
+                            language: lang,
+                            zipf: entry.zipf,
+                            rawEdits: metrics.rawEdits,
+                            spatialCost: metrics.spatialCost
+                        ))
+                    }
+                }
+            }
+
+            // 3-word exact compound fallback (e.g. "jenesais" -> "je ne sais") when left is high-frequency exact
+            if rightRaw.count >= 4,
+               leftPieces.contains(where: { $0.rawEdits == 0 && $0.zipf >= 5.5 }) {
+                let rChars = Array(rightRaw)
+                for midIdx in 2..<(rChars.count - 1) {
+                    let midRaw = String(rChars[0..<midIdx])
+                    let tailRaw = String(rChars[midIdx..<rChars.count])
+                    let mids = fastCorrectionPiece(for: midRaw, allowTruncatedPrefix: false)
+                        + exactPieces(for: midRaw, minFreq2: 5.0, minFreq3: 5.0)
+                    guard !mids.isEmpty else { continue }
+                    let tails = exactPieces(for: tailRaw, minFreq2: 5.0, minFreq3: 5.0)
+                    guard !tails.isEmpty else { continue }
+                    for m in mids where m.rawEdits == 0 {
+                        for t in tails where t.language == m.language && t.rawEdits == 0 {
+                            rightPieces.append(SplitPiece(
+                                word: "\(m.word) \(t.word)",
+                                language: m.language,
+                                zipf: min(m.zipf, t.zipf),
+                                rawEdits: 0,
+                                spatialCost: 0.35
+                            ))
+                        }
+                    }
+                }
+            }
+
+            for left in leftPieces {
+                for right in rightPieces where right.language == left.language {
+                    guard left.rawEdits + right.rawEdits <= 3 else { continue }
+                    let negLogFreqLeft = (9.0 - Double(left.zipf)) * 2.302585092994046
+                    let negLogFreqRight = (9.0 - Double(right.zipf)) * 2.302585092994046
+                    let negLogLang = probs.negativeLogProbability(for: left.language)
+                    let score = left.spatialCost
+                        + right.spatialCost
+                        + 0.35
+                        + Self.lambdaFrequency * (negLogFreqLeft + negLogFreqRight)
+                        + Self.lambdaLanguage * negLogLang
+                    candidates.append(("\(left.word) \(right.word)", score))
+                }
+            }
+        }
+
+        var seen = Set<String>()
+        return candidates
+            .sorted { $0.score < $1.score }
+            .compactMap { cand -> String? in
+                let key = cand.text.lowercased()
+                guard seen.insert(key).inserted else { return nil }
+                return cand.text
+            }
     }
 
     // MARK: - Spatial + Language + Frequency Scoring (P3)
@@ -1010,8 +1337,16 @@ public final class BilingualCorrectionEngine {
         ]
         if let accented = standaloneHomographs[lower], probs.french >= 0.55 {
             let cased = KeyboardLayoutEngine.matchCasing(of: accented, to: word)
-            let suggestion = KeyboardSuggestion(displayTitle: cased, replacementText: cased)
-            return CorrectionResult(bar: [suggestion], autoCorrection: nil, languageProbabilities: probs)
+            var bar = [KeyboardSuggestion(displayTitle: cased, replacementText: cased)]
+            if lower == "la",
+               probs.french >= 0.70,
+               let prevNormalized = prevLower?.replacingOccurrences(of: "\u{2019}", with: "'"),
+               Self.frenchElisionSubjectContexts.contains(prevNormalized),
+               prevNormalized != "je", prevNormalized != "tu", prevNormalized != "nous", prevNormalized != "vous", prevNormalized != "ils", prevNormalized != "elles" {
+                let elided = KeyboardLayoutEngine.matchCasing(of: "l'a", to: word)
+                bar.append(KeyboardSuggestion(displayTitle: elided, replacementText: elided))
+            }
+            return CorrectionResult(bar: bar, autoCorrection: nil, languageProbabilities: probs)
         }
 
         return nil
