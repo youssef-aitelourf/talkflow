@@ -63,6 +63,7 @@ final class DictationViewModel {
     var showSettingsSheet: Bool = false
     var showHistorySheet: Bool = false
     var showStatsSheet: Bool = false
+    var showMeetingsSheet: Bool = false
     private(set) var serverStats: ServerStats?
     private(set) var isLoadingStats: Bool = false
     private(set) var statsErrorMessage: String?
@@ -82,6 +83,7 @@ final class DictationViewModel {
     private(set) var lastRecordedAudio: RecordedAudio?
     private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
     private(set) var serverUser: ServerUser?
+    private(set) var availableServerModels: [ServerModel] = []
 
     private let secretStore: any SecretStoring
     private let serverAccountStore: ServerAccountSnapshotStore
@@ -1070,11 +1072,21 @@ final class DictationViewModel {
         }
     }
 
+    func credential(for provider: TranscriptionProvider) -> String {
+        (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+    }
+
+    func handleAuxiliaryServerError(_ error: Error) {
+        handleServerSessionError(error)
+    }
+
     func fetchServerModelCatalog() async throws -> ServerModelsListResponse {
         let baseURL = settings.resolvedTalkflowServerBaseURL
-        return try await withServerToken { token in
+        let response = try await withServerToken { token in
             try await self.client.talkFlowServerAPI.listModels(baseURL: baseURL, token: token)
         }
+        availableServerModels = response.models
+        return response
     }
 
     func selectServerTranscriptionModel(id: String) async throws {
@@ -1157,6 +1169,7 @@ final class DictationViewModel {
         try? secretStore.deleteSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)
         serverUser = nil
         serverAccountStore.clear()
+        availableServerModels = []
         statsCacheStore.clear()
         serverStats = nil
         statsErrorMessage = nil

@@ -85,4 +85,60 @@ public final class MeetingRecordStore {
         save(records)
         return records
     }
+
+    /// Merges local and remote meeting records by `id` using `updatedAt ?? createdAt` (last write wins).
+    /// Local-only records and locally newer records are returned in `toUpload` so they sync to the cloud.
+    public static func merge(
+        local: [MeetingRecord],
+        remote: [MeetingRecord]
+    ) -> (merged: [MeetingRecord], toUpload: [MeetingRecord]) {
+        var localByID: [UUID: MeetingRecord] = [:]
+        for record in local {
+            if let existing = localByID[record.id] {
+                if (record.updatedAt ?? record.createdAt) > (existing.updatedAt ?? existing.createdAt) {
+                    localByID[record.id] = record
+                }
+            } else {
+                localByID[record.id] = record
+            }
+        }
+
+        var remoteByID: [UUID: MeetingRecord] = [:]
+        for record in remote {
+            if let existing = remoteByID[record.id] {
+                if (record.updatedAt ?? record.createdAt) > (existing.updatedAt ?? existing.createdAt) {
+                    remoteByID[record.id] = record
+                }
+            } else {
+                remoteByID[record.id] = record
+            }
+        }
+
+        var merged: [MeetingRecord] = []
+        var toUpload: [MeetingRecord] = []
+
+        for (id, localRecord) in localByID {
+            if let remoteRecord = remoteByID[id] {
+                let localTimestamp = localRecord.updatedAt ?? localRecord.createdAt
+                let remoteTimestamp = remoteRecord.updatedAt ?? remoteRecord.createdAt
+                if localTimestamp > remoteTimestamp {
+                    merged.append(localRecord)
+                    toUpload.append(localRecord)
+                } else {
+                    merged.append(remoteRecord)
+                }
+            } else {
+                merged.append(localRecord)
+                toUpload.append(localRecord)
+            }
+        }
+
+        for (id, remoteRecord) in remoteByID where localByID[id] == nil {
+            merged.append(remoteRecord)
+        }
+
+        merged.sort { $0.createdAt > $1.createdAt }
+        toUpload.sort { $0.createdAt > $1.createdAt }
+        return (merged: merged, toUpload: toUpload)
+    }
 }

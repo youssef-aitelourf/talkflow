@@ -1009,6 +1009,36 @@ final class GeminiResponseSchema: Encodable, Sendable {
         ],
         required: ["title", "executive_summary", "key_points", "decisions", "action_items"]
     )
+
+    static let meetingSpeakerReconciliationObject = GeminiResponseSchema(
+        type: "OBJECT",
+        properties: [
+            "speaker_map": GeminiResponseSchema(
+                type: "ARRAY",
+                items: GeminiResponseSchema(
+                    type: "OBJECT",
+                    properties: [
+                        "from_label": GeminiResponseSchema(type: "STRING"),
+                        "to_speaker": GeminiResponseSchema(type: "STRING"),
+                    ],
+                    required: ["from_label", "to_speaker"]
+                )
+            ),
+            "segment_overrides": GeminiResponseSchema(
+                type: "ARRAY",
+                items: GeminiResponseSchema(
+                    type: "OBJECT",
+                    properties: [
+                        "index": GeminiResponseSchema(type: "INTEGER"),
+                        "speaker": GeminiResponseSchema(type: "STRING"),
+                    ],
+                    required: ["index", "speaker"]
+                )
+            ),
+            "notes": GeminiResponseSchema(type: "STRING"),
+        ],
+        required: ["speaker_map", "segment_overrides", "notes"]
+    )
 }
 
 private struct GeminiGenerationConfig: Encodable {

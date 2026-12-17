@@ -45,6 +45,17 @@ targets:
             CFBundleURLName: com.youssef.talkflow
             CFBundleURLSchemes:
               - talkflow
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Audio
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.audio
+              - public.mpeg-4-audio
+              - com.apple.m4a-audio
+              - public.mp3
+              - com.microsoft.waveform-audio
     settings:
       base:
         PRODUCT_NAME: TalkFlow

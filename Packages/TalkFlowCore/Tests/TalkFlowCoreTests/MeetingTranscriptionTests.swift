@@ -350,6 +350,21 @@ struct MeetingTranscriptionTests {
                 return (resp, Data(responseJSON.utf8))
             }
 
+            if path == "/v1/meetings/reconcile-speakers" {
+                let responseJSON = """
+                {
+                  "speaker_map": [],
+                  "segment_overrides": [],
+                  "notes": "",
+                  "provider": "gemini",
+                  "model": "gemini-3.8-flash",
+                  "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0}
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(responseJSON.utf8))
+            }
+
             if path == "/v1/meetings/summarize" {
                 let body = try #require(requestBodyData(from: request))
                 let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -398,6 +413,7 @@ struct MeetingTranscriptionTests {
         #expect(progressEvents.withLock { $0 } == [
             .transcribingChunk(current: 1, total: 2),
             .transcribingChunk(current: 2, total: 2),
+            .reconcilingSpeakers,
             .summarizing,
             .completed,
         ])
@@ -445,6 +461,13 @@ struct MeetingTranscriptionTests {
                   "usageMetadata": {"promptTokenCount": 450, "candidatesTokenCount": 60, "totalTokenCount": 510}
                 }
                 """
+            case 3:
+                json = """
+                {
+                  "candidates": [{"content": {"parts": [{"text": "{\\"speaker_map\\":[],\\"segment_overrides\\":[],\\"notes\\":\\"\\"}"}]}}],
+                  "usageMetadata": {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}
+                }
+                """
             default:
                 json = """
                 {
@@ -478,5 +501,611 @@ struct MeetingTranscriptionTests {
         #expect(record.segments[1].endSeconds == 912.0)
         #expect(record.summary.title == "Réunion Directe")
         #expect(record.actualUsage?.totalTokens == 1240)
+    }
+
+    @Test("MeetingSpeakerReconciliation.applying applies speakerMap then segmentOverrides while preserving text and timestamps")
+    func reconciliationApplyingToSegments() {
+        let original = [
+            MeetingSegment(startSeconds: 1.5, endSeconds: 6.0, speaker: " Intervenant 1 ", text: "Bonjour tout le monde."),
+            MeetingSegment(startSeconds: 7.0, endSeconds: 12.5, speaker: "intervenant 2", text: "Salut, je viens de Kabylie."),
+            MeetingSegment(startSeconds: 13.0, endSeconds: 20.0, speaker: "intervenant 1", text: "C'est noté pour le sprint."),
+        ]
+
+        let reconciliation = MeetingSpeakerReconciliation(
+            speakerMap: [
+                MeetingSpeakerMapping(fromLabel: "Intervenant 1", toSpeaker: "Aymen"),
+                MeetingSpeakerMapping(fromLabel: "Intervenant 2", toSpeaker: "Yanis"),
+                MeetingSpeakerMapping(fromLabel: "Intervenant 3", toSpeaker: "   "),
+            ],
+            segmentOverrides: [
+                MeetingSpeakerOverride(index: 2, speaker: "Sarah"),
+                MeetingSpeakerOverride(index: -1, speaker: "Fantôme"),
+                MeetingSpeakerOverride(index: 99, speaker: "Hors bornes"),
+                MeetingSpeakerOverride(index: 0, speaker: "   "),
+            ],
+            notes: "Intervenant 1 associé à Aymen ; segment 2 réattribué à Sarah."
+        )
+
+        let updated = reconciliation.applying(to: original)
+        #expect(updated.count == 3)
+        #expect(updated[0].speaker == "Aymen")
+        #expect(updated[1].speaker == "Yanis")
+        #expect(updated[2].speaker == "Sarah")
+
+        for idx in 0..<original.count {
+            #expect(updated[idx].id == original[idx].id)
+            #expect(updated[idx].startSeconds == original[idx].startSeconds)
+            #expect(updated[idx].endSeconds == original[idx].endSeconds)
+            #expect(updated[idx].text == original[idx].text)
+        }
+    }
+
+    @Test("MeetingRecord decoding remains backward-compatible without reconciliationNotes")
+    func meetingRecordBackwardCompatibleDecoding() throws {
+        let legacyRecord = MeetingRecord(
+            createdAt: Date(timeIntervalSince1970: 1_765_000_000),
+            sourceFileName: "legacy.m4a",
+            durationSeconds: 60,
+            model: "gemini-3.8-flash",
+            segments: [MeetingSegment(startSeconds: 0, endSeconds: 5, speaker: "Alice", text: "Test")],
+            summary: MeetingSummary(title: "Legacy", executiveSummary: "OK")
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(legacyRecord)
+
+        var dict = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        dict.removeValue(forKey: "reconciliationNotes")
+        let legacyData = try JSONSerialization.data(withJSONObject: dict)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(MeetingRecord.self, from: legacyData)
+        #expect(decoded.reconciliationNotes == nil)
+        #expect(decoded.updatedAt == nil)
+        #expect(decoded.summary.title == "Legacy")
+
+        let renamed = decoded.renamingSpeaker(from: "Alice", to: "Alicia")
+        #expect(renamed.updatedAt != nil)
+    }
+
+    @Test("MeetingTranscriptionService orchestrates transcribe-chunk -> reconcile-speakers -> summarize and aggregates usage")
+    func fullServerReconcileFlowAndUsageAggregation() async throws {
+        defer { MeetingMockURLProtocol.reset() }
+
+        let reconcileBody = LockedBox<[String: Any]?>(nil)
+        let summarizeBody = LockedBox<[String: Any]?>(nil)
+
+        MeetingMockURLProtocol.setHandler { request in
+            let path = request.url?.path ?? ""
+
+            if path == "/v1/meetings/transcribe-chunk" {
+                let responseJSON = """
+                {
+                  "segments": [
+                    {"start_seconds": 1.0, "end_seconds": 8.0, "speaker": "Intervenant 1", "text": "Bonjour Yanis."},
+                    {"start_seconds": 9.0, "end_seconds": 15.0, "speaker": "Intervenant 2", "text": "Salut, je suis en route."}
+                  ],
+                  "provider": "gemini",
+                  "model": "gemini-3.8-flash",
+                  "usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200, "estimated_cost_usd": 0.002}
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(responseJSON.utf8))
+            }
+
+            if path == "/v1/meetings/reconcile-speakers" {
+                let body = try #require(requestBodyData(from: request))
+                let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                reconcileBody.withLock { $0 = json }
+
+                let responseJSON = """
+                {
+                  "speaker_map": [{"from_label": "Intervenant 1", "to_speaker": "Aymen"}],
+                  "segment_overrides": [{"index": 1, "speaker": "Yanis"}],
+                  "notes": "Intervenant 1 identifié comme Aymen — segment 2 attribué à Yanis.",
+                  "provider": "gemini",
+                  "model": "gemini-3.8-flash",
+                  "usage": {"input_tokens": 300, "output_tokens": 50, "total_tokens": 350, "estimated_cost_usd": 0.0005}
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(responseJSON.utf8))
+            }
+
+            if path == "/v1/meetings/summarize" {
+                let body = try #require(requestBodyData(from: request))
+                let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                summarizeBody.withLock { $0 = json }
+
+                let responseJSON = """
+                {
+                  "title": "Point Équipe",
+                  "executive_summary": "Aymen et Yanis ont démarré le point.",
+                  "key_points": ["Alignement initial"],
+                  "decisions": [],
+                  "action_items": [{"owner": "Yanis", "task": "Envoyer le compte rendu", "due": null}],
+                  "provider": "gemini",
+                  "model": "gemini-3.8-flash",
+                  "usage": {"input_tokens": 500, "output_tokens": 150, "total_tokens": 650, "estimated_cost_usd": 0.001}
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(responseJSON.utf8))
+            }
+
+            throw URLError(.badURL)
+        }
+
+        let service = MeetingTranscriptionService(session: makeSession())
+        let req = MeetingTranscriptionRequest(
+            sourceFileName: "team.m4a",
+            totalDurationSeconds: 300,
+            chunks: [MeetingAudioChunk(data: Data([0x01, 0x02]), audioFormat: "m4a", offsetSeconds: 0, durationSeconds: 300, chunkIndex: 0, totalChunks: 1)],
+            participants: [
+                MeetingParticipant(name: "Aymen", role: "Lead"),
+                MeetingParticipant(name: "Yanis", role: "arrive plus tard"),
+            ],
+            meetingContext: "Sync hebdo",
+            provider: .talkflowServer,
+            model: "gemini-3.8-flash",
+            apiKeyOrToken: "tok_reconcile",
+            serverBaseURL: "https://talk.test.example.com"
+        )
+
+        let progressEvents = LockedBox<[MeetingTranscriptionProgress]>([])
+        let record = try await service.transcribeAndSummarize(req) { event in
+            progressEvents.withLock { $0.append(event) }
+        }
+
+        #expect(progressEvents.withLock { $0 } == [
+            .transcribingChunk(current: 1, total: 1),
+            .reconcilingSpeakers,
+            .summarizing,
+            .completed,
+        ])
+
+        #expect(record.segments.map(\.speaker) == ["Aymen", "Yanis"])
+        #expect(record.segments[0].text == "Bonjour Yanis.")
+        #expect(record.segments[1].text == "Salut, je suis en route.")
+        #expect(record.reconciliationNotes == "Intervenant 1 identifié comme Aymen, segment 2 attribué à Yanis.")
+        #expect(record.actualUsage?.inputTokens == 1800)
+        #expect(record.actualUsage?.outputTokens == 400)
+        #expect(record.actualUsage?.totalTokens == 2200)
+        #expect(abs((record.actualUsage?.estimatedCostUSD ?? 0) - 0.0035) < 0.0001)
+
+        let capturedReconcile = reconcileBody.withLock { $0 }
+        let sentSegments = capturedReconcile?["segments"] as? [[String: Any]]
+        #expect(sentSegments?.count == 2)
+        #expect(sentSegments?[0]["index"] as? Int == 0)
+        #expect(sentSegments?[1]["index"] as? Int == 1)
+        #expect(capturedReconcile?["meeting_context"] as? String == "Sync hebdo")
+
+        let capturedSummarize = summarizeBody.withLock { $0 }
+        let transcriptSent = capturedSummarize?["transcript"] as? String ?? ""
+        #expect(transcriptSent.contains("[00:00:01] Aymen: Bonjour Yanis."))
+        #expect(transcriptSent.contains("[00:00:09] Yanis: Salut, je suis en route."))
+        #expect(!transcriptSent.contains("Intervenant 1"))
+        #expect(!transcriptSent.contains("Intervenant 2"))
+    }
+
+    @Test("MeetingTranscriptionService degrades gracefully when reconcile-speakers returns 404 or 500")
+    func reconcileGracefulDegradationOnServerError() async throws {
+        for statusCode in [404, 500] {
+            defer { MeetingMockURLProtocol.reset() }
+
+            MeetingMockURLProtocol.setHandler { request in
+                let path = request.url?.path ?? ""
+
+                if path == "/v1/meetings/transcribe-chunk" {
+                    let responseJSON = """
+                    {
+                      "segments": [
+                        {"start_seconds": 2.0, "end_seconds": 6.0, "speaker": "Intervenant 1", "text": "On continue malgré tout."}
+                      ],
+                      "usage": {"input_tokens": 500, "output_tokens": 100, "total_tokens": 600, "estimated_cost_usd": 0.001}
+                    }
+                    """
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (resp, Data(responseJSON.utf8))
+                }
+
+                if path == "/v1/meetings/reconcile-speakers" {
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
+                    return (resp, Data(#"{"detail":"Error"}"#.utf8))
+                }
+
+                if path == "/v1/meetings/summarize" {
+                    let responseJSON = """
+                    {
+                      "title": "Réunion Résiliente",
+                      "executive_summary": "La transcription a abouti.",
+                      "key_points": [],
+                      "decisions": [],
+                      "action_items": [],
+                      "usage": {"input_tokens": 200, "output_tokens": 80, "total_tokens": 280, "estimated_cost_usd": 0.0004}
+                    }
+                    """
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (resp, Data(responseJSON.utf8))
+                }
+
+                throw URLError(.badURL)
+            }
+
+            let service = MeetingTranscriptionService(session: makeSession())
+            let req = MeetingTranscriptionRequest(
+                sourceFileName: "resilient.m4a",
+                totalDurationSeconds: 60,
+                chunks: [MeetingAudioChunk(data: Data([0x01]), audioFormat: "m4a", offsetSeconds: 0, durationSeconds: 60, chunkIndex: 0, totalChunks: 1)],
+                provider: .talkflowServer,
+                model: "gemini-3.8-flash",
+                apiKeyOrToken: "tok_resilient",
+                serverBaseURL: "https://talk.test.example.com"
+            )
+
+            let progressEvents = LockedBox<[MeetingTranscriptionProgress]>([])
+            let record = try await service.transcribeAndSummarize(req) { event in
+                progressEvents.withLock { $0.append(event) }
+            }
+
+            #expect(progressEvents.withLock { $0 } == [
+                .transcribingChunk(current: 1, total: 1),
+                .reconcilingSpeakers,
+                .summarizing,
+                .completed,
+            ])
+            #expect(record.segments.count == 1)
+            #expect(record.segments[0].speaker == "Intervenant 1")
+            #expect(record.reconciliationNotes == nil)
+            #expect(record.summary.title == "Réunion Résiliente")
+            #expect(record.actualUsage?.totalTokens == 880)
+        }
+    }
+
+    @Test("MeetingTranscriptionService.reconcileAndResummarize updates existing record without re-sending audio")
+    func reconcileAndResummarizeExistingRecord() async throws {
+        defer { MeetingMockURLProtocol.reset() }
+
+        let calledPaths = LockedBox<[String]>([])
+
+        MeetingMockURLProtocol.setHandler { request in
+            let path = request.url?.path ?? ""
+            calledPaths.withLock { $0.append(path) }
+
+            if path == "/v1/meetings/reconcile-speakers" {
+                let responseJSON = """
+                {
+                  "speaker_map": [{"from_label": "Intervenant 1", "to_speaker": "Karim"}],
+                  "segment_overrides": [{"index": 1, "speaker": "Nadia"}],
+                  "notes": "Karim et Nadia identifiés grâce aux indices.",
+                  "usage": {"input_tokens": 150, "output_tokens": 40, "total_tokens": 190, "estimated_cost_usd": 0.0003}
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(responseJSON.utf8))
+            }
+
+            if path == "/v1/meetings/summarize" {
+                let responseJSON = """
+                {
+                  "title": "Point Mis à Jour",
+                  "executive_summary": "Karim et Nadia valident le planning.",
+                  "key_points": ["Planning validé"],
+                  "decisions": [],
+                  "action_items": [{"owner": "Karim", "task": "Partager la feuille de route", "due": "Lundi"}],
+                  "usage": {"input_tokens": 250, "output_tokens": 90, "total_tokens": 340, "estimated_cost_usd": 0.0005}
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(responseJSON.utf8))
+            }
+
+            throw URLError(.badURL)
+        }
+
+        let existing = MeetingRecord(
+            sourceFileName: "existing.m4a",
+            durationSeconds: 180,
+            participants: [MeetingParticipant(name: "Karim")],
+            meetingContext: "Ancien contexte",
+            model: "gemini-3.8-flash",
+            segments: [
+                MeetingSegment(startSeconds: 0, endSeconds: 5, speaker: "Intervenant 1", text: "Je viens de Kabylie."),
+                MeetingSegment(startSeconds: 6, endSeconds: 10, speaker: "Intervenant 2", text: "Moi c'est Nadia."),
+            ],
+            summary: MeetingSummary(
+                title: "Ancien Titre",
+                executiveSummary: "Ancien résumé.",
+                actionItems: [MeetingActionItem(owner: "Intervenant 1", task: "Partager la feuille de route")]
+            ),
+            actualUsage: MeetingTokenUsage(inputTokens: 1000, outputTokens: 200, totalTokens: 1200, estimatedCostUSD: 0.002)
+        )
+
+        let service = MeetingTranscriptionService(session: makeSession())
+        let updatedParticipants = [
+            MeetingParticipant(name: "Karim", role: "de Kabylie"),
+            MeetingParticipant(name: "Nadia", role: "arrive à 00:06"),
+        ]
+
+        // 1. With regenerateSummary = false: only reconcile-speakers is called, action items mapped via speakerMap
+        let reconcileOnly = try await service.reconcileAndResummarize(
+            record: existing,
+            participants: updatedParticipants,
+            meetingContext: "Nouveau contexte",
+            provider: .talkflowServer,
+            model: "gemini-3.8-flash",
+            apiKeyOrToken: "tok_existing",
+            serverBaseURL: "https://talk.test.example.com",
+            regenerateSummary: false
+        )
+        #expect(calledPaths.withLock { $0 } == ["/v1/meetings/reconcile-speakers"])
+        #expect(reconcileOnly.segments.map(\.speaker) == ["Karim", "Nadia"])
+        #expect(reconcileOnly.summary.title == "Ancien Titre")
+        #expect(reconcileOnly.summary.actionItems[0].owner == "Karim")
+        #expect(reconcileOnly.reconciliationNotes == "Karim et Nadia identifiés grâce aux indices.")
+        #expect(reconcileOnly.actualUsage?.totalTokens == 1390)
+
+        calledPaths.withLock { $0.removeAll() }
+
+        // 2. With regenerateSummary = true: reconcile-speakers + summarize are called, no chunk transcription
+        let fullRefresh = try await service.reconcileAndResummarize(
+            record: existing,
+            participants: updatedParticipants,
+            meetingContext: "Nouveau contexte",
+            provider: .talkflowServer,
+            model: "gemini-3.8-flash",
+            apiKeyOrToken: "tok_existing",
+            serverBaseURL: "https://talk.test.example.com",
+            regenerateSummary: true
+        )
+        #expect(calledPaths.withLock { $0 } == ["/v1/meetings/reconcile-speakers", "/v1/meetings/summarize"])
+        #expect(fullRefresh.segments.map(\.speaker) == ["Karim", "Nadia"])
+        #expect(fullRefresh.summary.title == "Point Mis à Jour")
+        #expect(fullRefresh.participants == updatedParticipants)
+        #expect(fullRefresh.meetingContext == "Nouveau contexte")
+        #expect(fullRefresh.actualUsage?.totalTokens == 1730)
+    }
+
+    @Test("MeetingRecordStore.merge merges local and remote records by updatedAt ?? createdAt")
+    func recordStoreMergeLogic() {
+        let localOnlyID = UUID()
+        let remoteOnlyID = UUID()
+        let localNewerID = UUID()
+        let remoteNewerID = UUID()
+        let equalTimestampID = UUID()
+
+        let localOnly = MeetingRecord(
+            id: localOnlyID,
+            createdAt: Date(timeIntervalSince1970: 1_000),
+            sourceFileName: "Campus Cyber.m4a",
+            durationSeconds: 300,
+            model: "gemini-3.8-flash",
+            segments: [MeetingSegment(startSeconds: 0, endSeconds: 5, speaker: "Youssef", text: "Local only")],
+            summary: MeetingSummary(title: "Campus Cyber", executiveSummary: "Local")
+        )
+
+        let remoteOnly = MeetingRecord(
+            id: remoteOnlyID,
+            createdAt: Date(timeIntervalSince1970: 4_000),
+            updatedAt: Date(timeIntervalSince1970: 4_100),
+            sourceFileName: "iphone-sync.m4a",
+            durationSeconds: 180,
+            model: "gemini-3.8-flash",
+            segments: [MeetingSegment(startSeconds: 0, endSeconds: 4, speaker: "Sarah", text: "From iPhone")],
+            summary: MeetingSummary(title: "Sync iPhone", executiveSummary: "Remote")
+        )
+
+        let localNewer = MeetingRecord(
+            id: localNewerID,
+            createdAt: Date(timeIntervalSince1970: 2_000),
+            updatedAt: Date(timeIntervalSince1970: 2_500),
+            sourceFileName: "renamed-local.m4a",
+            durationSeconds: 240,
+            model: "gemini-3.8-flash",
+            segments: [MeetingSegment(startSeconds: 0, endSeconds: 4, speaker: "Aymen", text: "Local edited")],
+            summary: MeetingSummary(title: "Local Newer", executiveSummary: "Edited locally")
+        )
+        let remoteOlder = MeetingRecord(
+            id: remoteNewerID == localNewerID ? UUID() : localNewerID,
+            createdAt: Date(timeIntervalSince1970: 2_000),
+            updatedAt: Date(timeIntervalSince1970: 2_100),
+            sourceFileName: "renamed-local.m4a",
+            durationSeconds: 240,
+            model: "gemini-3.8-flash",
+            segments: [MeetingSegment(startSeconds: 0, endSeconds: 4, speaker: "Intervenant 1", text: "Old")],
+            summary: MeetingSummary(title: "Remote Older", executiveSummary: "Stale")
+        )
+
+        let localOlder = MeetingRecord(
+            id: remoteNewerID,
+            createdAt: Date(timeIntervalSince1970: 3_000),
+            updatedAt: nil,
+            sourceFileName: "shared.m4a",
+            durationSeconds: 120,
+            model: "gemini-3.8-flash",
+            segments: [MeetingSegment(startSeconds: 0, endSeconds: 4, speaker: "Intervenant 1", text: "Old local")],
+            summary: MeetingSummary(title: "Local Older", executiveSummary: "Stale")
+        )
+        let remoteNewer = MeetingRecord(
+            id: remoteNewerID,
+            createdAt: Date(timeIntervalSince1970: 3_000),
+            updatedAt: Date(timeIntervalSince1970: 3_200),
+            sourceFileName: "shared.m4a",
+            durationSeconds: 120,
+            model: "gemini-3.8-flash",
+            segments: [MeetingSegment(startSeconds: 0, endSeconds: 4, speaker: "Yanis", text: "Reconciled remotely")],
+            summary: MeetingSummary(title: "Remote Newer", executiveSummary: "Fresh")
+        )
+
+        let equalLocal = MeetingRecord(
+            id: equalTimestampID,
+            createdAt: Date(timeIntervalSince1970: 1_500),
+            sourceFileName: "equal.m4a",
+            durationSeconds: 60,
+            model: "gemini-3.8-flash",
+            segments: [],
+            summary: MeetingSummary(title: "Equal Local", executiveSummary: "Same")
+        )
+        let equalRemote = MeetingRecord(
+            id: equalTimestampID,
+            createdAt: Date(timeIntervalSince1970: 1_500),
+            sourceFileName: "equal.m4a",
+            durationSeconds: 60,
+            model: "gemini-3.8-flash",
+            segments: [],
+            summary: MeetingSummary(title: "Equal Remote", executiveSummary: "Same")
+        )
+
+        let result = MeetingRecordStore.merge(
+            local: [localOnly, localNewer, localOlder, equalLocal],
+            remote: [remoteOnly, remoteOlder, remoteNewer, equalRemote]
+        )
+
+        #expect(result.merged.map(\.id) == [
+            remoteOnlyID,
+            remoteNewerID,
+            localNewerID,
+            equalTimestampID,
+            localOnlyID,
+        ])
+        #expect(result.merged.first(where: { $0.id == localNewerID })?.summary.title == "Local Newer")
+        #expect(result.merged.first(where: { $0.id == remoteNewerID })?.summary.title == "Remote Newer")
+        #expect(result.merged.first(where: { $0.id == equalTimestampID })?.summary.title == "Equal Remote")
+        #expect(result.toUpload.map(\.id) == [localNewerID, localOnlyID])
+    }
+
+    @Test("TalkFlowServerClient lists, upserts, and deletes meetings")
+    func serverClientMeetingsCRUD() async throws {
+        defer { MeetingMockURLProtocol.reset() }
+
+        let meetingID = UUID(uuidString: "11111111-2222-4333-8444-555555556666")!
+        let missingID = UUID(uuidString: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")!
+        let putBodyBox = LockedBox<[String: Any]?>(nil)
+        let deleteStatusCodes = LockedBox<[Int]>([204, 404])
+
+        MeetingMockURLProtocol.setHandler { request in
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer tok_cloud")
+            let path = request.url?.path ?? ""
+
+            if request.httpMethod == "GET" && path == "/v1/meetings" {
+                let query = request.url?.query ?? ""
+                #expect(query.contains("limit=25"))
+                #expect(query.contains("offset=5"))
+                let json = """
+                {
+                  "items": [
+                    {
+                      "id": "\(meetingID.uuidString.lowercased())",
+                      "created_at": "2026-12-16T10:00:00.000000Z",
+                      "updated_at": "2026-12-16T10:30:00.500000Z",
+                      "source_file_name": "Campus Cyber.m4a",
+                      "duration_seconds": 612.5,
+                      "participants": [{"name": "Youssef", "role": "Lead"}],
+                      "meeting_context": "Sécurité",
+                      "model": "gemini-3.8-flash",
+                      "segments": [{"start_seconds": 1.5, "end_seconds": 9.0, "speaker": "Youssef", "text": "Bonjour."}],
+                      "summary": {
+                        "title": "Point Cyber",
+                        "executive_summary": "Revue architecture.",
+                        "key_points": ["Audit ok"],
+                        "decisions": ["Valider le plan"],
+                        "action_items": [{"owner": "Youssef", "task": "Déployer", "due": "Demain"}]
+                      },
+                      "actual_usage": {"input_tokens": 500, "output_tokens": 120, "total_tokens": 620, "estimated_cost_usd": 0.0012},
+                      "reconciliation_notes": "Intervenant 1 associé à Youssef."
+                    }
+                  ],
+                  "total": 1
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(json.utf8))
+            }
+
+            if request.httpMethod == "PUT" && path == "/v1/meetings/\(meetingID.uuidString.lowercased())" {
+                let body = try #require(requestBodyData(from: request))
+                let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                putBodyBox.withLock { $0 = json }
+
+                let responseJSON = """
+                {
+                  "id": "\(meetingID.uuidString.lowercased())",
+                  "created_at": "2026-12-16T10:00:00Z",
+                  "updated_at": "2026-12-16T11:00:00Z",
+                  "source_file_name": "Campus Cyber.m4a",
+                  "duration_seconds": 612.5,
+                  "participants": [{"name": "Youssef", "role": "Lead"}],
+                  "meeting_context": "Sécurité",
+                  "model": "gemini-3.8-flash",
+                  "segments": [{"start_seconds": 1.5, "end_seconds": 9.0, "speaker": "Youssef", "text": "Bonjour."}],
+                  "summary": {
+                    "title": "Point Cyber",
+                    "executive_summary": "Revue architecture.",
+                    "key_points": ["Audit ok"],
+                    "decisions": ["Valider le plan"],
+                    "action_items": [{"owner": "Youssef", "task": "Déployer", "due": "Demain"}]
+                  },
+                  "actual_usage": {"input_tokens": 500, "output_tokens": 120, "total_tokens": 620, "estimated_cost_usd": 0.0012},
+                  "reconciliation_notes": "Intervenant 1 associé à Youssef."
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(responseJSON.utf8))
+            }
+
+            if request.httpMethod == "DELETE" && path.hasPrefix("/v1/meetings/") {
+                let code = deleteStatusCodes.withLock { codes in
+                    codes.isEmpty ? 500 : codes.removeFirst()
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+
+            throw URLError(.badURL)
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        let baseURL = "https://talk.test.example.com"
+
+        let listed = try await client.listMeetings(baseURL: baseURL, token: "tok_cloud", limit: 25, offset: 5)
+        #expect(listed.count == 1)
+        #expect(listed[0].id == meetingID)
+        #expect(listed[0].updatedAt != nil)
+        #expect(listed[0].sourceFileName == "Campus Cyber.m4a")
+        #expect(listed[0].participants.first?.name == "Youssef")
+        #expect(listed[0].participants.first?.role == "Lead")
+        #expect(listed[0].segments.first?.speaker == "Youssef")
+        #expect(listed[0].summary.actionItems.first?.due == "Demain")
+        #expect(listed[0].actualUsage?.totalTokens == 620)
+        #expect(listed[0].reconciliationNotes == "Intervenant 1 associé à Youssef.")
+
+        let recordToPut = listed[0]
+        let upserted = try await client.upsertMeeting(baseURL: baseURL, token: "tok_cloud", record: recordToPut)
+        #expect(upserted.id == meetingID)
+        #expect(upserted.updatedAt == ServerHistoryMapper.parseCreatedAt("2026-12-16T11:00:00Z"))
+
+        let sentBody = try #require(putBodyBox.withLock { $0 })
+        #expect((sentBody["created_at"] as? String)?.isEmpty == false)
+        #expect(sentBody["source_file_name"] as? String == "Campus Cyber.m4a")
+        #expect(sentBody["duration_seconds"] as? Double == 612.5)
+        #expect(sentBody["meeting_context"] as? String == "Sécurité")
+        #expect(sentBody["model"] as? String == "gemini-3.8-flash")
+        #expect(sentBody["reconciliation_notes"] as? String == "Intervenant 1 associé à Youssef.")
+        let sentSummary = try #require(sentBody["summary"] as? [String: Any])
+        #expect(sentSummary["title"] as? String == "Point Cyber")
+        #expect(sentSummary["executive_summary"] as? String == "Revue architecture.")
+        let sentUsage = try #require(sentBody["actual_usage"] as? [String: Any])
+        #expect(sentUsage["total_tokens"] as? Int == 620)
+
+        // 204 succeeds
+        try await client.deleteMeeting(baseURL: baseURL, token: "tok_cloud", id: meetingID)
+        // 404 is tolerated
+        try await client.deleteMeeting(baseURL: baseURL, token: "tok_cloud", id: missingID)
+        // 500 throws
+        await #expect(throws: TranscriptionError.self) {
+            try await client.deleteMeeting(baseURL: baseURL, token: "tok_cloud", id: missingID)
+        }
     }
 }

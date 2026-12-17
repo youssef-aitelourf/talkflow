@@ -50,6 +50,25 @@ public struct MeetingSummaryResponse: Equatable, Sendable {
     }
 }
 
+public struct MeetingSpeakerReconciliationResponse: Equatable, Sendable {
+    public let reconciliation: MeetingSpeakerReconciliation
+    public let provider: String?
+    public let model: String?
+    public let usage: MeetingTokenUsage
+
+    public init(
+        reconciliation: MeetingSpeakerReconciliation,
+        provider: String?,
+        model: String?,
+        usage: MeetingTokenUsage
+    ) {
+        self.reconciliation = reconciliation
+        self.provider = provider
+        self.model = model
+        self.usage = usage
+    }
+}
+
 public struct TalkFlowServerClient: Sendable {
     public static let defaultTimeoutSeconds: TimeInterval = 90
 
@@ -422,6 +441,209 @@ public struct TalkFlowServerClient: Sendable {
         }
     }
 
+    public func reconcileMeetingSpeakers(
+        baseURL: String,
+        token: String,
+        segments: [MeetingSegment],
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        model: String
+    ) async throws -> MeetingSpeakerReconciliationResponse {
+        struct SegmentWire: Encodable {
+            let index: Int
+            let start_seconds: Double
+            let end_seconds: Double
+            let speaker: String
+            let text: String
+        }
+        struct Body: Encodable {
+            let segments: [SegmentWire]
+            let participants: [MeetingParticipantWire]
+            let meeting_context: String
+            let model: String
+        }
+
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.missingAPIKey(.talkflowServer)
+        }
+
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? TranscriptionProvider.talkflowServer.defaultModel
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/meetings/reconcile-speakers")
+        let body = Body(
+            segments: segments.enumerated().map { idx, seg in
+                SegmentWire(
+                    index: idx,
+                    start_seconds: seg.startSeconds,
+                    end_seconds: seg.endSeconds,
+                    speaker: seg.speaker,
+                    text: seg.text
+                )
+            },
+            participants: participants.map { MeetingParticipantWire(name: $0.name, role: $0.role) },
+            meeting_context: meetingContext,
+            model: resolvedModel
+        )
+
+        let data = try await sendJSON(
+            url: endpoint,
+            method: "POST",
+            token: trimmed,
+            body: body,
+            timeoutInterval: max(timeoutSeconds, 120)
+        )
+
+        do {
+            let decoded = try JSONDecoder().decode(ServerMeetingReconcileResponseWire.self, from: data)
+            let speakerMap = (decoded.speaker_map ?? []).map {
+                MeetingSpeakerMapping(fromLabel: $0.from_label, toSpeaker: $0.to_speaker)
+            }
+            let overrides = (decoded.segment_overrides ?? []).map {
+                MeetingSpeakerOverride(index: $0.index, speaker: $0.speaker)
+            }
+            let reconciliation = MeetingSpeakerReconciliation(
+                speakerMap: speakerMap,
+                segmentOverrides: overrides,
+                notes: decoded.notes ?? ""
+            )
+            return MeetingSpeakerReconciliationResponse(
+                reconciliation: reconciliation,
+                provider: decoded.provider,
+                model: decoded.model,
+                usage: decoded.usage?.toDomain() ?? .zero
+            )
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func listMeetings(
+        baseURL: String,
+        token: String,
+        limit: Int = 50,
+        offset: Int = 0
+    ) async throws -> [MeetingRecord] {
+        let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/meetings")
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "limit", value: String(max(1, limit))),
+            URLQueryItem(name: "offset", value: String(max(0, offset))),
+        ]
+        guard let url = components?.url else {
+            throw TranscriptionError.invalidResponse
+        }
+        let data = try await authorizedJSONRequest(url: url, method: "GET", token: token)
+        do {
+            let decoded = try JSONDecoder().decode(ServerMeetingsListResponseWire.self, from: data)
+            return decoded.items.compactMap { $0.toDomain() }
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func upsertMeeting(
+        baseURL: String,
+        token: String,
+        record: MeetingRecord
+    ) async throws -> MeetingRecord {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.missingAPIKey(.talkflowServer)
+        }
+
+        let endpoint = try Self.endpointURL(
+            baseURL: baseURL,
+            path: "/v1/meetings/\(record.id.uuidString.lowercased())"
+        )
+
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        let payload = ServerMeetingUpsertRequestWire(
+            created_at: isoFormatter.string(from: record.createdAt),
+            source_file_name: record.sourceFileName,
+            duration_seconds: record.durationSeconds,
+            participants: record.participants.map { MeetingParticipantWire(name: $0.name, role: $0.role) },
+            meeting_context: record.meetingContext,
+            model: record.model,
+            segments: record.segments.map {
+                ServerMeetingSegmentWire(
+                    start_seconds: $0.startSeconds,
+                    end_seconds: $0.endSeconds,
+                    speaker: $0.speaker,
+                    text: $0.text
+                )
+            },
+            summary: ServerMeetingSummaryWire(
+                title: record.summary.title,
+                executive_summary: record.summary.executiveSummary,
+                key_points: record.summary.keyPoints,
+                decisions: record.summary.decisions,
+                action_items: record.summary.actionItems.map {
+                    ServerMeetingActionItemWire(owner: $0.owner, task: $0.task, due: $0.due)
+                }
+            ),
+            actual_usage: record.actualUsage.map {
+                ServerMeetingUsageWire(
+                    input_tokens: $0.inputTokens,
+                    output_tokens: $0.outputTokens,
+                    total_tokens: $0.totalTokens,
+                    estimated_cost_usd: $0.estimatedCostUSD
+                )
+            },
+            reconciliation_notes: record.reconciliationNotes
+        )
+
+        let data = try await sendJSON(
+            url: endpoint,
+            method: "PUT",
+            token: trimmed,
+            body: payload,
+            timeoutInterval: max(timeoutSeconds, 60)
+        )
+
+        do {
+            let decoded = try JSONDecoder().decode(ServerMeetingRecordWire.self, from: data)
+            guard let mapped = decoded.toDomain() else {
+                throw TranscriptionError.invalidResponse
+            }
+            return mapped
+        } catch let error as TranscriptionError {
+            throw error
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    public func deleteMeeting(
+        baseURL: String,
+        token: String,
+        id: UUID
+    ) async throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.missingAPIKey(.talkflowServer)
+        }
+        let endpoint = try Self.endpointURL(
+            baseURL: baseURL,
+            path: "/v1/meetings/\(id.uuidString.lowercased())"
+        )
+        do {
+            _ = try await sendRequest(
+                url: endpoint,
+                method: "DELETE",
+                token: trimmed,
+                bodyData: nil,
+                contentType: nil
+            )
+        } catch TranscriptionError.serverError(statusCode: 404, _) {
+            return
+        }
+    }
+
     public func fetchStats(
         baseURL: String,
         token: String,
@@ -782,12 +1004,12 @@ private struct OpenAIErrorBody: Decodable {
     let message: String?
 }
 
-private struct MeetingParticipantWire: Encodable {
+private struct MeetingParticipantWire: Codable {
     let name: String
     let role: String?
 }
 
-private struct ServerMeetingUsageWire: Decodable {
+private struct ServerMeetingUsageWire: Codable {
     let input_tokens: Int?
     let output_tokens: Int?
     let total_tokens: Int?
@@ -806,7 +1028,7 @@ private struct ServerMeetingUsageWire: Decodable {
     }
 }
 
-private struct ServerMeetingSegmentWire: Decodable {
+private struct ServerMeetingSegmentWire: Codable {
     let start_seconds: Double
     let end_seconds: Double
     let speaker: String
@@ -820,7 +1042,7 @@ private struct ServerMeetingChunkResponseWire: Decodable {
     let usage: ServerMeetingUsageWire?
 }
 
-private struct ServerMeetingActionItemWire: Decodable {
+private struct ServerMeetingActionItemWire: Codable {
     let owner: String
     let task: String
     let due: String?
@@ -835,4 +1057,112 @@ private struct ServerMeetingSummaryResponseWire: Decodable {
     let provider: String?
     let model: String?
     let usage: ServerMeetingUsageWire?
+}
+
+private struct ServerMeetingSpeakerMappingWire: Decodable {
+    let from_label: String
+    let to_speaker: String
+}
+
+private struct ServerMeetingSpeakerOverrideWire: Decodable {
+    let index: Int
+    let speaker: String
+}
+
+private struct ServerMeetingReconcileResponseWire: Decodable {
+    let speaker_map: [ServerMeetingSpeakerMappingWire]?
+    let segment_overrides: [ServerMeetingSpeakerOverrideWire]?
+    let notes: String?
+    let provider: String?
+    let model: String?
+    let usage: ServerMeetingUsageWire?
+}
+
+private struct ServerMeetingSummaryWire: Codable {
+    let title: String
+    let executive_summary: String
+    let key_points: [String]?
+    let decisions: [String]?
+    let action_items: [ServerMeetingActionItemWire]?
+}
+
+private struct ServerMeetingUpsertRequestWire: Encodable {
+    let created_at: String
+    let source_file_name: String
+    let duration_seconds: Double
+    let participants: [MeetingParticipantWire]
+    let meeting_context: String
+    let model: String
+    let segments: [ServerMeetingSegmentWire]
+    let summary: ServerMeetingSummaryWire
+    let actual_usage: ServerMeetingUsageWire?
+    let reconciliation_notes: String?
+}
+
+private struct ServerMeetingRecordWire: Decodable {
+    let id: String
+    let created_at: String
+    let updated_at: String?
+    let source_file_name: String
+    let duration_seconds: Double
+    let participants: [MeetingParticipantWire]?
+    let meeting_context: String?
+    let model: String
+    let segments: [ServerMeetingSegmentWire]?
+    let summary: ServerMeetingSummaryWire
+    let actual_usage: ServerMeetingUsageWire?
+    let reconciliation_notes: String?
+
+    func toDomain() -> MeetingRecord? {
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty,
+              let createdAt = ServerHistoryMapper.parseCreatedAt(created_at)
+        else {
+            return nil
+        }
+        let resolvedID = UUID(uuidString: trimmedID) ?? ServerHistoryMapper.uuid(from: trimmedID)
+        let updatedAt = updated_at.flatMap(ServerHistoryMapper.parseCreatedAt)
+
+        let domainParticipants = (participants ?? []).map {
+            MeetingParticipant(name: $0.name, role: $0.role)
+        }
+        let domainSegments = (segments ?? []).map {
+            MeetingSegment(
+                startSeconds: $0.start_seconds,
+                endSeconds: $0.end_seconds,
+                speaker: $0.speaker,
+                text: $0.text
+            )
+        }
+        let domainActions = (summary.action_items ?? []).map {
+            MeetingActionItem(owner: $0.owner, task: $0.task, due: $0.due)
+        }
+        let domainSummary = MeetingSummary(
+            title: summary.title,
+            executiveSummary: summary.executive_summary,
+            keyPoints: summary.key_points ?? [],
+            decisions: summary.decisions ?? [],
+            actionItems: domainActions
+        )
+
+        return MeetingRecord(
+            id: resolvedID,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            sourceFileName: source_file_name,
+            durationSeconds: duration_seconds,
+            participants: domainParticipants,
+            meetingContext: meeting_context ?? "",
+            model: model,
+            segments: domainSegments,
+            summary: domainSummary,
+            actualUsage: actual_usage?.toDomain(),
+            reconciliationNotes: reconciliation_notes
+        )
+    }
+}
+
+private struct ServerMeetingsListResponseWire: Decodable {
+    let items: [ServerMeetingRecordWire]
+    let total: Int
 }

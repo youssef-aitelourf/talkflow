@@ -18,6 +18,7 @@ final class MacMeetingViewModel {
     private let recordStore: MeetingRecordStore
     private let audioPreparer: MacMeetingAudioPreparer
     private let meetingService: MeetingTranscriptionService
+    private let serverClient: TalkFlowServerClient
 
     var selectedFileURL: URL?
     private(set) var fileMetadata: MeetingAudioMetadata?
@@ -46,7 +47,9 @@ final class MacMeetingViewModel {
 
     private(set) var availableServerModels: [ServerModel] = []
     private(set) var isLoadingCatalog: Bool = false
+    private(set) var isSyncingCloud: Bool = false
     private(set) var isProcessing: Bool = false
+    private(set) var isReconciling: Bool = false
     private(set) var progress: MeetingTranscriptionProgress?
     private(set) var preparationProgress: Double = 0
     var errorMessage: String?
@@ -63,12 +66,14 @@ final class MacMeetingViewModel {
         dictationViewModel: MacDictationViewModel,
         recordStore: MeetingRecordStore = MeetingRecordStore(),
         audioPreparer: MacMeetingAudioPreparer = MacMeetingAudioPreparer(),
-        meetingService: MeetingTranscriptionService = MeetingTranscriptionService()
+        meetingService: MeetingTranscriptionService = MeetingTranscriptionService(),
+        serverClient: TalkFlowServerClient = TalkFlowServerClient()
     ) {
         self.dictationViewModel = dictationViewModel
         self.recordStore = recordStore
         self.audioPreparer = audioPreparer
         self.meetingService = meetingService
+        self.serverClient = serverClient
 
         let loadedRecords = recordStore.load()
         self.records = loadedRecords
@@ -146,11 +151,90 @@ final class MacMeetingViewModel {
     }
 
     var canStartTranscription: Bool {
-        fileMetadata != nil && !isProcessing && hasValidCredentialForSelectedProvider
+        fileMetadata != nil && !isProcessing && !isReconciling && hasValidCredentialForSelectedProvider
+    }
+
+    var progressDescription: String {
+        switch progress {
+        case .preparingAudio:
+            let pct = Int(round(preparationProgress * 100))
+            return "Préparation et découpage audio… (\(pct)%)"
+        case .transcribingChunk(let current, let total):
+            return "Transcription du segment \(current) sur \(total)…"
+        case .reconcilingSpeakers:
+            return "Recoupement des intervenants…"
+        case .summarizing:
+            return "Génération du récapitulatif structuré…"
+        case .completed:
+            return "Terminé"
+        case nil:
+            return "Traitement en cours…"
+        }
+    }
+
+    var progressValue: Double {
+        switch progress {
+        case .preparingAudio:
+            return max(0.02, preparationProgress * 0.25)
+        case .transcribingChunk(let current, let total):
+            let ratio = Double(max(0, current - 1)) / Double(max(1, total))
+            return 0.25 + ratio * 0.55
+        case .reconcilingSpeakers:
+            return 0.84
+        case .summarizing:
+            return 0.92
+        case .completed:
+            return 1.0
+        case nil:
+            return 0.05
+        }
     }
 
     func onAppear() async {
         await loadServerCatalogIfNeeded()
+    }
+
+    func syncWithServer() async {
+        guard dictationViewModel.isServerLoggedIn, !isSyncingCloud else { return }
+        let token = dictationViewModel.credential(for: .talkflowServer)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return }
+
+        let baseURL = dictationViewModel.settings.resolvedTalkflowServerBaseURL
+        isSyncingCloud = true
+        defer { isSyncingCloud = false }
+
+        do {
+            let pageSize = 50
+            var offset = 0
+            var remoteRecords: [MeetingRecord] = []
+            for _ in 0..<20 {
+                let page = try await serverClient.listMeetings(
+                    baseURL: baseURL,
+                    token: token,
+                    limit: pageSize,
+                    offset: offset
+                )
+                remoteRecords.append(contentsOf: page)
+                if page.count < pageSize {
+                    break
+                }
+                offset += page.count
+            }
+
+            let (merged, toUpload) = MeetingRecordStore.merge(local: records, remote: remoteRecords)
+            records = merged
+            recordStore.save(merged)
+            if let selectedRecordID, !merged.contains(where: { $0.id == selectedRecordID }) {
+                self.selectedRecordID = nil
+            }
+
+            if !toUpload.isEmpty {
+                uploadMeetingsInBackground(toUpload, baseURL: baseURL, token: token)
+            }
+        } catch {
+            dictationViewModel.handleAuxiliaryServerError(error)
+        }
     }
 
     func loadServerCatalogIfNeeded() async {
@@ -177,7 +261,7 @@ final class MacMeetingViewModel {
     }
 
     func selectFile(url: URL) async {
-        guard !isProcessing else { return }
+        guard !isProcessing && !isReconciling else { return }
         errorMessage = nil
         selectedFileURL = url
         selectedRecordID = nil
@@ -194,13 +278,13 @@ final class MacMeetingViewModel {
     }
 
     func startNewMeeting() {
-        guard !isProcessing else { return }
+        guard !isProcessing && !isReconciling else { return }
         selectedRecordID = nil
         errorMessage = nil
     }
 
     func clearSelectedFile() {
-        guard !isProcessing else { return }
+        guard !isProcessing && !isReconciling else { return }
         selectedFileURL = nil
         fileMetadata = nil
         costEstimate = nil
@@ -255,6 +339,7 @@ final class MacMeetingViewModel {
 
     func startTranscription() {
         guard !isProcessing,
+              !isReconciling,
               let fileURL = selectedFileURL,
               let metadata = fileMetadata
         else { return }
@@ -262,32 +347,10 @@ final class MacMeetingViewModel {
         errorMessage = nil
         statusMessage = nil
 
-        let provider = selectedProvider
-        let model = selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? provider.defaultModel
-            : selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let credential: String
-        if provider == .talkflowServer {
-            credential = dictationViewModel.credential(for: .talkflowServer)
-        } else {
-            let typed = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !typed.isEmpty {
-                try? dictationViewModel.saveDirectAPIKey(typed, for: provider)
-                credential = typed
-            } else {
-                credential = dictationViewModel.credential(for: provider)
-            }
-        }
-
-        guard !credential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            errorMessage = TranscriptionError.missingAPIKey(provider).localizedDescription
-            return
-        }
+        guard let config = resolveExecutionConfiguration() else { return }
 
         let capturedParticipants = participants
         let capturedContext = meetingContext
-        let baseURL = dictationViewModel.settings.resolvedTalkflowServerBaseURL
 
         isProcessing = true
         preparationProgress = 0
@@ -314,10 +377,10 @@ final class MacMeetingViewModel {
                     chunks: chunks,
                     participants: capturedParticipants,
                     meetingContext: capturedContext,
-                    provider: provider,
-                    model: model,
-                    apiKeyOrToken: credential,
-                    serverBaseURL: baseURL
+                    provider: config.provider,
+                    model: config.model,
+                    apiKeyOrToken: config.credential,
+                    serverBaseURL: config.baseURL
                 )
 
                 let record = try await self.meetingService.transcribeAndSummarize(request) { [weak self] step in
@@ -333,6 +396,7 @@ final class MacMeetingViewModel {
                 self.progress = .completed
                 self.activeTask = nil
                 self.showStatus("Réunion transcrite et enregistrée")
+                self.pushMeetingInBackground(record)
             } catch is CancellationError {
                 self.isProcessing = false
                 self.progress = nil
@@ -346,6 +410,64 @@ final class MacMeetingViewModel {
                 self.activeTask = nil
                 self.errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    @discardableResult
+    func reconcileSpeakers(
+        for record: MeetingRecord,
+        participants: [MeetingParticipant],
+        meetingContext: String,
+        regenerateSummary: Bool
+    ) async -> Bool {
+        guard !isProcessing && !isReconciling else { return false }
+
+        errorMessage = nil
+        statusMessage = nil
+
+        guard let config = resolveExecutionConfiguration() else { return false }
+
+        isReconciling = true
+        progress = .reconcilingSpeakers
+
+        do {
+            let updated = try await meetingService.reconcileAndResummarize(
+                record: record,
+                participants: participants,
+                meetingContext: meetingContext,
+                provider: config.provider,
+                model: config.model,
+                apiKeyOrToken: config.credential,
+                serverBaseURL: config.baseURL,
+                regenerateSummary: regenerateSummary
+            ) { [weak self] step in
+                Task { @MainActor [weak self] in
+                    self?.progress = step
+                }
+            }
+
+            try Task.checkCancellation()
+            records = recordStore.upsert(updated)
+            selectedRecordID = updated.id
+            isReconciling = false
+            progress = .completed
+            showStatus(
+                regenerateSummary
+                    ? "Intervenants recoupés et résumé mis à jour"
+                    : "Intervenants recoupés"
+            )
+            pushMeetingInBackground(updated)
+            return true
+        } catch is CancellationError {
+            isReconciling = false
+            progress = nil
+            return false
+        } catch {
+            dictationViewModel.handleAuxiliaryServerError(error)
+            isReconciling = false
+            progress = nil
+            errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -365,6 +487,7 @@ final class MacMeetingViewModel {
         guard updated != existing else { return }
         records = recordStore.upsert(updated)
         showStatus("Intervenant renommé : \(newName.trimmingCharacters(in: .whitespacesAndNewlines))")
+        pushMeetingInBackground(updated)
     }
 
     func deleteRecord(id: UUID) {
@@ -372,6 +495,7 @@ final class MacMeetingViewModel {
         if selectedRecordID == id {
             selectedRecordID = nil
         }
+        deleteMeetingInBackground(id: id)
     }
 
     func copySummary() {
@@ -463,6 +587,39 @@ final class MacMeetingViewModel {
 
     // MARK: - Private Helpers
 
+    private func resolveExecutionConfiguration() -> (
+        provider: TranscriptionProvider,
+        model: String,
+        credential: String,
+        baseURL: String
+    )? {
+        let provider = selectedProvider
+        let model = selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? provider.defaultModel
+            : selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let credential: String
+        if provider == .talkflowServer {
+            credential = dictationViewModel.credential(for: .talkflowServer)
+        } else {
+            let typed = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !typed.isEmpty {
+                try? dictationViewModel.saveDirectAPIKey(typed, for: provider)
+                credential = typed
+            } else {
+                credential = dictationViewModel.credential(for: provider)
+            }
+        }
+
+        guard !credential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            errorMessage = TranscriptionError.missingAPIKey(provider).localizedDescription
+            return nil
+        }
+
+        let baseURL = dictationViewModel.settings.resolvedTalkflowServerBaseURL
+        return (provider, model, credential, baseURL)
+    }
+
     private func syncDefaultsForProviderChange() {
         if selectedProvider == .talkflowServer {
             let active = dictationViewModel.settings.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -471,6 +628,72 @@ final class MacMeetingViewModel {
         } else {
             selectedModelID = dictationViewModel.settings.model(for: selectedProvider)
             directAPIKey = dictationViewModel.credential(for: selectedProvider)
+        }
+    }
+
+    private func pushMeetingInBackground(_ record: MeetingRecord) {
+        guard dictationViewModel.isServerLoggedIn else { return }
+        let token = dictationViewModel.credential(for: .talkflowServer)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return }
+        let baseURL = dictationViewModel.settings.resolvedTalkflowServerBaseURL
+        uploadMeetingsInBackground([record], baseURL: baseURL, token: token)
+    }
+
+    private func uploadMeetingsInBackground(
+        _ items: [MeetingRecord],
+        baseURL: String,
+        token: String
+    ) {
+        guard !items.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for item in items {
+                do {
+                    let synced = try await self.serverClient.upsertMeeting(
+                        baseURL: baseURL,
+                        token: token,
+                        record: item
+                    )
+                    self.applyServerSyncedMetadataIfCurrent(synced, uploadedRecord: item)
+                } catch {
+                    self.dictationViewModel.handleAuxiliaryServerError(error)
+                }
+            }
+        }
+    }
+
+    private func applyServerSyncedMetadataIfCurrent(_ synced: MeetingRecord, uploadedRecord: MeetingRecord) {
+        guard let syncedUpdatedAt = synced.updatedAt,
+              let index = records.firstIndex(where: { $0.id == synced.id })
+        else { return }
+        let current = records[index]
+        let currentTimestamp = current.updatedAt ?? current.createdAt
+        let uploadedTimestamp = uploadedRecord.updatedAt ?? uploadedRecord.createdAt
+        guard currentTimestamp <= uploadedTimestamp, current.updatedAt != syncedUpdatedAt else { return }
+
+        var updated = current
+        updated.updatedAt = syncedUpdatedAt
+        records = recordStore.upsert(updated)
+    }
+
+    private func deleteMeetingInBackground(id: UUID) {
+        guard dictationViewModel.isServerLoggedIn else { return }
+        let token = dictationViewModel.credential(for: .talkflowServer)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return }
+        let baseURL = dictationViewModel.settings.resolvedTalkflowServerBaseURL
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.serverClient.deleteMeeting(
+                    baseURL: baseURL,
+                    token: token,
+                    id: id
+                )
+            } catch {
+                self.dictationViewModel.handleAuxiliaryServerError(error)
+            }
         }
     }
 
