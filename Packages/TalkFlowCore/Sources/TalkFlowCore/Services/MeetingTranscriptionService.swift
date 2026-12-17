@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum MeetingTranscriptionProgress: Equatable, Sendable {
@@ -44,15 +45,23 @@ public struct MeetingTranscriptionRequest: Sendable {
 
 public struct MeetingTranscriptionService: Sendable {
     public static let defaultTimeoutSeconds: TimeInterval = 240
+    public static let defaultRetryDelays: [TimeInterval] = [2, 5, 10]
+    public static let maxPreviousContextCharacters = 3_800
+    public static let maxMeetingContextCharacters = 2_000
+    private static let checkpointMaxAgeSeconds: TimeInterval = 7 * 86_400
 
     private let serverClient: TalkFlowServerClient
     private let transcriptionClient: TranscriptionClient
+    private let retryDelays: [TimeInterval]
+    private let checkpointDirectoryURL: URL
 
     public init(
         session: URLSession = .shared,
         serverClient: TalkFlowServerClient? = nil,
         inlineAudioThresholdBytes: Int = TranscriptionClient.defaultInlineAudioThresholdBytes,
-        timeoutSeconds: TimeInterval = MeetingTranscriptionService.defaultTimeoutSeconds
+        timeoutSeconds: TimeInterval = MeetingTranscriptionService.defaultTimeoutSeconds,
+        retryDelays: [TimeInterval] = MeetingTranscriptionService.defaultRetryDelays,
+        checkpointDirectoryURL: URL? = nil
     ) {
         let resolvedServerClient = serverClient ?? TalkFlowServerClient(session: session, timeoutSeconds: timeoutSeconds)
         self.serverClient = resolvedServerClient
@@ -63,6 +72,16 @@ public struct MeetingTranscriptionService: Sendable {
             inlineAudioThresholdBytes: inlineAudioThresholdBytes,
             timeoutSeconds: timeoutSeconds
         )
+        self.retryDelays = retryDelays
+        self.checkpointDirectoryURL = checkpointDirectoryURL ?? Self.defaultCheckpointDirectoryURL()
+    }
+
+    public static func defaultCheckpointDirectoryURL(fileManager: FileManager = .default) -> URL {
+        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.temporaryDirectory
+        return appSupport
+            .appendingPathComponent("TalkFlow", isDirectory: true)
+            .appendingPathComponent("MeetingCheckpoints", isDirectory: true)
     }
 
     public func transcribeAndSummarize(
@@ -80,9 +99,29 @@ public struct MeetingTranscriptionService: Sendable {
         let resolvedModel = request.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? request.provider.defaultModel
             : request.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeMeetingContext = Self.truncatedMeetingContext(request.meetingContext)
 
-        var allSegments: [MeetingSegment] = []
-        var totalUsage = MeetingTokenUsage.zero
+        let checkpointURL = checkpointFileURL(
+            sourceFileName: request.sourceFileName,
+            totalDurationSeconds: request.totalDurationSeconds
+        )
+        var checkpoint = loadValidCheckpoint(
+            at: checkpointURL,
+            sourceFileName: request.sourceFileName,
+            totalDurationSeconds: request.totalDurationSeconds,
+            totalChunks: request.chunks.count
+        ) ?? MeetingCheckpoint(
+            sourceFileName: request.sourceFileName,
+            totalDurationSeconds: request.totalDurationSeconds,
+            totalChunks: request.chunks.count,
+            completedChunkIndices: [],
+            segments: [],
+            usage: .zero,
+            updatedAt: Date()
+        )
+        var completedIndices = Set(checkpoint.completedChunkIndices)
+        var allSegments: [MeetingSegment] = checkpoint.segments
+        var totalUsage = checkpoint.usage
 
         for (index, chunk) in request.chunks.enumerated() {
             try Task.checkCancellation()
@@ -90,56 +129,67 @@ public struct MeetingTranscriptionService: Sendable {
             let displayIndex = min(totalChunks, max(1, index + 1))
             onProgress(.transcribingChunk(current: displayIndex, total: totalChunks))
 
+            if completedIndices.contains(chunk.chunkIndex) {
+                continue
+            }
+
             let previousContext = Self.buildPreviousContext(from: allSegments)
 
-            let chunkResult: (segments: [MeetingSegment], usage: MeetingTokenUsage)
-            switch request.provider {
-            case .talkflowServer:
-                let response = try await serverClient.transcribeMeetingChunk(
-                    baseURL: request.serverBaseURL,
-                    token: trimmedCredential,
-                    chunk: chunk,
-                    participants: request.participants,
-                    meetingContext: request.meetingContext,
-                    previousContext: previousContext,
-                    model: resolvedModel
-                )
-                let cleanedSegments = response.segments.compactMap { seg -> MeetingSegment? in
-                    let text = TranscriptionClient.sanitizeOutput(seg.text)
-                    guard !text.isEmpty else { return nil }
-                    let speaker = Self.normalizedSpeaker(seg.speaker)
-                    return MeetingSegment(
-                        startSeconds: seg.startSeconds,
-                        endSeconds: seg.endSeconds,
-                        speaker: speaker,
-                        text: text
+            let chunkResult: (segments: [MeetingSegment], usage: MeetingTokenUsage) = try await withRetry {
+                switch request.provider {
+                case .talkflowServer:
+                    let response = try await serverClient.transcribeMeetingChunk(
+                        baseURL: request.serverBaseURL,
+                        token: trimmedCredential,
+                        chunk: chunk,
+                        participants: request.participants,
+                        meetingContext: safeMeetingContext,
+                        previousContext: previousContext,
+                        model: resolvedModel
+                    )
+                    let cleanedSegments = response.segments.compactMap { seg -> MeetingSegment? in
+                        let text = TranscriptionClient.sanitizeOutput(seg.text)
+                        guard !text.isEmpty else { return nil }
+                        let speaker = Self.normalizedSpeaker(seg.speaker)
+                        return MeetingSegment(
+                            startSeconds: seg.startSeconds,
+                            endSeconds: seg.endSeconds,
+                            speaker: speaker,
+                            text: text
+                        )
+                    }
+                    return (cleanedSegments, response.usage)
+
+                case .googleAIStudio:
+                    return try await transcribeChunkWithGoogleAIStudio(
+                        chunk: chunk,
+                        participants: request.participants,
+                        meetingContext: safeMeetingContext,
+                        previousContext: previousContext,
+                        model: resolvedModel,
+                        apiKey: trimmedCredential
+                    )
+
+                case .openRouter:
+                    return try await transcribeChunkWithOpenRouter(
+                        chunk: chunk,
+                        participants: request.participants,
+                        meetingContext: safeMeetingContext,
+                        previousContext: previousContext,
+                        model: resolvedModel,
+                        apiKey: trimmedCredential
                     )
                 }
-                chunkResult = (cleanedSegments, response.usage)
-
-            case .googleAIStudio:
-                chunkResult = try await transcribeChunkWithGoogleAIStudio(
-                    chunk: chunk,
-                    participants: request.participants,
-                    meetingContext: request.meetingContext,
-                    previousContext: previousContext,
-                    model: resolvedModel,
-                    apiKey: trimmedCredential
-                )
-
-            case .openRouter:
-                chunkResult = try await transcribeChunkWithOpenRouter(
-                    chunk: chunk,
-                    participants: request.participants,
-                    meetingContext: request.meetingContext,
-                    previousContext: previousContext,
-                    model: resolvedModel,
-                    apiKey: trimmedCredential
-                )
             }
 
             allSegments.append(contentsOf: chunkResult.segments)
             totalUsage = totalUsage + chunkResult.usage
+            completedIndices.insert(chunk.chunkIndex)
+            checkpoint.completedChunkIndices = Array(completedIndices).sorted()
+            checkpoint.segments = allSegments
+            checkpoint.usage = totalUsage
+            checkpoint.updatedAt = Date()
+            saveCheckpoint(checkpoint, to: checkpointURL)
         }
 
         try Task.checkCancellation()
@@ -154,7 +204,7 @@ public struct MeetingTranscriptionService: Sendable {
             let reconcileResult = try await reconcileSpeakers(
                 segments: allSegments,
                 participants: request.participants,
-                meetingContext: request.meetingContext,
+                meetingContext: safeMeetingContext,
                 provider: request.provider,
                 model: resolvedModel,
                 credential: trimmedCredential,
@@ -179,7 +229,7 @@ public struct MeetingTranscriptionService: Sendable {
         let summaryResult = try await summarize(
             segments: allSegments,
             participants: request.participants,
-            meetingContext: request.meetingContext,
+            meetingContext: safeMeetingContext,
             provider: request.provider,
             model: resolvedModel,
             credential: trimmedCredential,
@@ -188,6 +238,7 @@ public struct MeetingTranscriptionService: Sendable {
 
         try Task.checkCancellation()
         totalUsage = totalUsage + summaryResult.usage
+        removeCheckpoint(at: checkpointURL)
 
         onProgress(.completed)
 
@@ -195,7 +246,7 @@ public struct MeetingTranscriptionService: Sendable {
             sourceFileName: request.sourceFileName,
             durationSeconds: request.totalDurationSeconds,
             participants: request.participants,
-            meetingContext: request.meetingContext,
+            meetingContext: safeMeetingContext,
             model: resolvedModel,
             segments: allSegments,
             summary: summaryResult.summary,
@@ -296,35 +347,38 @@ public struct MeetingTranscriptionService: Sendable {
         credential: String,
         serverBaseURL: String
     ) async throws -> (reconciliation: MeetingSpeakerReconciliation, usage: MeetingTokenUsage) {
-        switch provider {
-        case .talkflowServer:
-            let response = try await serverClient.reconcileMeetingSpeakers(
-                baseURL: serverBaseURL,
-                token: credential,
-                segments: segments,
-                participants: participants,
-                meetingContext: meetingContext,
-                model: model
-            )
-            return (response.reconciliation, response.usage)
+        let safeContext = Self.truncatedMeetingContext(meetingContext)
+        return try await withRetry {
+            switch provider {
+            case .talkflowServer:
+                let response = try await serverClient.reconcileMeetingSpeakers(
+                    baseURL: serverBaseURL,
+                    token: credential,
+                    segments: segments,
+                    participants: participants,
+                    meetingContext: safeContext,
+                    model: model
+                )
+                return (response.reconciliation, response.usage)
 
-        case .googleAIStudio:
-            return try await reconcileWithGoogleAIStudio(
-                segments: segments,
-                participants: participants,
-                meetingContext: meetingContext,
-                model: model,
-                apiKey: credential
-            )
+            case .googleAIStudio:
+                return try await reconcileWithGoogleAIStudio(
+                    segments: segments,
+                    participants: participants,
+                    meetingContext: safeContext,
+                    model: model,
+                    apiKey: credential
+                )
 
-        case .openRouter:
-            return try await reconcileWithOpenRouter(
-                segments: segments,
-                participants: participants,
-                meetingContext: meetingContext,
-                model: model,
-                apiKey: credential
-            )
+            case .openRouter:
+                return try await reconcileWithOpenRouter(
+                    segments: segments,
+                    participants: participants,
+                    meetingContext: safeContext,
+                    model: model,
+                    apiKey: credential
+                )
+            }
         }
     }
 
@@ -337,41 +391,44 @@ public struct MeetingTranscriptionService: Sendable {
         credential: String,
         serverBaseURL: String
     ) async throws -> (summary: MeetingSummary, usage: MeetingTokenUsage) {
+        let safeContext = Self.truncatedMeetingContext(meetingContext)
         let fullTranscript = segments
             .map { seg in
                 "[\(MeetingSegment.formatLongTimestamp(seg.startSeconds))] \(seg.speaker): \(seg.text)"
             }
             .joined(separator: "\n")
 
-        switch provider {
-        case .talkflowServer:
-            let response = try await serverClient.summarizeMeeting(
-                baseURL: serverBaseURL,
-                token: credential,
-                transcript: fullTranscript,
-                participants: participants,
-                meetingContext: meetingContext,
-                model: model
-            )
-            return (Self.sanitizeSummary(response.summary), response.usage)
+        return try await withRetry {
+            switch provider {
+            case .talkflowServer:
+                let response = try await serverClient.summarizeMeeting(
+                    baseURL: serverBaseURL,
+                    token: credential,
+                    transcript: fullTranscript,
+                    participants: participants,
+                    meetingContext: safeContext,
+                    model: model
+                )
+                return (Self.sanitizeSummary(response.summary), response.usage)
 
-        case .googleAIStudio:
-            return try await summarizeWithGoogleAIStudio(
-                transcript: fullTranscript,
-                participants: participants,
-                meetingContext: meetingContext,
-                model: model,
-                apiKey: credential
-            )
+            case .googleAIStudio:
+                return try await summarizeWithGoogleAIStudio(
+                    transcript: fullTranscript,
+                    participants: participants,
+                    meetingContext: safeContext,
+                    model: model,
+                    apiKey: credential
+                )
 
-        case .openRouter:
-            return try await summarizeWithOpenRouter(
-                transcript: fullTranscript,
-                participants: participants,
-                meetingContext: meetingContext,
-                model: model,
-                apiKey: credential
-            )
+            case .openRouter:
+                return try await summarizeWithOpenRouter(
+                    transcript: fullTranscript,
+                    participants: participants,
+                    meetingContext: safeContext,
+                    model: model,
+                    apiKey: credential
+                )
+            }
         }
     }
 
@@ -560,6 +617,25 @@ public struct MeetingTranscriptionService: Sendable {
 
     // MARK: - Context, Prompts & JSON Parsing
 
+    public static func truncatedPreviousContext(
+        _ raw: String,
+        maxLength: Int = maxPreviousContextCharacters
+    ) -> String {
+        guard maxLength > 0 else { return "" }
+        guard raw.count > maxLength else { return raw }
+        return String(raw.suffix(maxLength))
+    }
+
+    public static func truncatedMeetingContext(
+        _ raw: String,
+        maxLength: Int = maxMeetingContextCharacters
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard maxLength > 0 else { return "" }
+        guard trimmed.count > maxLength else { return trimmed }
+        return String(trimmed.prefix(maxLength))
+    }
+
     static func buildPreviousContext(from segments: [MeetingSegment]) -> String {
         guard !segments.isEmpty else { return "" }
 
@@ -577,12 +653,130 @@ public struct MeetingTranscriptionService: Sendable {
 
         var parts: [String] = []
         if !speakers.isEmpty {
-            parts.append("Intervenants déjà identifiés : \(speakers.joined(separator: ", "))")
+            let speakersLine = "Intervenants déjà identifiés : \(speakers.joined(separator: ", "))"
+            parts.append(speakersLine)
         }
         if !tail.isEmpty {
             parts.append("Derniers échanges :\n\(tail)")
         }
-        return parts.joined(separator: "\n")
+        let joined = parts.joined(separator: "\n")
+        if joined.count <= maxPreviousContextCharacters {
+            return joined
+        }
+        if let firstPart = parts.first, parts.count == 2,
+           firstPart.count + 300 < maxPreviousContextCharacters {
+            let prefix = "\(firstPart)\nDerniers échanges :\n"
+            let remaining = maxPreviousContextCharacters - prefix.count
+            if remaining > 0 {
+                return prefix + String(tail.suffix(remaining))
+            }
+        }
+        return truncatedPreviousContext(joined)
+    }
+
+    // MARK: - Retry & Checkpoints
+
+    private func withRetry<T>(_ operation: () async throws -> T) async throws -> T {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await operation()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                guard attempt < retryDelays.count, Self.isRetryableError(error) else {
+                    throw error
+                }
+                let delay = max(0, retryDelays[attempt])
+                attempt += 1
+                if delay > 0 {
+                    try await Task.sleep(for: .seconds(delay))
+                }
+            }
+        }
+    }
+
+    static func isRetryableError(_ error: Error) -> Bool {
+        if let transcriptionError = error as? TranscriptionError {
+            switch transcriptionError {
+            case .networkUnavailable, .timeout, .quotaExceeded:
+                return true
+            case .serverError(let statusCode, _):
+                return statusCode == 429 || (500...599).contains(statusCode)
+            default:
+                return false
+            }
+        }
+        if let urlError = error as? URLError {
+            return urlError.code != .cancelled
+        }
+        return false
+    }
+
+    private struct MeetingCheckpoint: Codable {
+        let sourceFileName: String
+        let totalDurationSeconds: Double
+        let totalChunks: Int
+        var completedChunkIndices: [Int]
+        var segments: [MeetingSegment]
+        var usage: MeetingTokenUsage
+        var updatedAt: Date
+    }
+
+    private func checkpointFileURL(sourceFileName: String, totalDurationSeconds: Double) -> URL {
+        let key = "\(sourceFileName)|\(String(format: "%.2f", totalDurationSeconds))"
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return checkpointDirectoryURL.appendingPathComponent("checkpoint_\(hex).json")
+    }
+
+    private func loadValidCheckpoint(
+        at url: URL,
+        sourceFileName: String,
+        totalDurationSeconds: Double,
+        totalChunks: Int
+    ) -> MeetingCheckpoint? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let decoded = try? decoder.decode(MeetingCheckpoint.self, from: data),
+              decoded.sourceFileName == sourceFileName,
+              abs(decoded.totalDurationSeconds - totalDurationSeconds) < 1.0,
+              decoded.totalChunks == totalChunks,
+              Date().timeIntervalSince(decoded.updatedAt) <= Self.checkpointMaxAgeSeconds
+        else {
+            return nil
+        }
+        return decoded
+    }
+
+    private func saveCheckpoint(_ checkpoint: MeetingCheckpoint, to url: URL) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.excludeFromBackup(dir)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(checkpoint) else { return }
+        #if os(iOS)
+        let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        #else
+        let writeOptions: Data.WritingOptions = [.atomic]
+        #endif
+        try? data.write(to: url, options: writeOptions)
+        Self.excludeFromBackup(url)
+    }
+
+    private func removeCheckpoint(at url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutable.setResourceValues(values)
     }
 
     private static func chunkTranscriptionSystemPrompt(
@@ -602,12 +796,14 @@ public struct MeetingTranscriptionService: Sendable {
             lines.append("Participants attendus : \(list)")
         }
 
-        let trimmedContext = meetingContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContext = truncatedMeetingContext(meetingContext)
         if !trimmedContext.isEmpty {
             lines.append("Contexte de la réunion : \(trimmedContext)")
         }
 
-        let trimmedPrevious = previousContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrevious = truncatedPreviousContext(
+            previousContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         if !trimmedPrevious.isEmpty {
             lines.append("Continuité avec le segment précédent (conserve exactement les mêmes noms d'intervenants) :\n\(trimmedPrevious)")
         }
@@ -630,7 +826,7 @@ public struct MeetingTranscriptionService: Sendable {
             lines.append("Participants : \(list)")
         }
 
-        let trimmedContext = meetingContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContext = truncatedMeetingContext(meetingContext)
         if !trimmedContext.isEmpty {
             lines.append("Contexte : \(trimmedContext)")
         }
@@ -657,7 +853,7 @@ public struct MeetingTranscriptionService: Sendable {
             lines.append("Participants et indices : \(list)")
         }
 
-        let trimmedContext = meetingContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContext = truncatedMeetingContext(meetingContext)
         if !trimmedContext.isEmpty {
             lines.append("Contexte de la réunion : \(trimmedContext)")
         }

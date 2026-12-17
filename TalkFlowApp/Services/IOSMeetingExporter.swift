@@ -56,16 +56,13 @@ enum IOSMeetingExporterError: Error, LocalizedError {
     }
 }
 
-@MainActor
-enum IOSMeetingExporter {
-    @MainActor
+enum IOSMeetingExporter: Sendable {
     private enum Palette {
         static let primaryText = UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1.0)
         static let secondaryText = UIColor(red: 0.42, green: 0.45, blue: 0.50, alpha: 1.0)
         static let accent = UIColor(red: 0.28, green: 0.30, blue: 0.72, alpha: 1.0)
     }
 
-    @MainActor
     private enum Fonts {
         static let title = UIFont.systemFont(ofSize: 20, weight: .bold)
         static let section = UIFont.systemFont(ofSize: 14, weight: .bold)

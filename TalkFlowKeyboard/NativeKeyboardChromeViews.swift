@@ -24,6 +24,7 @@ final class NativeKeyboardTopBarView: UIView {
     var onAccentReplaceTap: ((String) -> Void)?
     var onCloseAccents: (() -> Void)?
     var onInsertAvailableText: ((String) -> Void)?
+    var onRetryPendingAudio: (() -> Void)?
     var onCycleOneHandedMode: (() -> Void)?
     var onTogglePrivateMode: (() -> Void)?
 
@@ -34,6 +35,7 @@ final class NativeKeyboardTopBarView: UIView {
     private let suggestionsStack = UIStackView()
     private let statusLabel = UILabel()
     private let insertPillButton = UIButton(type: .system)
+    private let retryPendingButton = UIButton(type: .system)
     private let micButton = UIButton(type: .system)
 
     // Recording bar container
@@ -68,6 +70,7 @@ final class NativeKeyboardTopBarView: UIView {
     private var currentShowLetterKeys = true
     private var currentHasFullAccess = true
     private var currentStatusMessage: String?
+    private var currentPendingRetryTitle: String?
     private var currentMode: KeyboardDictationMode = .idle
     private var currentStyle: DictationStyle = .natural
     private var isStyleMenuOpen = false
@@ -129,6 +132,15 @@ final class NativeKeyboardTopBarView: UIView {
         insertPillButton.isHidden = true
         insertPillButton.addTarget(self, action: #selector(handleInsertPillTap), for: .touchUpInside)
         centerContainer.addSubview(insertPillButton)
+
+        retryPendingButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        retryPendingButton.titleLabel?.lineBreakMode = .byTruncatingTail
+        retryPendingButton.layer.cornerRadius = 17
+        retryPendingButton.layer.cornerCurve = .continuous
+        retryPendingButton.translatesAutoresizingMaskIntoConstraints = false
+        retryPendingButton.isHidden = true
+        retryPendingButton.addTarget(self, action: #selector(handleRetryPendingTap), for: .touchUpInside)
+        centerContainer.addSubview(retryPendingButton)
 
         micButton.translatesAutoresizingMaskIntoConstraints = false
         micButton.layer.cornerRadius = 21
@@ -267,6 +279,12 @@ final class NativeKeyboardTopBarView: UIView {
             insertPillButton.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
             insertPillButton.heightAnchor.constraint(equalToConstant: 36),
 
+            retryPendingButton.leadingAnchor.constraint(greaterThanOrEqualTo: centerContainer.leadingAnchor, constant: 4),
+            retryPendingButton.trailingAnchor.constraint(lessThanOrEqualTo: centerContainer.trailingAnchor, constant: -4),
+            retryPendingButton.centerXAnchor.constraint(equalTo: centerContainer.centerXAnchor),
+            retryPendingButton.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
+            retryPendingButton.heightAnchor.constraint(equalToConstant: 34),
+
             micButton.widthAnchor.constraint(equalToConstant: 42),
             micButton.heightAnchor.constraint(equalToConstant: 42),
 
@@ -397,6 +415,11 @@ final class NativeKeyboardTopBarView: UIView {
         refreshCenterContent()
     }
 
+    func setPendingRetryTitle(_ title: String?) {
+        currentPendingRetryTitle = title
+        refreshCenterContent()
+    }
+
     func setAvailableText(_ text: String?) {
         currentAvailableText = text
         refreshCenterContent()
@@ -455,25 +478,36 @@ final class NativeKeyboardTopBarView: UIView {
             statusLabel.isHidden = false
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
+            retryPendingButton.isHidden = true
         } else if !currentSuggestions.isEmpty {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = false
             insertPillButton.isHidden = true
+            retryPendingButton.isHidden = true
+        } else if let pendingTitle = currentPendingRetryTitle, !pendingTitle.isEmpty {
+            statusLabel.isHidden = true
+            suggestionsStack.isHidden = true
+            insertPillButton.isHidden = true
+            retryPendingButton.setTitle("  ↻ \(pendingTitle)  ", for: .normal)
+            retryPendingButton.isHidden = false
         } else if let text = currentAvailableText, !text.isEmpty {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = true
             insertPillButton.setTitle("  \(text)  ", for: .normal)
             insertPillButton.isHidden = false
+            retryPendingButton.isHidden = true
         } else if !currentHasFullAccess {
             statusLabel.text = "Active « Accès complet » dans Réglages"
             statusLabel.textColor = .systemOrange
             statusLabel.isHidden = false
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
+            retryPendingButton.isHidden = true
         } else {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
+            retryPendingButton.isHidden = true
         }
     }
 
@@ -723,6 +757,8 @@ final class NativeKeyboardTopBarView: UIView {
         transcribingLabel.textColor = .secondaryLabel
         insertPillButton.backgroundColor = keyCapBg
         insertPillButton.setTitleColor(fg, for: .normal)
+        retryPendingButton.backgroundColor = UIColor.systemOrange.withAlphaComponent(isDark ? 0.28 : 0.16)
+        retryPendingButton.setTitleColor(.systemOrange, for: .normal)
 
         if !currentSuggestions.isEmpty { rebuildSuggestions() }
         if !currentAccents.isEmpty { rebuildAccents() }
@@ -785,6 +821,10 @@ final class NativeKeyboardTopBarView: UIView {
         if let text = currentAvailableText, !text.isEmpty {
             onInsertAvailableText?(text)
         }
+    }
+
+    @objc private func handleRetryPendingTap() {
+        onRetryPendingAudio?()
     }
 
     @objc private func handleSuggestionButtonTap(_ sender: UIButton) {

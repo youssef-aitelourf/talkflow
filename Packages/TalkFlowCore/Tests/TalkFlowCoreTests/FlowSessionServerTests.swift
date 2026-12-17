@@ -161,27 +161,127 @@ struct FlowSessionServerTests {
         #expect(bridge.drainKeyboardHistoryRecords().isEmpty)
     }
 
-    @Test("SharedTranscriptionBridge derives matching 64-char hex fallback token across app and keyboard")
-    func derivedFallbackBridgeToken() {
-        let sideStoreAppToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.ABC123DEF4")
-        let sideStoreKeyboardToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.keyboard.ABC123DEF4")
-        let altStoreKeyboardToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.ABC123DEF4.keyboard")
-        let xcodeAppToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow")
-        let xcodeKeyboardToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.keyboard")
-        let otherInstallToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: "com.youssef.talkflow.XYZ789")
-        let defaultFallbackToken = SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: nil)
+    @Test("SharedTranscriptionBridge uses ephemeral random token without App Group until paired")
+    func randomAndPairedBridgeTokenWithoutAppGroup() {
+        let random1 = SharedTranscriptionBridge.generateRandomBridgeToken()
+        let random2 = SharedTranscriptionBridge.generateRandomBridgeToken()
+        #expect(random1.count == 64)
+        #expect(random2.count == 64)
+        #expect(random1 != random2)
+        #expect(SharedTranscriptionBridge.isValidBridgeToken(random1))
+        #expect(!SharedTranscriptionBridge.isValidBridgeToken("not-a-hex-token"))
 
-        #expect(sideStoreAppToken == sideStoreKeyboardToken)
-        #expect(sideStoreAppToken == altStoreKeyboardToken)
-        #expect(xcodeAppToken == xcodeKeyboardToken)
-        #expect(sideStoreAppToken.count == 64)
-        #expect(sideStoreAppToken.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) })
-        #expect(sideStoreAppToken != otherInstallToken)
-        #expect(sideStoreAppToken != xcodeAppToken)
-        #expect(defaultFallbackToken == xcodeAppToken)
-        #expect(defaultFallbackToken.count == 64)
+        let appPairStore = InMemorySecretStore()
+        let kbPairStore = InMemorySecretStore()
+        let appBridge = SharedTranscriptionBridge(appGroupID: nil, pairSecretStore: appPairStore)
+        let kbBridge = SharedTranscriptionBridge(appGroupID: nil, pairSecretStore: kbPairStore)
 
-        let noGroupBridge = SharedTranscriptionBridge(appGroupID: nil)
-        #expect(noGroupBridge.loadOrCreateFlowBridgeToken() == SharedTranscriptionBridge.derivedFallbackBridgeToken(bundleIdentifier: Bundle.main.bundleIdentifier))
+        // Before pairing, app and keyboard have distinct ephemeral 256-bit tokens
+        let unPairedAppToken = appBridge.loadOrCreateFlowBridgeToken()
+        let unPairedKbToken = kbBridge.loadOrCreateFlowBridgeToken()
+        #expect(unPairedAppToken.count == 64)
+        #expect(unPairedKbToken.count == 64)
+        #expect(unPairedAppToken != unPairedKbToken)
+
+        // 1-tap TFPAIR:<64hex> extraction and persistence
+        let pairedToken = SharedTranscriptionBridge.generateRandomBridgeToken()
+        #expect(SharedTranscriptionBridge.extractPairingToken(from: "TFPAIR:\(pairedToken)") == pairedToken)
+        #expect(SharedTranscriptionBridge.extractPairingToken(from: "TFPAIR:short") == nil)
+
+        #expect(kbBridge.savePairedBridgeToken(pairedToken))
+        #expect(appBridge.savePairedBridgeToken(pairedToken))
+        #expect(kbBridge.readPairedBridgeToken() == pairedToken)
+        #expect(appBridge.loadOrCreateFlowBridgeToken() == pairedToken)
+        #expect(kbBridge.loadOrCreateFlowBridgeToken() == pairedToken)
+    }
+
+    @Test("SharedTranscriptionBridge.readPendingPayload only returns keyboard-originated payloads")
+    func pendingPayloadFiltersKeyboardOrigin() {
+        let suiteName = "talkflow.test.pendingfilter.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let bridge = SharedTranscriptionBridge(defaults: defaults)
+
+        let inAppPayload = SharedDictationPayload(text: "Dictée dans l'app", style: .natural, sourceWasKeyboard: false)
+        bridge.publish(inAppPayload)
+        #expect(bridge.readPendingPayload() == nil)
+        #expect(bridge.readLatestPayload()?.text == "Dictée dans l'app")
+
+        let kbPayload = SharedDictationPayload(text: "Dictée clavier", style: .message, sourceWasKeyboard: true)
+        bridge.publish(kbPayload)
+        let pending = bridge.readPendingPayload()
+        #expect(pending?.id == kbPayload.id)
+        #expect(pending?.text == "Dictée clavier")
+
+        #expect(!bridge.isMarkedInserted(id: kbPayload.id))
+        bridge.markInserted(id: kbPayload.id)
+        #expect(bridge.isMarkedInserted(id: kbPayload.id))
+        #expect(bridge.readPendingPayload() == nil)
+    }
+
+    @Test("FlowSessionClient.fetchConfigResult distinguishes 200, 404, 401, and unreachable")
+    func fetchConfigResultDistinguishesErrors() async throws {
+        let bridgeToken = SharedTranscriptionBridge.generateRandomBridgeToken()
+
+        final class ToggleHandler: FlowSessionRequestHandling, @unchecked Sendable {
+            var returnConfig = true
+            func handleHealth() async -> FlowHealthResponse {
+                FlowHealthResponse(active: true, status: .idle)
+            }
+            func handleStart(style: DictationStyle?) async -> FlowActionResponse { FlowActionResponse(ok: true) }
+            func handleStop() async -> FlowActionResponse { FlowActionResponse(ok: true) }
+            func handleCancel() async -> FlowActionResponse { FlowActionResponse(ok: true) }
+            func handleConfig() async -> SharedKeyboardTranscriptionConfig? {
+                returnConfig
+                    ? SharedKeyboardTranscriptionConfig(provider: .talkflowServer, model: "m", apiKey: "tok", serverBaseURL: "https://example.com", systemPrompt: "p")
+                    : nil
+            }
+        }
+
+        let handler = ToggleHandler()
+        let server = FlowSessionServer(port: 0, authToken: bridgeToken, handler: handler)
+        try server.start()
+
+        var boundPort: UInt16?
+        for _ in 0..<40 {
+            if let p = server.activePort {
+                boundPort = p
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let port = try #require(boundPort)
+
+        let authedClient = FlowSessionClient(port: port, authToken: bridgeToken)
+        let unauthedClient = FlowSessionClient(port: port, authToken: "wrong")
+
+        if case .config(let cfg) = await authedClient.fetchConfigResult(timeout: 2.0) {
+            #expect(cfg.apiKey == "tok")
+        } else {
+            Issue.record("Expected .config")
+        }
+
+        #expect(await unauthedClient.fetchConfigResult(timeout: 2.0) == .unauthorized)
+
+        handler.returnConfig = false
+        #expect(await authedClient.fetchConfigResult(timeout: 2.0) == .noSession)
+
+        server.stop()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await authedClient.fetchConfigResult(timeout: 0.5) == .unreachable)
+    }
+
+    @Test("FlowActionResponse decodes backward-compatibly with and without payloadID")
+    func flowActionResponseBackwardCompatibleDecoding() throws {
+        let legacyJSON = Data(#"{"ok":true,"text":"Bonjour","needsForeground":false}"#.utf8)
+        let legacy = try JSONDecoder().decode(FlowActionResponse.self, from: legacyJSON)
+        #expect(legacy.ok)
+        #expect(legacy.text == "Bonjour")
+        #expect(legacy.payloadID == nil)
+
+        let modernJSON = Data(#"{"ok":true,"text":"Salut","needsForeground":false,"payloadID":"11111111-2222-4333-8444-555555556666"}"#.utf8)
+        let modern = try JSONDecoder().decode(FlowActionResponse.self, from: modernJSON)
+        #expect(modern.payloadID == "11111111-2222-4333-8444-555555556666")
     }
 }

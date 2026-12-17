@@ -12,6 +12,16 @@ public struct ServerTranscriptionResult: Equatable, Sendable {
     }
 }
 
+public struct MeetingCloudListPage: Equatable, Sendable {
+    public let items: [MeetingRecord]
+    public let deletedIDs: [UUID]
+
+    public init(items: [MeetingRecord], deletedIDs: [UUID] = []) {
+        self.items = items
+        self.deletedIDs = deletedIDs
+    }
+}
+
 public struct MeetingChunkTranscriptionResponse: Equatable, Sendable {
     public let segments: [MeetingSegment]
     public let provider: String?
@@ -329,13 +339,16 @@ public struct TalkFlowServerClient: Sendable {
             body.append(Data("\(value)\r\n".utf8))
         }
 
+        let sanitizedMeetingContext = MeetingTranscriptionService.truncatedMeetingContext(meetingContext)
+        let sanitizedPreviousContext = MeetingTranscriptionService.truncatedPreviousContext(previousContext)
+
         appendField(name: "duration_seconds", value: String(format: "%.2f", max(0, chunk.durationSeconds)))
         appendField(name: "offset_seconds", value: String(format: "%.2f", max(0, chunk.offsetSeconds)))
         appendField(name: "chunk_index", value: String(chunk.chunkIndex))
         appendField(name: "total_chunks", value: String(chunk.totalChunks))
         appendField(name: "participants", value: participantsJSON)
-        appendField(name: "meeting_context", value: meetingContext)
-        appendField(name: "previous_context", value: previousContext)
+        appendField(name: "meeting_context", value: sanitizedMeetingContext)
+        appendField(name: "previous_context", value: sanitizedPreviousContext)
         appendField(name: "model", value: resolvedModel)
 
         let ext = chunk.audioFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -406,7 +419,7 @@ public struct TalkFlowServerClient: Sendable {
         let body = Body(
             transcript: transcript,
             participants: participants.map { MeetingParticipantWire(name: $0.name, role: $0.role) },
-            meeting_context: meetingContext,
+            meeting_context: MeetingTranscriptionService.truncatedMeetingContext(meetingContext),
             model: resolvedModel
         )
 
@@ -484,7 +497,7 @@ public struct TalkFlowServerClient: Sendable {
                 )
             },
             participants: participants.map { MeetingParticipantWire(name: $0.name, role: $0.role) },
-            meeting_context: meetingContext,
+            meeting_context: MeetingTranscriptionService.truncatedMeetingContext(meetingContext),
             model: resolvedModel
         )
 
@@ -525,7 +538,7 @@ public struct TalkFlowServerClient: Sendable {
         token: String,
         limit: Int = 50,
         offset: Int = 0
-    ) async throws -> [MeetingRecord] {
+    ) async throws -> MeetingCloudListPage {
         let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/meetings")
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
         components?.queryItems = [
@@ -538,7 +551,13 @@ public struct TalkFlowServerClient: Sendable {
         let data = try await authorizedJSONRequest(url: url, method: "GET", token: token)
         do {
             let decoded = try JSONDecoder().decode(ServerMeetingsListResponseWire.self, from: data)
-            return decoded.items.compactMap { $0.toDomain() }
+            let items = decoded.items.compactMap { $0.toDomain() }
+            let deletedIDs: [UUID] = (decoded.deleted_ids ?? []).compactMap { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                return UUID(uuidString: trimmed) ?? ServerHistoryMapper.uuid(from: trimmed)
+            }
+            return MeetingCloudListPage(items: items, deletedIDs: deletedIDs)
         } catch {
             throw TranscriptionError.invalidResponse
         }
@@ -594,7 +613,8 @@ public struct TalkFlowServerClient: Sendable {
                     estimated_cost_usd: $0.estimatedCostUSD
                 )
             },
-            reconciliation_notes: record.reconciliationNotes
+            reconciliation_notes: record.reconciliationNotes,
+            expected_revision: record.revision
         )
 
         let data = try await sendJSON(
@@ -925,6 +945,16 @@ public struct TalkFlowServerClient: Sendable {
                 return .serverError(statusCode: statusCode, message: message)
             }
             return .serverError(statusCode: statusCode, message: "Accès refusé.")
+        case 409:
+            return .serverError(
+                statusCode: statusCode,
+                message: message.isEmpty ? "Conflit de version avec le serveur." : message
+            )
+        case 410:
+            return .serverError(
+                statusCode: statusCode,
+                message: message.isEmpty ? "Cette réunion a été supprimée sur le serveur." : message
+            )
         default:
             return .serverError(statusCode: statusCode, message: message)
         }
@@ -1097,6 +1127,7 @@ private struct ServerMeetingUpsertRequestWire: Encodable {
     let summary: ServerMeetingSummaryWire
     let actual_usage: ServerMeetingUsageWire?
     let reconciliation_notes: String?
+    let expected_revision: Int?
 }
 
 private struct ServerMeetingRecordWire: Decodable {
@@ -1112,6 +1143,7 @@ private struct ServerMeetingRecordWire: Decodable {
     let summary: ServerMeetingSummaryWire
     let actual_usage: ServerMeetingUsageWire?
     let reconciliation_notes: String?
+    let revision: Int?
 
     func toDomain() -> MeetingRecord? {
         let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1157,7 +1189,8 @@ private struct ServerMeetingRecordWire: Decodable {
             segments: domainSegments,
             summary: domainSummary,
             actualUsage: actual_usage?.toDomain(),
-            reconciliationNotes: reconciliation_notes
+            reconciliationNotes: reconciliation_notes,
+            revision: revision ?? 1
         )
     }
 }
@@ -1165,4 +1198,5 @@ private struct ServerMeetingRecordWire: Decodable {
 private struct ServerMeetingsListResponseWire: Decodable {
     let items: [ServerMeetingRecordWire]
     let total: Int
+    let deleted_ids: [String]?
 }

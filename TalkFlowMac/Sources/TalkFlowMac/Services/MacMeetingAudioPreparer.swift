@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import CoreMedia
 import Foundation
+import os
 import TalkFlowCore
 
 struct MeetingAudioMetadata: Equatable, Sendable {
@@ -96,30 +97,52 @@ struct MacMeetingAudioPreparer: Sendable {
         chunkDurationSeconds: Double = MeetingCostEstimate.defaultChunkDurationSeconds,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> [MeetingAudioChunk] {
+        try Task.checkCancellation()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
         let safeChunkDuration = max(60, chunkDurationSeconds)
-        let asset = AVURLAsset(url: url)
-        let duration = try await asset.load(.duration)
-        let totalDuration = CMTimeGetSeconds(duration)
-        guard totalDuration.isFinite && totalDuration > 0 else {
-            throw MacMeetingAudioPreparerError.invalidDuration
-        }
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-        guard !audioTracks.isEmpty else {
-            throw MacMeetingAudioPreparerError.noAudioTrack
-        }
 
-        onProgress(0)
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                let didAccess = url.startAccessingSecurityScopedResource()
+                defer {
+                    if didAccess {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
 
-        return try await Task.detached(priority: .userInitiated) {
-            try Self.encodeChunksSync(
-                url: url,
-                asset: asset,
-                audioTracks: audioTracks,
-                totalDuration: totalDuration,
-                chunkDurationSeconds: safeChunkDuration,
-                onProgress: onProgress
-            )
-        }.value
+                if cancelled.withLock({ $0 }) || Task.isCancelled {
+                    throw CancellationError()
+                }
+
+                let asset = AVURLAsset(url: url)
+                let duration = try await asset.load(.duration)
+                let totalDuration = CMTimeGetSeconds(duration)
+                guard totalDuration.isFinite && totalDuration > 0 else {
+                    throw MacMeetingAudioPreparerError.invalidDuration
+                }
+                let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+                guard !audioTracks.isEmpty else {
+                    throw MacMeetingAudioPreparerError.noAudioTrack
+                }
+
+                if cancelled.withLock({ $0 }) || Task.isCancelled {
+                    throw CancellationError()
+                }
+                onProgress(0)
+
+                return try Self.encodeChunksSync(
+                    url: url,
+                    asset: asset,
+                    audioTracks: audioTracks,
+                    totalDuration: totalDuration,
+                    chunkDurationSeconds: safeChunkDuration,
+                    isCancelled: { cancelled.withLock { $0 } || Task.isCancelled },
+                    onProgress: onProgress
+                )
+            }.value
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
     }
 
     // MARK: - Synchronous AVFoundation Transcoding Worker
@@ -145,6 +168,7 @@ struct MacMeetingAudioPreparer: Sendable {
         audioTracks: [AVAssetTrack],
         totalDuration: Double,
         chunkDurationSeconds: Double,
+        isCancelled: @Sendable () -> Bool,
         onProgress: @Sendable (Double) -> Void
     ) throws -> [MeetingAudioChunk] {
         let didAccess = url.startAccessingSecurityScopedResource()
@@ -152,6 +176,10 @@ struct MacMeetingAudioPreparer: Sendable {
             if didAccess {
                 url.stopAccessingSecurityScopedResource()
             }
+        }
+
+        if isCancelled() {
+            throw CancellationError()
         }
 
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -241,6 +269,10 @@ struct MacMeetingAudioPreparer: Sendable {
         }
 
         func finalize(_ active: ActiveWriter) throws -> RawEncodedChunk {
+            if isCancelled() {
+                active.writer.cancelWriting()
+                throw CancellationError()
+            }
             active.input.markAsFinished()
             let semaphore = DispatchSemaphore(value: 0)
             active.writer.finishWriting {
@@ -248,7 +280,7 @@ struct MacMeetingAudioPreparer: Sendable {
             }
             semaphore.wait()
 
-            if Task.isCancelled {
+            if isCancelled() {
                 try? FileManager.default.removeItem(at: active.fileURL)
                 throw CancellationError()
             }
@@ -269,7 +301,7 @@ struct MacMeetingAudioPreparer: Sendable {
         }
 
         while let sampleBuffer = readerOutput.copyNextSampleBuffer() {
-            if Task.isCancelled {
+            if isCancelled() {
                 reader.cancelReading()
                 activeWriter?.writer.cancelWriting()
                 throw CancellationError()
@@ -294,7 +326,7 @@ struct MacMeetingAudioPreparer: Sendable {
             guard var current = activeWriter else { continue }
 
             while !current.input.isReadyForMoreMediaData {
-                if Task.isCancelled {
+                if isCancelled() {
                     reader.cancelReading()
                     current.writer.cancelWriting()
                     throw CancellationError()
@@ -320,7 +352,7 @@ struct MacMeetingAudioPreparer: Sendable {
             }
         }
 
-        if Task.isCancelled {
+        if isCancelled() {
             reader.cancelReading()
             activeWriter?.writer.cancelWriting()
             throw CancellationError()

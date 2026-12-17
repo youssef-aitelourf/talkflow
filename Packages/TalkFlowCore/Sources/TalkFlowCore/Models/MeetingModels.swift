@@ -454,6 +454,7 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
     public var summary: MeetingSummary
     public var actualUsage: MeetingTokenUsage?
     public var reconciliationNotes: String?
+    public var revision: Int
 
     public init(
         id: UUID = UUID(),
@@ -467,7 +468,8 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
         segments: [MeetingSegment],
         summary: MeetingSummary,
         actualUsage: MeetingTokenUsage? = nil,
-        reconciliationNotes: String? = nil
+        reconciliationNotes: String? = nil,
+        revision: Int = 1
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -482,6 +484,7 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
         self.actualUsage = actualUsage
         let trimmedNotes = reconciliationNotes?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.reconciliationNotes = (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
+        self.revision = max(1, revision)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -497,6 +500,7 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
         case summary
         case actualUsage
         case reconciliationNotes
+        case revision
     }
 
     public init(from decoder: Decoder) throws {
@@ -515,6 +519,7 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
         let rawNotes = try container.decodeIfPresent(String.self, forKey: .reconciliationNotes)
         let trimmedNotes = rawNotes?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.reconciliationNotes = (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
+        self.revision = max(1, try container.decodeIfPresent(Int.self, forKey: .revision) ?? 1)
     }
 
     /// Unique speaker labels in order of first appearance across `segments`.

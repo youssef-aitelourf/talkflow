@@ -101,6 +101,7 @@ final class MacDictationViewModel {
     var dictionaryImportBanner: String?
 
     private var toastClearTask: Task<Void, Never>?
+    var onClearServerSession: (() -> Void)?
     private var permissionPollTask: Task<Void, Never>?
     private var transcriptionTask: Task<Void, Never>?
     private var startGeneration: UInt64 = 0
@@ -831,6 +832,8 @@ final class MacDictationViewModel {
         historyStore.removeAll()
         history = []
         currentText = ""
+        MeetingRecordStore().clearAll()
+        onClearServerSession?()
         refreshLoginState()
         connectionTestState = .idle
     }

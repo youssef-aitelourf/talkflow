@@ -119,7 +119,7 @@ struct DictationView: View {
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     viewModel.refreshSetupStatus()
-                    viewModel.activateBackgroundBridge()
+                    viewModel.activateBackgroundBridge(forceRestart: viewModel.state == .idle)
                 }
             }
         }
@@ -151,7 +151,7 @@ struct DictationView: View {
 
             if viewModel.isBackgroundSessionActive && viewModel.state == .idle {
                 Button {
-                    viewModel.deactivateBackgroundBridge()
+                    viewModel.stopBackgroundAudioEngine()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "mic.slash.fill")

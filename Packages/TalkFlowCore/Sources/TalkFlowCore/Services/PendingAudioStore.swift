@@ -163,6 +163,20 @@ public final class PendingAudioStore {
         return records
     }
 
+    @discardableResult
+    public func purgeExpired(maxAgeSeconds: TimeInterval = 86_400, now: Date = Date()) -> [PendingAudioRecord] {
+        let records = load()
+        let kept = records.filter { now.timeIntervalSince($0.createdAt) <= maxAgeSeconds }
+        if kept.count != records.count {
+            let keptIDs = Set(kept.map(\.id))
+            for removed in records where !keptIDs.contains(removed.id) {
+                try? fileManager.removeItem(at: audioURL(for: removed))
+            }
+            writeIndex(kept)
+        }
+        return kept
+    }
+
     public func clear() {
         let records = load()
         for record in records {

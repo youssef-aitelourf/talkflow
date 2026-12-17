@@ -43,7 +43,7 @@ final class DictationViewModel {
                 if settings.backgroundSessionDuration.keepsSessionWarm {
                     activateBackgroundBridge()
                 } else if state != .recording {
-                    deactivateBackgroundBridge()
+                    stopBackgroundAudioEngine()
                 }
             }
         }
@@ -79,6 +79,9 @@ final class DictationViewModel {
 
     private var flowServer: FlowSessionServer?
     private var idleShutdownTask: Task<Void, Never>?
+    private var lastRemoteResult: (id: UUID, text: String, completedAt: Date)?
+    private var remoteTranscriptionTask: Task<FlowActionResponse, Never>?
+    var onClearServerSession: (() -> Void)?
 
     private(set) var lastRecordedAudio: RecordedAudio?
     private(set) var apiKeyConfiguredByProvider: [TranscriptionProvider: Bool] = [:]
@@ -212,16 +215,20 @@ final class DictationViewModel {
         }
     }
 
-    func activateBackgroundBridge() {
+    var isKeyboardPaired: Bool {
+        sharedBridge.readPairedBridgeToken() != nil
+    }
+
+    func completeKeyboardPairing(bridgeToken: String) {
+        guard sharedBridge.savePairedBridgeToken(bridgeToken) else { return }
+        syncKeyboardTranscriptionConfig()
+        restartFlowServer(authToken: bridgeToken)
+    }
+
+    func activateBackgroundBridge(forceRestart: Bool = false) {
         syncKeyboardTranscriptionConfig()
         syncKeyboardHistory()
-        if flowServer == nil {
-            let handler = FlowSessionBridgeHandler(viewModel: self)
-            let token = sharedBridge.loadOrCreateFlowBridgeToken()
-            let server = FlowSessionServer(authToken: token, handler: handler)
-            try? server.start()
-            flowServer = server
-        }
+        ensureFlowServerRunning(forceRestart: forceRestart)
         guard settings.backgroundSessionDuration.keepsSessionWarm else {
             if state != .recording {
                 audioRecorder.shutdownBackgroundEngine()
@@ -234,13 +241,38 @@ final class DictationViewModel {
         resetIdleShutdownTimer()
     }
 
-    func deactivateBackgroundBridge() {
+    private func ensureFlowServerRunning(forceRestart: Bool = false) {
+        if forceRestart || flowServer?.isRunning != true {
+            let token = sharedBridge.loadOrCreateFlowBridgeToken()
+            restartFlowServer(authToken: token)
+        }
+    }
+
+    private func restartFlowServer(authToken: String) {
+        flowServer?.stop()
+        let handler = FlowSessionBridgeHandler(viewModel: self)
+        let server = FlowSessionServer(authToken: authToken, handler: handler)
+        try? server.start()
+        flowServer = server
+        if settings.backgroundSessionDuration.keepsSessionWarm && audioRecorder.isEngineWarm {
+            isBackgroundSessionActive = server.isRunning
+        }
+    }
+
+    func stopBackgroundAudioEngine() {
         idleShutdownTask?.cancel()
         idleShutdownTask = nil
-        flowServer?.stop()
-        flowServer = nil
         audioRecorder.shutdownBackgroundEngine()
         isBackgroundSessionActive = false
+    }
+
+    func stopFlowServer() {
+        flowServer?.stop()
+        flowServer = nil
+    }
+
+    func deactivateBackgroundBridge() {
+        stopBackgroundAudioEngine()
     }
 
     private func resetIdleShutdownTimer() {
@@ -252,7 +284,7 @@ final class DictationViewModel {
         idleShutdownTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(timeout))
             guard !Task.isCancelled, let self, self.state == .idle else { return }
-            self.deactivateBackgroundBridge()
+            self.stopBackgroundAudioEngine()
         }
     }
 
@@ -272,6 +304,7 @@ final class DictationViewModel {
             return FlowActionResponse(ok: false, error: "Permission micro requise", needsForeground: true)
         }
 
+        lastRemoteResult = nil
         do {
             try audioRecorder.startRecording(
                 maxDurationSeconds: settings.maxRecordingSeconds,
@@ -297,6 +330,14 @@ final class DictationViewModel {
     }
 
     func handleRemoteStopAndTranscribe() async -> FlowActionResponse {
+        if state == .transcribing, let existingTask = remoteTranscriptionTask {
+            return await existingTask.value
+        }
+        if state == .idle,
+           let res = lastRemoteResult,
+           Date().timeIntervalSince(res.completedAt) < 60 {
+            return FlowActionResponse(ok: true, text: res.text, payloadID: res.id.uuidString)
+        }
         guard state == .recording else {
             return FlowActionResponse(ok: false, error: "Aucun enregistrement actif")
         }
@@ -307,7 +348,7 @@ final class DictationViewModel {
             audio = try audioRecorder.stopRecording(keepEngineWarm: keepWarm)
         } catch {
             state = .idle
-            if !keepWarm { deactivateBackgroundBridge() }
+            if !keepWarm { stopBackgroundAudioEngine() }
             return FlowActionResponse(ok: false, error: error.localizedDescription)
         }
         if !keepWarm {
@@ -317,78 +358,84 @@ final class DictationViewModel {
         state = .transcribing
         errorMessage = nil
 
-        let provider = settings.provider
-        let model = settings.activeModel
-        let style = settings.style
-        let prompt = settings.effectiveSystemPrompt
+        let task = Task<FlowActionResponse, Never> { @MainActor in
+            let provider = settings.provider
+            let model = settings.activeModel
+            let style = settings.style
+            let prompt = settings.effectiveSystemPrompt
 
-        let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
-        // Write-ahead save so an iOS kill or background suspend mid-inference NEVER loses this recording
-        let writeAheadRecord = pendingAudioStore.save(
-            audioData: audio.data,
-            durationSeconds: audio.durationSeconds,
-            style: style,
-            audioFormat: "wav",
-            lastError: "Transcription interrompue, appuie sur Réessayer",
-            sourceWasKeyboard: true
-        )
-        lastWriteAheadPendingID = writeAheadRecord?.id
-        pendingAudios = pendingAudioStore.load()
-
-        do {
-            let output = try await transcribeWithCurrentSettings(
+            let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+            // Write-ahead save so an iOS kill or background suspend mid-inference NEVER loses this recording
+            let writeAheadRecord = pendingAudioStore.save(
                 audioData: audio.data,
-                provider: provider,
-                model: model,
+                durationSeconds: audio.durationSeconds,
                 style: style,
-                apiKey: apiKey,
-                systemPrompt: prompt,
-                durationSeconds: audio.durationSeconds,
-                device: "keyboard"
+                audioFormat: "wav",
+                lastError: "Transcription interrompue, appuie sur Réessayer",
+                sourceWasKeyboard: true
             )
-            let text = output.text
-            if let savedID = writeAheadRecord?.id {
-                pendingAudios = pendingAudioStore.delete(id: savedID)
-            }
-            lastWriteAheadPendingID = nil
-            currentText = text
-            lastRecordedAudio = nil
-            state = .idle
+            lastWriteAheadPendingID = writeAheadRecord?.id
+            pendingAudios = pendingAudioStore.load()
 
-            let record = Self.makeRecord(
-                text: text,
-                serverRecordID: output.serverRecordID,
-                durationSeconds: audio.durationSeconds,
-                provider: provider,
-                model: model,
-                style: style
-            )
-            history = historyStore.append(record)
-            sharedBridge.publish(
-                SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
-            )
-            resetIdleShutdownTimer()
-            return FlowActionResponse(ok: true, text: text)
-        } catch {
-            handleServerSessionError(error)
-            if let savedID = writeAheadRecord?.id {
-                pendingAudios = pendingAudioStore.updateError(id: savedID, message: error.localizedDescription)
-            } else {
-                pendingAudioStore.save(
+            do {
+                let output = try await transcribeWithCurrentSettings(
                     audioData: audio.data,
-                    durationSeconds: audio.durationSeconds,
+                    provider: provider,
+                    model: model,
                     style: style,
-                    audioFormat: "wav",
-                    lastError: error.localizedDescription,
-                    sourceWasKeyboard: true
+                    apiKey: apiKey,
+                    systemPrompt: prompt,
+                    durationSeconds: audio.durationSeconds,
+                    device: "keyboard"
                 )
-                pendingAudios = pendingAudioStore.load()
+                let text = output.text
+                if let savedID = writeAheadRecord?.id {
+                    pendingAudios = pendingAudioStore.delete(id: savedID)
+                }
+                lastWriteAheadPendingID = nil
+                currentText = text
+                lastRecordedAudio = nil
+                state = .idle
+
+                let record = Self.makeRecord(
+                    text: text,
+                    serverRecordID: output.serverRecordID,
+                    durationSeconds: audio.durationSeconds,
+                    provider: provider,
+                    model: model,
+                    style: style
+                )
+                history = historyStore.append(record)
+                let payload = SharedDictationPayload(text: text, style: style, sourceWasKeyboard: true)
+                sharedBridge.publish(payload)
+                lastRemoteResult = (id: payload.id, text: text, completedAt: Date())
+                resetIdleShutdownTimer()
+                return FlowActionResponse(ok: true, text: text, payloadID: payload.id.uuidString)
+            } catch {
+                handleServerSessionError(error)
+                if let savedID = writeAheadRecord?.id {
+                    pendingAudios = pendingAudioStore.updateError(id: savedID, message: error.localizedDescription)
+                } else {
+                    pendingAudioStore.save(
+                        audioData: audio.data,
+                        durationSeconds: audio.durationSeconds,
+                        style: style,
+                        audioFormat: "wav",
+                        lastError: error.localizedDescription,
+                        sourceWasKeyboard: true
+                    )
+                    pendingAudios = pendingAudioStore.load()
+                }
+                state = .idle
+                errorMessage = error.localizedDescription
+                resetIdleShutdownTimer()
+                return FlowActionResponse(ok: false, error: error.localizedDescription)
             }
-            state = .idle
-            errorMessage = error.localizedDescription
-            resetIdleShutdownTimer()
-            return FlowActionResponse(ok: false, error: error.localizedDescription)
         }
+        remoteTranscriptionTask = task
+        let response = await task.value
+        remoteTranscriptionTask = nil
+        return response
     }
 
     func handleRemoteCancel() {
@@ -400,7 +447,7 @@ final class DictationViewModel {
         if keepWarm {
             resetIdleShutdownTimer()
         } else {
-            deactivateBackgroundBridge()
+            stopBackgroundAudioEngine()
         }
     }
 
@@ -640,7 +687,7 @@ final class DictationViewModel {
         let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
         audioRecorder.cancelRecording(keepEngineWarm: keepWarm)
         if !keepWarm {
-            deactivateBackgroundBridge()
+            stopBackgroundAudioEngine()
         }
         state = .idle
         isKeyboardSession = false
@@ -654,7 +701,7 @@ final class DictationViewModel {
         do {
             let audio = try audioRecorder.stopRecording(keepEngineWarm: keepWarm)
             if !keepWarm {
-                deactivateBackgroundBridge()
+                stopBackgroundAudioEngine()
             }
             lastRecordedAudio = audio
             triggerImpactHaptic(style: .light)
@@ -663,7 +710,7 @@ final class DictationViewModel {
             }
         } catch {
             if !keepWarm {
-                deactivateBackgroundBridge()
+                stopBackgroundAudioEngine()
             }
             state = .idle
             errorMessage = error.localizedDescription
@@ -1179,6 +1226,11 @@ final class DictationViewModel {
         currentText = ""
         lastRecordedAudio = nil
         lastWriteAheadPendingID = nil
+        lastRemoteResult = nil
+        stopBackgroundAudioEngine()
+        stopFlowServer()
+        MeetingRecordStore().clearAll()
+        onClearServerSession?()
         refreshAPIKeyStatuses()
         refreshSetupStatus()
         sharedBridge.clearKeyboardConfig()

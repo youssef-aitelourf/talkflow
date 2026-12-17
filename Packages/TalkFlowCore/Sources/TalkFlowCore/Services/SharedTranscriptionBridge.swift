@@ -127,12 +127,22 @@ public final class SharedTranscriptionBridge {
     private static let bridgeKeyFileName = "bridge.key"
     private static let bridgeAuthTokenFileName = "flow_bridge.tok"
 
+    private static let pairedBridgeTokenAccount = "paired_bridge_token"
+    public static let pairKeychainService = "com.youssef.talkflow.bridge.pair"
+
     public let appGroupID: String?
     private let defaults: UserDefaults?
     private let secureContainerDir: URL?
+    private let pairSecretStore: (any SecretStoring)?
+    private let ephemeralBridgeToken: String
 
-    public init(appGroupID: String? = SharedTranscriptionBridge.discoverAppGroupID()) {
+    public init(
+        appGroupID: String? = SharedTranscriptionBridge.discoverAppGroupID(),
+        pairSecretStore: (any SecretStoring)? = KeychainSecretStore(service: SharedTranscriptionBridge.pairKeychainService)
+    ) {
         self.appGroupID = appGroupID
+        self.pairSecretStore = pairSecretStore
+        self.ephemeralBridgeToken = Self.generateRandomBridgeToken()
         if let appGroupID, let shared = UserDefaults(suiteName: appGroupID) {
             self.defaults = shared
             self.secureContainerDir = FileManager.default
@@ -145,10 +155,17 @@ public final class SharedTranscriptionBridge {
     }
 
     /// Testing initializer with an explicit UserDefaults suite and optional container directory.
-    public init(defaults: UserDefaults, appGroupID: String? = "group.talkflow.test", containerDir: URL? = nil) {
+    public init(
+        defaults: UserDefaults,
+        appGroupID: String? = "group.talkflow.test",
+        containerDir: URL? = nil,
+        pairSecretStore: (any SecretStoring)? = nil
+    ) {
         self.appGroupID = appGroupID
         self.defaults = defaults
         self.secureContainerDir = containerDir
+        self.pairSecretStore = pairSecretStore
+        self.ephemeralBridgeToken = Self.generateRandomBridgeToken()
     }
 
     public var isAppGroupAvailable: Bool {
@@ -197,6 +214,7 @@ public final class SharedTranscriptionBridge {
 
     public func readPendingPayload(maxAgeSeconds: TimeInterval = 180, now: Date = Date()) -> SharedDictationPayload? {
         guard let payload = readLatestPayload(),
+              payload.sourceWasKeyboard == true,
               payload.isFresh(within: maxAgeSeconds, now: now)
         else {
             return nil
@@ -206,6 +224,10 @@ public final class SharedTranscriptionBridge {
             return nil
         }
         return payload
+    }
+
+    public func isMarkedInserted(id: UUID) -> Bool {
+        defaults?.string(forKey: Self.lastInsertedIDKey) == id.uuidString
     }
 
     public func markInserted(id: UUID) {
@@ -398,10 +420,54 @@ public final class SharedTranscriptionBridge {
         return config
     }
 
+    public static func generateRandomBridgeToken() -> String {
+        randomHexToken(byteCount: 32)
+    }
+
+    public static func isValidBridgeToken(_ token: String) -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.count == 64 else { return false }
+        return trimmed.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    public static func extractPairingToken(from text: String) -> String? {
+        let marker = "TFPAIR:"
+        guard let range = text.range(of: marker) else { return nil }
+        let suffix = text[range.upperBound...]
+        guard suffix.count >= 64 else { return nil }
+        let candidate = String(suffix.prefix(64)).lowercased()
+        return isValidBridgeToken(candidate) ? candidate : nil
+    }
+
+    @discardableResult
+    public func savePairedBridgeToken(_ token: String) -> Bool {
+        let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard Self.isValidBridgeToken(normalized) else { return false }
+        do {
+            try pairSecretStore?.saveSecret(normalized, for: Self.pairedBridgeTokenAccount)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public func readPairedBridgeToken() -> String? {
+        guard let raw = try? pairSecretStore?.readSecret(for: Self.pairedBridgeTokenAccount) else {
+            return nil
+        }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return Self.isValidBridgeToken(normalized) ? normalized : nil
+    }
+
+    public func clearPairedBridgeToken() {
+        try? pairSecretStore?.deleteSecret(for: Self.pairedBridgeTokenAccount)
+    }
+
     /// Per-install random 256-bit secret shared strictly between TalkFlowApp and TalkFlowKeyboard
     /// to authenticate local loopback FlowSessionServer calls.
     /// When no App Group container or UserDefaults suite is provisioned (e.g. free SideStore builds),
-    /// falls back to a deterministic per-install token derived from the root bundle identifier.
+    /// uses the paired 256-bit secret stored in the dedicated Keychain, or falls back to an
+    /// ephemeral per-instance random secret (unknown to any other app until 1-tap pairing).
     public func loadOrCreateFlowBridgeToken() -> String {
         if let dir = ensureSecureContainerDir() {
             let tokenURL = dir.appendingPathComponent(Self.bridgeAuthTokenFileName)
@@ -410,7 +476,7 @@ public final class SharedTranscriptionBridge {
                existing.count >= 32 {
                 return existing
             }
-            let generated = Self.randomHexToken(byteCount: 32)
+            let generated = Self.generateRandomBridgeToken()
             try? Data(generated.utf8).write(to: tokenURL, options: Self.secureWriteOptions)
             Self.excludeFromBackup(tokenURL)
             return generated
@@ -420,11 +486,14 @@ public final class SharedTranscriptionBridge {
             if let existing = defaults.string(forKey: fallbackKey), existing.count >= 32 {
                 return existing
             }
-            let generated = Self.randomHexToken(byteCount: 32)
+            let generated = Self.generateRandomBridgeToken()
             defaults.set(generated, forKey: fallbackKey)
             return generated
         }
-        return Self.derivedFallbackBridgeToken(bundleIdentifier: Bundle.main.bundleIdentifier)
+        if let paired = readPairedBridgeToken() {
+            return paired
+        }
+        return ephemeralBridgeToken
     }
 
     public static func normalizedRootBundleID(from bundleIdentifier: String?) -> String {
@@ -433,12 +502,6 @@ public final class SharedTranscriptionBridge {
         let segments = trimmed.split(separator: ".").filter { $0 != "keyboard" }
         let normalized = segments.joined(separator: ".")
         return normalized.isEmpty ? "com.youssef.talkflow" : normalized
-    }
-
-    public static func derivedFallbackBridgeToken(bundleIdentifier: String?) -> String {
-        let rootBundleID = normalizedRootBundleID(from: bundleIdentifier)
-        let digest = SHA256.hash(data: Data("talkflow.sidestore.loopback.v1:\(rootBundleID)".utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     private func ensureSecureContainerDir() -> URL? {
