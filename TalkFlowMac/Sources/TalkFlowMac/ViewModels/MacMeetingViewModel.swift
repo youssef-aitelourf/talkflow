@@ -54,6 +54,7 @@ final class MacMeetingViewModel {
 
     private(set) var records: [MeetingRecord]
     var selectedRecordID: UUID?
+    var includeTableOfContents: Bool = true
 
     private var activeTask: Task<Void, Never>?
     private var statusClearTask: Task<Void, Never>?
@@ -415,34 +416,48 @@ final class MacMeetingViewModel {
         showStatus("Transcription copiée")
     }
 
+    func copyPlainText(for record: MeetingRecord) {
+        dictationViewModel.copyToClipboard(
+            record.formattedPlainText(includeTableOfContents: includeTableOfContents)
+        )
+        showStatus("Texte brut copié")
+    }
+
     func copyMarkdown() {
         guard let record = selectedRecord else { return }
-        dictationViewModel.copyToClipboard(record.formattedMarkdown())
+        copyMarkdown(for: record)
+    }
+
+    func copyMarkdown(for record: MeetingRecord) {
+        dictationViewModel.copyToClipboard(
+            record.formattedMarkdown(includeTableOfContents: includeTableOfContents)
+        )
         showStatus("Markdown copié")
     }
 
-    func exportMarkdown() {
-        guard let record = selectedRecord else { return }
-        let markdown = record.formattedMarkdown()
+    func export(record: MeetingRecord, format: MeetingExportFormat) {
+        errorMessage = nil
         let panel = NSSavePanel()
-        let markdownType = UTType(filenameExtension: "md") ?? .plainText
-        panel.allowedContentTypes = [markdownType]
+        panel.allowedContentTypes = [format.contentType]
         panel.canCreateDirectories = true
 
-        let rawTitle = record.summary.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseName = rawTitle.isEmpty ? record.sourceFileName : rawTitle
-        let sanitizedFileName = baseName
+        let sanitizedFileName = record.exportTitle
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
-        panel.nameFieldStringValue = "\(sanitizedFileName).md"
+        panel.nameFieldStringValue = "\(sanitizedFileName).\(format.fileExtension)"
 
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try Data(markdown.utf8).write(to: url, options: .atomic)
-                showStatus("Export Markdown enregistré")
-            } catch {
-                errorMessage = error.localizedDescription
-            }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data = try MacMeetingExporter.export(
+                record: record,
+                format: format,
+                includeTableOfContents: includeTableOfContents
+            )
+            try data.write(to: url, options: .atomic)
+            showStatus("Export \(format.displayName) enregistré")
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

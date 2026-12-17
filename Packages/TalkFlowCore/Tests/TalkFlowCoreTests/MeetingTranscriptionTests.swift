@@ -173,6 +173,12 @@ struct MeetingTranscriptionTests {
 
         let markdown = renamed.formattedMarkdown()
         #expect(markdown.contains("# Point Produit Hebdo"))
+        #expect(markdown.contains("## Sommaire"))
+        #expect(markdown.contains("- [Résumé](#résumé)"))
+        #expect(markdown.contains("- [Points clés](#points-clés)"))
+        #expect(markdown.contains("- [Décisions](#décisions)"))
+        #expect(markdown.contains("- [Actions](#actions)"))
+        #expect(markdown.contains("- [Transcription diarisée](#transcription-diarisée)"))
         #expect(markdown.contains("## Résumé"))
         #expect(markdown.contains("## Points clés"))
         #expect(markdown.contains("## Décisions"))
@@ -180,6 +186,64 @@ struct MeetingTranscriptionTests {
         #expect(markdown.contains("**Aymen** : Publier la build _(échéance : Vendredi)_"))
         #expect(markdown.contains("## Transcription diarisée"))
         #expect(markdown.contains("**[00:00:05] Aymen** : Bonjour à tous."))
+    }
+
+    @Test("MeetingRecord table of contents and plain text export formatting")
+    func recordTableOfContentsAndPlainTextExport() {
+        let partialRecord = MeetingRecord(
+            createdAt: Date(timeIntervalSince1970: 1_765_000_000),
+            sourceFileName: "point-tech.m4a",
+            durationSeconds: 754,
+            participants: [MeetingParticipant(name: "Youssef", role: "Lead")],
+            meetingContext: "Architecture export",
+            model: "gemini-3.8-flash",
+            segments: [
+                MeetingSegment(startSeconds: 754, endSeconds: 765, speaker: "Youssef", text: "On valide l'export natif.")
+            ],
+            summary: MeetingSummary(
+                title: "Sync Export",
+                executiveSummary: "Validation de l'export Word et PDF.",
+                keyPoints: ["Support DOCX natif"],
+                decisions: [],
+                actionItems: []
+            )
+        )
+
+        #expect(partialRecord.exportSections == [.summary, .keyPoints, .transcript])
+
+        let markdownWithTOC = partialRecord.formattedMarkdown(includeTableOfContents: true)
+        #expect(markdownWithTOC.contains("## Sommaire"))
+        #expect(markdownWithTOC.contains("- [Résumé](#résumé)"))
+        #expect(markdownWithTOC.contains("- [Points clés](#points-clés)"))
+        #expect(markdownWithTOC.contains("- [Transcription diarisée](#transcription-diarisée)"))
+        #expect(!markdownWithTOC.contains("Décisions"))
+        #expect(!markdownWithTOC.contains("#décisions"))
+        #expect(!markdownWithTOC.contains("Actions"))
+        #expect(!markdownWithTOC.contains("#actions"))
+
+        let markdownWithoutTOC = partialRecord.formattedMarkdown(includeTableOfContents: false)
+        #expect(!markdownWithoutTOC.contains("## Sommaire"))
+        #expect(!markdownWithoutTOC.contains("#résumé"))
+        #expect(markdownWithoutTOC.contains("## Résumé"))
+
+        let plainDefault = partialRecord.formattedPlainText()
+        #expect(!plainDefault.contains("Sommaire"))
+        #expect(plainDefault.contains("Sync Export"))
+        #expect(plainDefault.contains("Youssef (00:12:34) : On valide l'export natif."))
+        #expect(!plainDefault.contains("[00:12:34]"))
+
+        let plainWithTOC = partialRecord.formattedPlainText(includeTableOfContents: true)
+        #expect(plainWithTOC.contains("Sommaire"))
+        #expect(plainWithTOC.contains("Résumé\nPoints clés\nTranscription diarisée"))
+
+        for plainText in [plainDefault, plainWithTOC] {
+            #expect(!plainText.contains("#"))
+            #expect(!plainText.contains("**"))
+            #expect(!plainText.contains("- "))
+            #expect(!plainText.contains("* "))
+            #expect(!plainText.contains("|"))
+            #expect(!plainText.contains("`"))
+        }
     }
 
     @Test("MeetingRecordStore persists, upserts and deletes records on disk")

@@ -545,38 +545,60 @@ struct MacMeetingsTabView: View {
             }
 
             HStack(spacing: 8) {
-                Button {
-                    viewModel.copySummary()
-                } label: {
-                    Label("Copier Récap", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.bordered)
+                Toggle("Sommaire", isOn: $viewModel.includeTableOfContents)
+                    .toggleStyle(.checkbox)
+                    .help("Inclure un sommaire dans les exports et la copie")
+
+                Divider()
+                    .frame(height: 16)
 
                 Button {
-                    viewModel.copyTranscript()
+                    viewModel.copyPlainText(for: record)
                 } label: {
-                    Label("Copier Transcription", systemImage: "text.alignleft")
+                    Label("Copier texte brut", systemImage: "doc.on.doc")
                 }
                 .buttonStyle(.bordered)
+                .help("Copier le compte rendu complet en texte brut sans marqueurs Markdown")
 
-                Button {
-                    viewModel.copyMarkdown()
+                Menu {
+                    Button("Texte brut sans marqueurs") {
+                        viewModel.copyPlainText(for: record)
+                    }
+                    Divider()
+                    Button("Récapitulatif") {
+                        viewModel.copySummary()
+                    }
+                    Button("Transcription") {
+                        viewModel.copyTranscript()
+                    }
+                    Button("Markdown") {
+                        viewModel.copyMarkdown(for: record)
+                    }
                 } label: {
-                    Label("Copier Markdown", systemImage: "doc.richtext")
+                    Label("Copier", systemImage: "doc.on.clipboard")
                 }
-                .buttonStyle(.bordered)
+                .menuStyle(.borderedButton)
 
-                Button {
-                    viewModel.exportMarkdown()
+                Menu {
+                    ForEach(MeetingExportFormat.allCases) { format in
+                        Button(format.displayName) {
+                            viewModel.export(record: record, format: format)
+                        }
+                    }
                 } label: {
-                    Label("Exporter .md", systemImage: "square.and.arrow.up")
+                    Label("Exporter", systemImage: "square.and.arrow.up")
                 }
-                .buttonStyle(.borderedProminent)
+                .menuStyle(.borderedButton)
                 .tint(.indigo)
 
                 Spacer()
 
-                if let statusMessage = viewModel.statusMessage {
+                if let errorMessage = viewModel.errorMessage {
+                    Text(errorMessage)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.red)
+                        .lineLimit(1)
+                } else if let statusMessage = viewModel.statusMessage {
                     Text(statusMessage)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.green)

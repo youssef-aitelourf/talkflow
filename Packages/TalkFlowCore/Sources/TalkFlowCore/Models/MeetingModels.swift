@@ -78,6 +78,12 @@ public struct MeetingSegment: Identifiable, Codable, Hashable, Sendable {
         Self.formatLongTimestamp(startSeconds)
     }
 
+    /// Trimmed speaker name with fallback to `"Intervenant"`.
+    public var resolvedSpeakerLabel: String {
+        let trimmed = speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Intervenant" : trimmed
+    }
+
     public static func formatTimestamp(_ seconds: Double) -> String {
         let totalSeconds = max(0, Int(floor(seconds)))
         let hours = totalSeconds / 3600
@@ -308,6 +314,45 @@ public struct MeetingCostEstimate: Equatable, Sendable {
     }
 }
 
+public enum MeetingExportSection: String, CaseIterable, Hashable, Sendable {
+    case summary
+    case keyPoints
+    case decisions
+    case actionItems
+    case transcript
+
+    public var title: String {
+        switch self {
+        case .summary:
+            return "Résumé"
+        case .keyPoints:
+            return "Points clés"
+        case .decisions:
+            return "Décisions"
+        case .actionItems:
+            return "Actions"
+        case .transcript:
+            return "Transcription diarisée"
+        }
+    }
+
+    public var markdownAnchor: String {
+        title
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "-")
+    }
+}
+
+public struct MeetingExportMetadataItem: Hashable, Sendable {
+    public let label: String
+    public let value: String
+
+    public init(label: String, value: String) {
+        self.label = label
+        self.value = value
+    }
+}
+
 public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let createdAt: Date
@@ -386,31 +431,31 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
     public func formattedTranscript() -> String {
         segments
             .map { segment in
-                let ts = MeetingSegment.formatLongTimestamp(segment.startSeconds)
-                let speaker = segment.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
-                let label = speaker.isEmpty ? "Intervenant" : speaker
-                return "[\(ts)] \(label): \(segment.text)"
+                let ts = segment.formattedLongTimestamp
+                return "[\(ts)] \(segment.resolvedSpeakerLabel): \(segment.text)"
             }
             .joined(separator: "\n")
     }
 
-    /// Formats the full meeting summary and diarized transcript as clean Markdown.
-    public func formattedMarkdown() -> String {
+    /// Display title used at the top of meeting exports.
+    public var exportTitle: String {
         let titleText = summary.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let heading = titleText.isEmpty ? sourceFileName : titleText
+        return titleText.isEmpty ? sourceFileName : titleText
+    }
 
+    /// Ordered metadata pairs shared across Markdown, plain text, Word, and PDF exports.
+    public var exportMetadataItems: [MeetingExportMetadataItem] {
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale(identifier: "fr_FR")
         dateFormatter.dateStyle = .medium
         dateFormatter.timeStyle = .short
 
-        var lines: [String] = []
-        lines.append("# \(heading)")
-        lines.append("")
-        lines.append("- **Date** : \(dateFormatter.string(from: createdAt))")
-        lines.append("- **Fichier** : \(sourceFileName)")
-        lines.append("- **Durée** : \(MeetingSegment.formatDuration(durationSeconds))")
-        lines.append("- **Modèle** : \(model)")
+        var items: [MeetingExportMetadataItem] = [
+            MeetingExportMetadataItem(label: "Date", value: dateFormatter.string(from: createdAt)),
+            MeetingExportMetadataItem(label: "Fichier", value: sourceFileName),
+            MeetingExportMetadataItem(label: "Durée", value: MeetingSegment.formatDuration(durationSeconds)),
+            MeetingExportMetadataItem(label: "Modèle", value: model),
+        ]
 
         if !participants.isEmpty {
             let participantList = participants.map { participant in
@@ -419,76 +464,173 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
                 }
                 return participant.name
             }.joined(separator: ", ")
-            lines.append("- **Participants** : \(participantList)")
+            items.append(MeetingExportMetadataItem(label: "Participants", value: participantList))
         }
 
         let trimmedContext = meetingContext.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedContext.isEmpty {
-            lines.append("- **Contexte** : \(trimmedContext)")
+            items.append(MeetingExportMetadataItem(label: "Contexte", value: trimmedContext))
         }
 
         if let actualUsage {
             let costText = String(format: "$%.4f", actualUsage.estimatedCostUSD)
-            lines.append("- **Consommation** : \(actualUsage.totalTokens) tokens (\(costText))")
+            items.append(
+                MeetingExportMetadataItem(
+                    label: "Consommation",
+                    value: "\(actualUsage.totalTokens) tokens (\(costText))"
+                )
+            )
         }
 
-        lines.append("")
-        lines.append("## Résumé")
-        lines.append("")
-        let execSummary = summary.executiveSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        lines.append(execSummary.isEmpty ? "_Aucun résumé._" : execSummary)
+        return items
+    }
 
+    /// Non-empty sections present in this record, in export display order.
+    public var exportSections: [MeetingExportSection] {
+        var sections: [MeetingExportSection] = []
+        if !cleanedExecutiveSummary.isEmpty {
+            sections.append(.summary)
+        }
+        if !cleanedKeyPoints.isEmpty {
+            sections.append(.keyPoints)
+        }
+        if !cleanedDecisions.isEmpty {
+            sections.append(.decisions)
+        }
+        if !cleanedActionItems.isEmpty {
+            sections.append(.actionItems)
+        }
+        if !cleanedSegments.isEmpty {
+            sections.append(.transcript)
+        }
+        return sections
+    }
+
+    public var cleanedExecutiveSummary: String {
+        summary.executiveSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var cleanedKeyPoints: [String] {
+        summary.keyPoints
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    public var cleanedDecisions: [String] {
+        summary.decisions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    public var cleanedActionItems: [MeetingActionItem] {
+        summary.actionItems.filter {
+            !$0.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !$0.owner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    public var cleanedSegments: [MeetingSegment] {
+        segments.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    /// Formats the full meeting summary and diarized transcript as clean Markdown.
+    public func formattedMarkdown(includeTableOfContents: Bool = true) -> String {
+        let sections = exportSections
+        var lines: [String] = []
+        lines.append("# \(exportTitle)")
         lines.append("")
-        lines.append("## Points clés")
-        lines.append("")
-        if summary.keyPoints.isEmpty {
-            lines.append("- _Aucun point clé._")
-        } else {
-            for point in summary.keyPoints {
-                lines.append("- \(point)")
+
+        for item in exportMetadataItems {
+            lines.append("- **\(item.label)** : \(item.value)")
+        }
+
+        if includeTableOfContents, !sections.isEmpty {
+            lines.append("")
+            lines.append("## Sommaire")
+            lines.append("")
+            for section in sections {
+                lines.append("- [\(section.title)](#\(section.markdownAnchor))")
             }
         }
 
-        lines.append("")
-        lines.append("## Décisions")
-        lines.append("")
-        if summary.decisions.isEmpty {
-            lines.append("- _Aucune décision._")
-        } else {
-            for decision in summary.decisions {
-                lines.append("- \(decision)")
-            }
-        }
-
-        lines.append("")
-        lines.append("## Actions")
-        lines.append("")
-        if summary.actionItems.isEmpty {
-            lines.append("- _Aucune action._")
-        } else {
-            for item in summary.actionItems {
-                if let due = item.due, !due.isEmpty {
-                    lines.append("- **\(item.owner)** : \(item.task) _(échéance : \(due))_")
-                } else {
-                    lines.append("- **\(item.owner)** : \(item.task)")
+        for section in sections {
+            lines.append("")
+            lines.append("## \(section.title)")
+            lines.append("")
+            switch section {
+            case .summary:
+                lines.append(cleanedExecutiveSummary)
+            case .keyPoints:
+                for point in cleanedKeyPoints {
+                    lines.append("- \(point)")
+                }
+            case .decisions:
+                for decision in cleanedDecisions {
+                    lines.append("- \(decision)")
+                }
+            case .actionItems:
+                for item in cleanedActionItems {
+                    if let due = item.due, !due.isEmpty {
+                        lines.append("- **\(item.owner)** : \(item.task) _(échéance : \(due))_")
+                    } else {
+                        lines.append("- **\(item.owner)** : \(item.task)")
+                    }
+                }
+            case .transcript:
+                for segment in cleanedSegments {
+                    let ts = segment.formattedLongTimestamp
+                    lines.append("- **[\(ts)] \(segment.resolvedSpeakerLabel)** : \(segment.text)")
                 }
             }
         }
 
-        lines.append("")
-        lines.append("## Transcription diarisée")
-        lines.append("")
-        if segments.isEmpty {
-            lines.append("_Aucun segment transcrit._")
-        } else {
-            for segment in segments {
-                let ts = MeetingSegment.formatLongTimestamp(segment.startSeconds)
-                let speaker = segment.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
-                let label = speaker.isEmpty ? "Intervenant" : speaker
-                lines.append("- **[\(ts)] \(label)** : \(segment.text)")
-            }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Formats the full meeting summary and diarized transcript as unstructured plain text
+    /// without Markdown markers or brackets, ready to paste into email, Teams, or Word.
+    public func formattedPlainText(includeTableOfContents: Bool = false) -> String {
+        let sections = exportSections
+        var blocks: [String] = []
+
+        blocks.append(exportTitle)
+
+        let metadataLines = exportMetadataItems.map { "\($0.label) : \($0.value)" }
+        if !metadataLines.isEmpty {
+            blocks.append(metadataLines.joined(separator: "\n"))
         }
 
-        return lines.joined(separator: "\n")
+        if includeTableOfContents, !sections.isEmpty {
+            let tocLines = ["Sommaire", ""] + sections.map(\.title)
+            blocks.append(tocLines.joined(separator: "\n"))
+        }
+
+        for section in sections {
+            var sectionLines: [String] = [section.title, ""]
+            switch section {
+            case .summary:
+                sectionLines.append(cleanedExecutiveSummary)
+            case .keyPoints:
+                sectionLines.append(contentsOf: cleanedKeyPoints)
+            case .decisions:
+                sectionLines.append(contentsOf: cleanedDecisions)
+            case .actionItems:
+                for item in cleanedActionItems {
+                    if let due = item.due, !due.isEmpty {
+                        sectionLines.append("\(item.owner) : \(item.task) (échéance : \(due))")
+                    } else {
+                        sectionLines.append("\(item.owner) : \(item.task)")
+                    }
+                }
+            case .transcript:
+                for segment in cleanedSegments {
+                    let ts = segment.formattedLongTimestamp
+                    sectionLines.append("\(segment.resolvedSpeakerLabel) (\(ts)) : \(segment.text)")
+                }
+            }
+            blocks.append(sectionLines.joined(separator: "\n"))
+        }
+
+        return blocks.joined(separator: "\n\n")
     }
 }
