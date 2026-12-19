@@ -34,6 +34,11 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
     var onCharacterTap: ((String) -> Void)?
     var onCharacterTapWithPoint: ((String, KeyboardTouchPoint?) -> Void)?
     var onInsertString: ((String) -> Void)?
+    /// Fired on touch-down for letters, Space and string keys (or on release for slid-in keys) so the host
+    /// can play its haptic exactly once, in sync with the input click.
+    var onKeyDownFeedback: (() -> Void)?
+    /// Accent / symbol callout pick, to be inserted literally (no smart punctuation rewrite).
+    var onCalloutSelection: ((String) -> Void)?
     var onAccentReplace: ((String) -> Void)?
     var onShiftTap: (() -> Void)?
     var onShiftChordEnd: (() -> Void)?
@@ -72,15 +77,21 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         var touchPoint: KeyboardTouchPoint?
         var shiftAtTouch: ShiftState
         var sequence: UInt64
+        var feedbackFired: Bool
     }
 
     private var rowKeys: [[KeyCapView]] = []
     private var allKeys: [KeyCapView] = []
+    /// Bigram hit-target bonus per key (same indices as `allKeys`), `nil` when no bias applies.
+    private var keyHitBiases: [CGFloat?] = []
     private var activeTouches: [ObjectIdentifier: KeyCapView] = [:]
     private var pendingCommits: [ObjectIdentifier: PendingKeyTouch] = [:]
     private var touchSequenceCounter: UInt64 = 0
     private var activeShiftTouchID: ObjectIdentifier?
     private var shiftChordUsedLetter = false
+    /// Shift was already armed (`.once`) at touch-down: only a tap without slide disarms it, on release.
+    private var shiftTapDeferred = false
+    private var lastShiftDownAt: CFTimeInterval = 0
     private var activePageToggleTouchID: ObjectIdentifier?
     private var pageToggleWasDraggedToKey = false
     private var activePopups: [ObjectIdentifier: KeyPressPopupView] = [:]
@@ -88,12 +99,12 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
     private var accentCalloutPopup: AccentCalloutPopupView?
     private var accentTouchID: ObjectIdentifier?
     private var accentOriginalChar: String?
+    private var accentAnchorFrame: CGRect = .zero
     private let accentSelectionHaptic = UISelectionFeedbackGenerator()
     private var longPressTimers: [ObjectIdentifier: Timer] = [:]
     private var globeLongPressFiredTouches = Set<ObjectIdentifier>()
     private var backspaceLongPressActive = false
     private var pendingSpaceTouchID: ObjectIdentifier?
-    private var spaceBeganX: CGFloat = 0
     private var trackpadTouchID: ObjectIdentifier?
     private var trackpadLastX: CGFloat = 0
     private var trackpadResidualX: CGFloat = 0
@@ -103,10 +114,17 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         didSet { setNeedsLayout() }
     }
 
+    /// Landscape iPhone (`verticalSizeClass == .compact`): key height shrinks to fit the available grid height.
+    var isCompactHeight: Bool = false {
+        didSet {
+            if oldValue != isCompactHeight { setNeedsLayout() }
+        }
+    }
+
     private let hGap: CGFloat = 6.0
-    private let vGap: CGFloat = 11.5
-    private let keyHeight: CGFloat = 43.0
-    private let modifierWidth: CGFloat = 46.0
+    private var vGap: CGFloat = 11.5
+    private var keyHeight: CGFloat = 43.0
+    private var modifierWidth: CGFloat = 46.0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -183,8 +201,28 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
     /// Updates dynamic hit-target context (previous character + FR/EN probabilities) for Voronoi weighting (K5).
     func updateHitTargetContext(previousCharacter: Character?, languageProbabilities: LanguageProbabilities) {
+        guard previousCharacter != previousCharacterForBias || languageProbabilities != languageProbabilitiesForBias else {
+            return
+        }
         self.previousCharacterForBias = previousCharacter
         self.languageProbabilitiesForBias = languageProbabilities
+        recomputeHitBiases()
+    }
+
+    /// Precomputes bigram bonuses once per context change so `nearestKey` stays allocation-free in `touchesMoved`.
+    private func recomputeHitBiases() {
+        let applies = page == .letters && !inputProfile.isNumericPad
+        keyHitBiases = allKeys.map { key in
+            guard applies, case .character(let base) = key.action, base.count == 1 else { return nil }
+            return CGFloat(
+                CharacterBigramModel.hitTargetBiasPoints(
+                    candidate: base,
+                    after: previousCharacterForBias,
+                    languageProbabilities: languageProbabilitiesForBias,
+                    maxBonusPoints: 5.5
+                )
+            )
+        }
     }
 
     func setShift(_ newShift: ShiftState) {
@@ -253,6 +291,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 addSubview(key)
             }
             accessibilityElements = allKeys
+            recomputeHitBiases()
             applyThemeAndFontsToAllKeys()
             return
         }
@@ -292,6 +331,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             addSubview(key)
         }
         accessibilityElements = allKeys
+        recomputeHitBiases()
         applyThemeAndFontsToAllKeys()
     }
 
@@ -406,9 +446,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     return isProminent ? .white : style.fgColor
                 }()
                 key.setColors(normal: bg, highlighted: hl)
-                // iOS 27 draws Go/Search/Send as a compact arrow, the same size as backspace — not a wide text key.
-                let symbolName = isProminent ? "arrow.right" : "return"
-                key.updateSymbol(name: symbolName, config: style.symbolConfig, fgColor: fg)
+                // iOS 27 draws Go/Search/Send as a compact icon, the same size as backspace — not a wide text key.
+                key.updateSymbol(name: returnKeySymbolName, config: style.symbolConfig, fgColor: fg)
                 key.accessibilityLabel = returnKeyStyle.localizedTitle(locale: .current) ?? "Retour"
                 key.accessibilityIdentifier = "key_return"
                 var traits: UIAccessibilityTraits = .button
@@ -417,6 +456,17 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 }
                 key.accessibilityTraits = traits
             }
+        }
+    }
+
+    private var returnKeySymbolName: String {
+        switch returnKeyStyle {
+        case .search, .google, .yahoo: "magnifyingglass"
+        case .done: "checkmark"
+        case .send: "paperplane.fill"
+        case .next, .continue: "arrow.right.to.line"
+        case .go, .join, .route, .emergencyCall: "arrow.right"
+        case .default: "return"
         }
     }
 
@@ -451,6 +501,15 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         let leftX = contentInsets.left
         let topY = contentInsets.top
         let totalWidth = max(240, bounds.width - contentInsets.left - contentInsets.right)
+
+        if isCompactHeight {
+            vGap = 7.0
+            let availableHeight = bounds.height - contentInsets.top - contentInsets.bottom
+            keyHeight = max(26.0, min(43.0, (availableHeight - 3 * vGap) / 4.0))
+        } else {
+            vGap = 11.5
+            keyHeight = 43.0
+        }
 
         // Dedicated 3-column numeric keypad layout for .numberPad / .decimalPad / .phonePad (K2)
         if inputProfile.isNumericPad {
@@ -488,6 +547,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
 
         let letterW = max(24, (totalWidth - 9 * hGap) / 10.0)
+        // Shift/Backspace/Return scale with the letters on narrow widths (one-handed mode, small phones).
+        modifierWidth = min(46.0, max(34.0, (letterW * 1.41).rounded()))
 
         // Row 0: 10 uniform keys
         let r0 = rowKeys[0]
@@ -619,8 +680,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
             switch key.action {
             case .space:
+                playKeyDownFeedback()
                 pendingSpaceTouchID = tid
-                spaceBeganX = pt.x
                 trackpadLastX = pt.x
                 trackpadResidualX = 0
                 scheduleSpaceTrackpadTimer(touchID: tid)
@@ -632,11 +693,20 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shift, insertedChar: nil)
 
             case .shift:
-                // Shift fires immediately on touch down and supports chord + slide-to-letter (K1)
+                // Shift fires on touch down and supports chord + slide-to-letter (K1). When Shift is already
+                // armed (sentence start), disarming waits for release so a slide still types a capital.
                 UIDevice.current.playInputClick()
+                let now = CACurrentMediaTime()
+                let isQuickRepeat = now - lastShiftDownAt < timings.doubleTapWindow
+                lastShiftDownAt = now
                 activeShiftTouchID = tid
                 shiftChordUsedLetter = false
-                onShiftTap?()
+                if shift == .once && !isQuickRepeat {
+                    shiftTapDeferred = true
+                } else {
+                    shiftTapDeferred = false
+                    onShiftTap?()
+                }
 
             case .pageToggle:
                 // Switch immediately on touch down so the user can slide onto a digit/symbol and release to return (K1)
@@ -648,7 +718,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 onPageChange?(next)
 
             case .character(let base):
-                // K1: highlight + key popup on touch down; actual character emission happens on release or rollover
+                // K1: highlight + key popup + click/haptic on touch down; the character is emitted on release or rollover
+                playKeyDownFeedback()
                 let shiftAtTouch = shift
                 let char = page == .letters
                     ? KeyboardLayoutEngine.displayCharacter(base, shift: shiftAtTouch)
@@ -659,18 +730,21 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     key: key,
                     touchPoint: touchPoint,
                     shiftAtTouch: shiftAtTouch,
-                    sequence: touchSequenceCounter
+                    sequence: touchSequenceCounter,
+                    feedbackFired: true
                 )
                 showKeyPopup(for: key, character: char, touchID: tid)
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shiftAtTouch, insertedChar: char)
 
             case .insertString(let value):
+                playKeyDownFeedback()
                 touchSequenceCounter &+= 1
                 pendingCommits[tid] = PendingKeyTouch(
                     key: key,
                     touchPoint: nil,
                     shiftAtTouch: .off,
-                    sequence: touchSequenceCounter
+                    sequence: touchSequenceCounter,
+                    feedbackFired: true
                 )
                 showKeyPopup(for: key, character: value, touchID: tid)
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: .off, insertedChar: value, event: event)
@@ -681,7 +755,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     key: key,
                     touchPoint: nil,
                     shiftAtTouch: shift,
-                    sequence: touchSequenceCounter
+                    sequence: touchSequenceCounter,
+                    feedbackFired: false
                 )
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shift, insertedChar: nil, event: event)
 
@@ -691,7 +766,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     key: key,
                     touchPoint: nil,
                     shiftAtTouch: shift,
-                    sequence: touchSequenceCounter
+                    sequence: touchSequenceCounter,
+                    feedbackFired: false
                 )
             }
         }
@@ -703,6 +779,11 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             let pt = touch.location(in: self)
 
             if accentTouchID == tid, let callout = accentCalloutPopup {
+                // Sliding down past the held key abandons the callout without inserting anything.
+                if pt.y > accentAnchorFrame.maxY + 14 {
+                    cancelAccentCallout(touchID: tid)
+                    continue
+                }
                 if callout.updateSelection(forPointInParent: pt) {
                     accentSelectionHaptic.selectionChanged()
                 }
@@ -725,16 +806,16 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
 
             if pendingSpaceTouchID == tid {
+                // Trackpad only engages after the hold delay; a quick slide still types a space on release.
                 trackpadLastX = pt.x
-                // Deliberate horizontal slide on Space (>22 pt) enters trackpad immediately
-                if abs(pt.x - spaceBeganX) >= 22.0 {
-                    activateTrackpadMode(for: tid, currentX: pt.x)
-                }
                 continue
             }
 
             // K1: Shift -> drag onto letter (slide-to-uppercase)
             if activeShiftTouchID == tid {
+                if let current = pendingCommits[tid]?.key, current.frame.insetBy(dx: 4, dy: 4).contains(pt) {
+                    continue
+                }
                 let targetKey = pt.y < -28 ? nil : nearestKey(to: pt)
                 if let targetKey, case .character(let base) = targetKey.action {
                     if pendingCommits[tid]?.key !== targetKey {
@@ -747,7 +828,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                             key: targetKey,
                             touchPoint: normalizedTouchPoint(for: pt),
                             shiftAtTouch: shift,
-                            sequence: touchSequenceCounter
+                            sequence: touchSequenceCounter,
+                            feedbackFired: false
                         )
                         shiftChordUsedLetter = true
                         showKeyPopup(for: targetKey, character: char, touchID: tid)
@@ -770,7 +852,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                             key: targetKey,
                             touchPoint: nil,
                             shiftAtTouch: .off,
-                            sequence: touchSequenceCounter
+                            sequence: touchSequenceCounter,
+                            feedbackFired: false
                         )
                         pageToggleWasDraggedToKey = true
                         showKeyPopup(for: targetKey, character: base, touchID: tid)
@@ -797,6 +880,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     continue
                 }
 
+                if existing.key.frame.insetBy(dx: 4, dy: 4).contains(pt) { continue }
                 guard let newKey = nearestKey(to: pt) else { continue }
                 if newKey !== existing.key {
                     // Do not slide a character tap into Shift/Backspace/Space accidentally if user slides off;
@@ -814,7 +898,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                             key: newKey,
                             touchPoint: normalizedTouchPoint(for: pt),
                             shiftAtTouch: shiftNow,
-                            sequence: existing.sequence
+                            sequence: existing.sequence,
+                            feedbackFired: existing.feedbackFired
                         )
                         showKeyPopup(for: newKey, character: char, touchID: tid)
                         scheduleLongPressIfNeeded(for: newKey, touchID: tid, shiftAtTouch: shiftNow, insertedChar: char)
@@ -823,7 +908,8 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                             key: newKey,
                             touchPoint: nil,
                             shiftAtTouch: existing.shiftAtTouch,
-                            sequence: existing.sequence
+                            sequence: existing.sequence,
+                            feedbackFired: existing.feedbackFired
                         )
                         dismissKeyPopup(for: tid, immediate: true)
                     } else {
@@ -878,7 +964,13 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         if pending.key.action == .returnKey && !isReturnKeyEnabled {
             return
         }
-        UIDevice.current.playInputClick()
+        if !pending.feedbackFired {
+            UIDevice.current.playInputClick()
+            switch pending.key.action {
+            case .character, .insertString: onKeyDownFeedback?()
+            default: break
+            }
+        }
         if case .character = pending.key.action,
            activeShiftTouchID != nil,
            tid != activeShiftTouchID {
@@ -898,11 +990,12 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             pendingCommits.removeValue(forKey: tid)
             dismissAccentCallout()
             if !cancelled, let chosen {
-                UIDevice.current.playInputClick()
                 if activeShiftTouchID != nil && tid != activeShiftTouchID {
                     shiftChordUsedLetter = true
                 }
-                if chosen.count > 1, let onInsertString {
+                if let onCalloutSelection {
+                    onCalloutSelection(chosen)
+                } else if chosen.count > 1, let onInsertString {
                     onInsertString(chosen)
                 } else if let onCharacterTapWithPoint {
                     onCharacterTapWithPoint(chosen, nil)
@@ -925,9 +1018,15 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         if tid == activeShiftTouchID {
             activeShiftTouchID = nil
             let usedChord = shiftChordUsedLetter
+            let tapWasDeferred = shiftTapDeferred
             shiftChordUsedLetter = false
-            if usedChord && shift != .capsLock {
-                onShiftChordEnd?()
+            shiftTapDeferred = false
+            if usedChord {
+                if shift != .capsLock {
+                    onShiftChordEnd?()
+                }
+            } else if tapWasDeferred && !cancelled {
+                onShiftTap?()
             }
         }
 
@@ -944,7 +1043,6 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         } else if pendingSpaceTouchID == tid {
             pendingSpaceTouchID = nil
             if !cancelled {
-                UIDevice.current.playInputClick()
                 onSpaceTap?()
             }
         }
@@ -969,6 +1067,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         pendingCommits.removeAll()
         activeShiftTouchID = nil
         shiftChordUsedLetter = false
+        shiftTapDeferred = false
         activePageToggleTouchID = nil
         pageToggleWasDraggedToKey = false
         pendingSpaceTouchID = nil
@@ -1018,8 +1117,12 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         longPressTimers[touchID]?.invalidate()
         longPressTimers[touchID] = nil
         pendingSpaceTouchID = nil
-        UIDevice.current.playInputClick()
         onSpaceTap?()
+    }
+
+    private func playKeyDownFeedback() {
+        UIDevice.current.playInputClick()
+        onKeyDownFeedback?()
     }
 
     private func setTrackpadVisualMode(_ active: Bool) {
@@ -1087,30 +1190,22 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
         }
 
-        // 2. Edge / gap resolution with dynamic FR/EN character bigram weighting (letters page only)
-        let applyBigramBias = (page == .letters && !inputProfile.isNumericPad)
+        // 2. Edge / gap resolution with dynamic FR/EN character bigram weighting (letters page only),
+        //    using biases precomputed in `recomputeHitBiases()`.
         var bestKey: KeyCapView?
         var bestScore: CGFloat = .greatestFiniteMagnitude
 
-        for key in allKeys {
+        for (index, key) in allKeys.enumerated() {
             let f = key.frame
             let dx = max(f.minX - point.x, 0, point.x - f.maxX)
             let dy = max(f.minY - point.y, 0, point.y - f.maxY)
             var score = hypot(dx, dy)
 
-            if case .character(let base) = key.action {
+            if key.isCharacterKey {
                 score = max(0, score - 2.0)
-                if applyBigramBias && base.count == 1 {
+                if index < keyHitBiases.count, let bias = keyHitBiases[index] {
                     // Use distance to center slightly when comparing two adjacent edges
                     let centerDist = hypot(point.x - f.midX, point.y - f.midY)
-                    let bias = CGFloat(
-                        CharacterBigramModel.hitTargetBiasPoints(
-                            candidate: base,
-                            after: previousCharacterForBias,
-                            languageProbabilities: languageProbabilitiesForBias,
-                            maxBonusPoints: 5.5
-                        )
-                    )
                     score = score + centerDist * 0.12 - bias
                 }
             }
@@ -1238,6 +1333,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         bringSubviewToFront(callout)
         accentTouchID = touchID
         accentOriginalChar = insertedChar
+        accentAnchorFrame = key.frame
         accentSelectionHaptic.prepare()
         accentSelectionHaptic.selectionChanged()
     }
@@ -1246,6 +1342,14 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         accentTouchID = nil
         accentOriginalChar = nil
         accentCalloutPopup?.dismiss()
+    }
+
+    private func cancelAccentCallout(touchID: ObjectIdentifier) {
+        dismissAccentCallout()
+        pendingCommits.removeValue(forKey: touchID)
+        longPressTimers[touchID]?.invalidate()
+        longPressTimers[touchID] = nil
+        updateHighlightedKey(for: touchID, to: nil)
     }
 
     private func scheduleLongPressIfNeeded(
@@ -1354,11 +1458,12 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         let specialWeight: UIFont.Weight = isBold ? .semibold : .medium
         let symWeight: UIImage.SymbolWeight = isBold ? .semibold : .medium
 
+        // Dark Mode: letters sit lighter than modifiers (Shift, Backspace, 123, Return), like the system keyboard.
         let keyCap: UIColor = isDark
-            ? UIColor(white: 1.0, alpha: highContrast ? 0.26 : 0.175)
+            ? UIColor(white: 1.0, alpha: highContrast ? 0.32 : 0.25)
             : UIColor(white: 1.0, alpha: 0.96)
         let specialBg: UIColor = isDark
-            ? UIColor(white: 1.0, alpha: highContrast ? 0.24 : 0.175)
+            ? UIColor(white: 1.0, alpha: highContrast ? 0.20 : 0.13)
             : UIColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 0.92)
         let activeShift: UIColor = isDark ? UIColor(white: 1.0, alpha: 0.34) : .white
         let highlight: UIColor = isDark ? UIColor(white: 1.0, alpha: 0.44) : UIColor(white: 0.82, alpha: 1.0)
@@ -1387,6 +1492,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 /// Lightweight UIKit keycap rendered directly inside `NativeKeyboardGridView`.
 final class KeyCapView: UIView {
     let action: NativeKeyAction
+    let isCharacterKey: Bool
     private let label = UILabel()
     private let imageView = UIImageView()
 
@@ -1407,6 +1513,11 @@ final class KeyCapView: UIView {
 
     init(action: NativeKeyAction) {
         self.action = action
+        if case .character = action {
+            isCharacterKey = true
+        } else {
+            isCharacterKey = false
+        }
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         isAccessibilityElement = true

@@ -3,6 +3,8 @@ import UIKit
 
 enum KeyboardDictationMode: Equatable {
     case idle
+    /// Mic requested, waiting for WebKit `getUserMedia` to actually start (cold `WKWebView`).
+    case starting
     case recording
     case transcribing
 }
@@ -27,12 +29,22 @@ final class NativeKeyboardTopBarView: UIView {
     var onRetryPendingAudio: (() -> Void)?
     var onCycleOneHandedMode: (() -> Void)?
     var onTogglePrivateMode: (() -> Void)?
+    var onToggleLayout: (() -> Void)?
 
     // Idle bar container
     private let idleStack = UIStackView()
     private let modeToggleButton = UIButton(type: .system)
+    private let toneBadgeLabel = UILabel()
     private let centerContainer = UIView()
     private let suggestionsStack = UIStackView()
+    /// Fixed QuickType pool: slots are retitled in place, never torn down, so the bar never flickers.
+    private static let suggestionSlotCount = 3
+    private let suggestionButtons: [UIButton] = (0..<NativeKeyboardTopBarView.suggestionSlotCount).map { _ in
+        UIButton(type: .system)
+    }
+    private let suggestionDividers: [UIView] = (1..<NativeKeyboardTopBarView.suggestionSlotCount).map { _ in UIView() }
+    private var suggestionEqualWidthConstraints: [NSLayoutConstraint] = []
+    private var visibleSuggestionSlots = -1
     private let statusLabel = UILabel()
     private let insertPillButton = UIButton(type: .system)
     private let retryPendingButton = UIButton(type: .system)
@@ -63,6 +75,9 @@ final class NativeKeyboardTopBarView: UIView {
     private let styleMenuCloseButton = UIButton(type: .system)
 
     private var currentSuggestions: [KeyboardSuggestion] = []
+    /// Predictions shown in an empty field ("Je", "Le", "Bonjour"): banners may take their place.
+    private var currentSuggestionsAreEmptyFieldPredictions = false
+    private var currentLayoutMode: KeyboardLayoutMode = .azerty
     private var currentAccents: [String] = []
     private var currentAvailableText: String?
     private var currentPrivateMode = false
@@ -105,6 +120,15 @@ final class NativeKeyboardTopBarView: UIView {
         modeToggleButton.addTarget(self, action: #selector(handleToggleTap), for: .touchUpInside)
         modeToggleButton.accessibilityIdentifier = "toggleTypingMode"
 
+        toneBadgeLabel.font = .systemFont(ofSize: 8.5, weight: .bold)
+        toneBadgeLabel.textAlignment = .center
+        toneBadgeLabel.layer.cornerRadius = 6.5
+        toneBadgeLabel.layer.masksToBounds = true
+        toneBadgeLabel.isUserInteractionEnabled = false
+        toneBadgeLabel.isAccessibilityElement = false
+        toneBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        modeToggleButton.addSubview(toneBadgeLabel)
+
         centerContainer.translatesAutoresizingMaskIntoConstraints = false
         centerContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         centerContainer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -115,6 +139,7 @@ final class NativeKeyboardTopBarView: UIView {
         suggestionsStack.spacing = 2
         suggestionsStack.translatesAutoresizingMaskIntoConstraints = false
         centerContainer.addSubview(suggestionsStack)
+        setupSuggestionPool()
 
         statusLabel.font = .systemFont(ofSize: 15, weight: .medium)
         statusLabel.textAlignment = .center
@@ -263,6 +288,10 @@ final class NativeKeyboardTopBarView: UIView {
 
             modeToggleButton.widthAnchor.constraint(equalToConstant: 36),
             modeToggleButton.heightAnchor.constraint(equalToConstant: 36),
+            toneBadgeLabel.trailingAnchor.constraint(equalTo: modeToggleButton.trailingAnchor, constant: 1),
+            toneBadgeLabel.bottomAnchor.constraint(equalTo: modeToggleButton.bottomAnchor, constant: 1),
+            toneBadgeLabel.widthAnchor.constraint(equalToConstant: 13),
+            toneBadgeLabel.heightAnchor.constraint(equalToConstant: 13),
 
             centerContainer.heightAnchor.constraint(equalToConstant: 40),
             suggestionsStack.leadingAnchor.constraint(equalTo: centerContainer.leadingAnchor),
@@ -339,7 +368,13 @@ final class NativeKeyboardTopBarView: UIView {
     func setMode(_ mode: KeyboardDictationMode, recordingSeconds: Int = 0) {
         let enteringRecording = (mode == .recording && currentMode != .recording)
         currentMode = mode
-        recTimeLabel.text = String(format: "%d:%02d", recordingSeconds / 60, recordingSeconds % 60)
+        let isStarting = mode == .starting
+        // While WebKit warms up there is no live mic yet: no red dot, no waveform, no running timer.
+        recDotView.isHidden = isStarting
+        waveformView.isHidden = isStarting
+        recTimeLabel.text = isStarting
+            ? "Préparation…"
+            : String(format: "%d:%02d", recordingSeconds / 60, recordingSeconds % 60)
         if enteringRecording || mode != .recording {
             waveformView.reset()
         }
@@ -352,6 +387,7 @@ final class NativeKeyboardTopBarView: UIView {
     }
 
     func updateRecordingSeconds(_ seconds: Int) {
+        guard currentMode == .recording else { return }
         recTimeLabel.text = String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 
@@ -361,7 +397,17 @@ final class NativeKeyboardTopBarView: UIView {
     }
 
     func setSelectedStyle(_ style: DictationStyle) {
+        guard currentStyle != style || toneBadgeLabel.text == nil else { return }
         currentStyle = style
+        updateModeToggleButtonAppearance()
+        if isStyleMenuOpen {
+            rebuildStyleMenu()
+        }
+    }
+
+    func setLayoutMode(_ mode: KeyboardLayoutMode) {
+        guard currentLayoutMode != mode else { return }
+        currentLayoutMode = mode
         if isStyleMenuOpen {
             rebuildStyleMenu()
         }
@@ -407,7 +453,11 @@ final class NativeKeyboardTopBarView: UIView {
         modeToggleButton.tintColor = (currentPrivateMode && currentShowLetterKeys) ? .systemIndigo : .secondaryLabel
         modeToggleButton.accessibilityLabel = !currentShowLetterKeys
             ? "Afficher le clavier"
-            : (currentPrivateMode ? "Mode privé actif (apprentissage en pause)" : "Ton et mode clavier")
+            : (currentPrivateMode
+                ? "Mode privé actif (apprentissage en pause)"
+                : "Ton et mode clavier, ton actif : \(currentStyle.displayName)")
+        toneBadgeLabel.text = String(currentStyle.displayName.prefix(1)).uppercased()
+        toneBadgeLabel.isHidden = !currentShowLetterKeys
     }
 
     func setStatusMessage(_ message: String?) {
@@ -433,10 +483,18 @@ final class NativeKeyboardTopBarView: UIView {
         }
     }
 
-    func setSuggestions(_ suggestions: [KeyboardSuggestion]) {
-        guard currentSuggestions != suggestions else { return }
-        currentSuggestions = suggestions
-        rebuildSuggestions()
+    /// Replaces the QuickType content atomically (no intermediate empty state).
+    func setSuggestions(_ suggestions: [KeyboardSuggestion], isEmptyFieldPrediction: Bool = false) {
+        let capped = Array(suggestions.prefix(Self.suggestionSlotCount))
+        guard currentSuggestions != capped || currentSuggestionsAreEmptyFieldPredictions != isEmptyFieldPrediction else {
+            return
+        }
+        let contentChanged = currentSuggestions != capped
+        currentSuggestions = capped
+        currentSuggestionsAreEmptyFieldPredictions = isEmptyFieldPrediction
+        if contentChanged {
+            applySuggestionsToPool()
+        }
         refreshCenterContent()
     }
 
@@ -467,11 +525,13 @@ final class NativeKeyboardTopBarView: UIView {
             }
         }
         idleStack.isHidden = showingAccents || showingStyleMenu || currentMode != .idle
-        recordingStack.isHidden = showingAccents || currentMode != .recording
+        recordingStack.isHidden = showingAccents || (currentMode != .recording && currentMode != .starting)
         transcribingStack.isHidden = showingAccents || currentMode != .transcribing
     }
 
+    /// Priority: status > typing suggestions > retry > insert pill > Full Access alert > empty-field predictions.
     private func refreshCenterContent() {
+        let hasTypingSuggestions = !currentSuggestions.isEmpty && !currentSuggestionsAreEmptyFieldPredictions
         if let status = currentStatusMessage, !status.isEmpty {
             statusLabel.text = status
             statusLabel.textColor = .secondaryLabel
@@ -479,7 +539,7 @@ final class NativeKeyboardTopBarView: UIView {
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
             retryPendingButton.isHidden = true
-        } else if !currentSuggestions.isEmpty {
+        } else if hasTypingSuggestions {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = false
             insertPillButton.isHidden = true
@@ -503,6 +563,11 @@ final class NativeKeyboardTopBarView: UIView {
             suggestionsStack.isHidden = true
             insertPillButton.isHidden = true
             retryPendingButton.isHidden = true
+        } else if !currentSuggestions.isEmpty {
+            statusLabel.isHidden = true
+            suggestionsStack.isHidden = false
+            insertPillButton.isHidden = true
+            retryPendingButton.isHidden = true
         } else {
             statusLabel.isHidden = true
             suggestionsStack.isHidden = true
@@ -511,69 +576,91 @@ final class NativeKeyboardTopBarView: UIView {
         }
     }
 
-    private func rebuildSuggestions() {
-        for v in suggestionsStack.arrangedSubviews {
-            suggestionsStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-        let isDark = traitCollection.userInterfaceStyle == .dark
-        let isBold = traitCollection.legibilityWeight == .bold
-        let activePillBg = isDark ? UIColor(white: 1.0, alpha: 0.28) : UIColor(white: 1.0, alpha: 0.96)
-        let fg: UIColor = isDark ? .white : .black
-
-        var slotButtons: [UIButton] = []
-        for (index, suggestion) in currentSuggestions.enumerated() {
+    private func setupSuggestionPool() {
+        for (index, btn) in suggestionButtons.enumerated() {
             if index > 0 {
-                let divider = UIView()
-                divider.backgroundColor = fg.withAlphaComponent(0.14)
+                let divider = suggestionDividers[index - 1]
                 divider.translatesAutoresizingMaskIntoConstraints = false
+                divider.isHidden = true
                 NSLayoutConstraint.activate([
                     divider.widthAnchor.constraint(equalToConstant: 1),
                     divider.heightAnchor.constraint(equalToConstant: 20),
                 ])
                 suggestionsStack.addArrangedSubview(divider)
             }
-
-            let btn = UIButton(type: .system)
             btn.tag = index
-            if let symbolName = suggestion.sfSymbolName {
-                var cfg = UIButton.Configuration.plain()
-                cfg.title = suggestion.displayTitle
-                cfg.image = UIImage(
-                    systemName: symbolName,
-                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-                )
-                cfg.imagePadding = 5
-                cfg.baseForegroundColor = fg
-                cfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
-                btn.configuration = cfg
-                btn.titleLabel?.lineBreakMode = .byTruncatingMiddle
-            } else {
-                btn.setTitle(suggestion.displayTitle, for: .normal)
-                btn.setTitleColor(fg, for: .normal)
-                let weight: UIFont.Weight = suggestion.isAutoCorrection ? .semibold : (isBold ? .semibold : .regular)
-                btn.titleLabel?.font = .systemFont(ofSize: 16, weight: weight)
-                btn.titleLabel?.lineBreakMode = .byTruncatingTail
-                btn.titleLabel?.adjustsFontSizeToFitWidth = true
-                btn.titleLabel?.minimumScaleFactor = 0.75
-            }
-            btn.backgroundColor = (suggestion.isAutoCorrection || suggestion.isAutofill) ? activePillBg : .clear
+            btn.isHidden = true
             btn.layer.cornerRadius = 8
             btn.layer.cornerCurve = .continuous
+            btn.titleLabel?.adjustsFontSizeToFitWidth = true
+            btn.titleLabel?.minimumScaleFactor = 0.75
             btn.translatesAutoresizingMaskIntoConstraints = false
             btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
             btn.addTarget(self, action: #selector(handleSuggestionButtonTap(_:)), for: .touchUpInside)
-            btn.accessibilityIdentifier = suggestion.isKeepOriginal
-                ? "keepOriginalSuggestion"
-                : (suggestion.isAutoCorrection ? "autoCorrectSuggestion" : (suggestion.isAutofill ? "autofillSuggestion_\(index)" : "suggestion_\(index)"))
             suggestionsStack.addArrangedSubview(btn)
-            slotButtons.append(btn)
+        }
+        if let first = suggestionButtons.first {
+            suggestionEqualWidthConstraints = suggestionButtons.dropFirst().map {
+                $0.widthAnchor.constraint(equalTo: first.widthAnchor)
+            }
+        }
+    }
+
+    private func applySuggestionsToPool() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let isBold = traitCollection.legibilityWeight == .bold
+        let activePillBg = isDark ? UIColor(white: 1.0, alpha: 0.28) : UIColor(white: 1.0, alpha: 0.96)
+        let fg: UIColor = isDark ? .white : .black
+        let count = currentSuggestions.count
+
+        // Equal-width constraints only bind visible slots (hidden arranged subviews collapse to zero width).
+        if count != visibleSuggestionSlots {
+            visibleSuggestionSlots = count
+            for (offset, constraint) in suggestionEqualWidthConstraints.enumerated() {
+                constraint.isActive = offset + 1 < count
+            }
         }
 
-        if let first = slotButtons.first {
-            for other in slotButtons.dropFirst() {
-                other.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+        UIView.performWithoutAnimation {
+            for (index, btn) in suggestionButtons.enumerated() {
+                if index > 0 {
+                    let divider = suggestionDividers[index - 1]
+                    divider.backgroundColor = fg.withAlphaComponent(0.14)
+                    divider.isHidden = index >= count
+                }
+                guard index < count else {
+                    btn.isHidden = true
+                    continue
+                }
+                let suggestion = currentSuggestions[index]
+                if let symbolName = suggestion.sfSymbolName {
+                    btn.setImage(
+                        UIImage(
+                            systemName: symbolName,
+                            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+                        ),
+                        for: .normal
+                    )
+                    btn.setTitle("\u{2009}" + suggestion.displayTitle, for: .normal)
+                    btn.titleLabel?.lineBreakMode = .byTruncatingMiddle
+                } else {
+                    btn.setImage(nil, for: .normal)
+                    btn.setTitle(suggestion.displayTitle, for: .normal)
+                    btn.titleLabel?.lineBreakMode = .byTruncatingTail
+                }
+                let weight: UIFont.Weight = suggestion.isAutoCorrection ? .semibold : (isBold ? .semibold : .regular)
+                btn.titleLabel?.font = .systemFont(ofSize: suggestion.sfSymbolName == nil ? 16 : 15, weight: weight)
+                btn.setTitleColor(fg, for: .normal)
+                btn.tintColor = fg
+                btn.backgroundColor = (suggestion.isAutoCorrection || suggestion.isAutofill) ? activePillBg : .clear
+                btn.accessibilityIdentifier = suggestion.isKeepOriginal
+                    ? "keepOriginalSuggestion"
+                    : (suggestion.isAutoCorrection
+                        ? "autoCorrectSuggestion"
+                        : (suggestion.isAutofill ? "autofillSuggestion_\(index)" : "suggestion_\(index)"))
+                btn.isHidden = false
             }
+            suggestionsStack.layoutIfNeeded()
         }
     }
 
@@ -689,6 +776,31 @@ final class NativeKeyboardTopBarView: UIView {
             styleMenuStack.addArrangedSubview(btn)
         }
 
+        // Quick AZERTY <-> QWERTY switch (shows the layout a tap will switch to)
+        let nextLayoutTitle = currentLayoutMode == .azerty ? "QWERTY" : "AZERTY"
+        let layoutBtn = UIButton(type: .system)
+        var layoutCfg = UIButton.Configuration.plain()
+        layoutCfg.title = nextLayoutTitle
+        layoutCfg.baseForegroundColor = fg
+        layoutCfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
+        layoutCfg.titleLineBreakMode = .byClipping
+        layoutCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = .systemFont(ofSize: 13, weight: .semibold)
+            return attrs
+        }
+        layoutBtn.configuration = layoutCfg
+        layoutBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        layoutBtn.backgroundColor = bg
+        layoutBtn.layer.cornerRadius = 17
+        layoutBtn.layer.cornerCurve = .continuous
+        layoutBtn.translatesAutoresizingMaskIntoConstraints = false
+        layoutBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        layoutBtn.accessibilityIdentifier = "toggleLayoutButton"
+        layoutBtn.accessibilityLabel = "Passer en \(nextLayoutTitle)"
+        layoutBtn.addTarget(self, action: #selector(handleLayoutToggleFromMenu), for: .touchUpInside)
+        styleMenuStack.addArrangedSubview(layoutBtn)
+
         // K6.8: One-handed mode cycle button (full -> right -> left -> full)
         let oneHandIcon: String = switch currentOneHandedMode {
         case .full: "rectangle.compress.vertical"
@@ -759,8 +871,10 @@ final class NativeKeyboardTopBarView: UIView {
         insertPillButton.setTitleColor(fg, for: .normal)
         retryPendingButton.backgroundColor = UIColor.systemOrange.withAlphaComponent(isDark ? 0.28 : 0.16)
         retryPendingButton.setTitleColor(.systemOrange, for: .normal)
+        toneBadgeLabel.backgroundColor = isDark ? UIColor(white: 1.0, alpha: 0.22) : UIColor(white: 0.0, alpha: 0.10)
+        toneBadgeLabel.textColor = fg.withAlphaComponent(0.8)
 
-        if !currentSuggestions.isEmpty { rebuildSuggestions() }
+        if !currentSuggestions.isEmpty { applySuggestionsToPool() }
         if !currentAccents.isEmpty { rebuildAccents() }
         if isStyleMenuOpen { rebuildStyleMenu() }
     }
@@ -785,6 +899,7 @@ final class NativeKeyboardTopBarView: UIView {
         guard sender.tag >= 0 && sender.tag < styles.count else { return }
         let chosen = styles[sender.tag]
         currentStyle = chosen
+        updateModeToggleButtonAppearance()
         isStyleMenuOpen = false
         refreshVisibility()
         onSelectStyle?(chosen)
@@ -806,6 +921,12 @@ final class NativeKeyboardTopBarView: UIView {
         isStyleMenuOpen = false
         refreshVisibility()
         onTogglePrivateMode?()
+    }
+
+    @objc private func handleLayoutToggleFromMenu() {
+        isStyleMenuOpen = false
+        refreshVisibility()
+        onToggleLayout?()
     }
 
     @objc private func handleCloseStyleMenuTap() {
@@ -962,7 +1083,8 @@ final class NativeVoicePadView: UIView {
         currentMode = mode
         globeButton.isHidden = !needsGlobe
         let showLiveWave = (mode == .recording) && hasFullAccess
-        bigActionButton.isHidden = (mode != .idle) || !hasFullAccess
+        // `.starting` keeps the big button visible as a Stop/cancel target until the mic is live.
+        bigActionButton.isHidden = (mode != .idle && mode != .starting) || !hasFullAccess
         liveWaveform.isHidden = !showLiveWave
         waveformTapButton.isHidden = !showLiveWave
         if enteringRecording || !showLiveWave {
@@ -986,13 +1108,13 @@ final class NativeVoicePadView: UIView {
         let isDark = traitCollection.userInterfaceStyle == .dark
         let weight: UIFont.Weight = traitCollection.legibilityWeight == .bold ? .semibold : .medium
         let symWeight: UIImage.SymbolWeight = traitCollection.legibilityWeight == .bold ? .semibold : .medium
-        let keyCapBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
-        let specialBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 0.92)
+        let keyCapBg = isDark ? UIColor(white: 1.0, alpha: 0.25) : UIColor(white: 1.0, alpha: 0.96)
+        let specialBg = isDark ? UIColor(white: 1.0, alpha: 0.13) : UIColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 0.92)
         let fg: UIColor = isDark ? .white : .black
 
         liveWaveform.setBarColor(fg)
 
-        if currentMode == .recording {
+        if currentMode == .recording || currentMode == .starting {
             bigActionButton.backgroundColor = .systemRed
             bigActionButton.tintColor = .white
             bigActionButton.setImage(
@@ -1031,7 +1153,7 @@ final class NativeVoicePadView: UIView {
     }
 
     @objc private func handleBigTap() {
-        if currentMode == .recording {
+        if currentMode == .recording || currentMode == .starting {
             onStopDictation?()
         } else {
             onMicTap?()
