@@ -105,7 +105,8 @@ public struct TranscriptionClient: Sendable {
                 systemPrompt: systemPrompt,
                 device: device,
                 durationSeconds: durationSeconds,
-                app: app
+                app: app,
+                audioFormat: audioFormat
             )
             let cleaned = Self.sanitizeOutput(serverResult.text)
             guard !cleaned.isEmpty else {
@@ -266,44 +267,81 @@ public struct TranscriptionClient: Sendable {
         return cleaned
     }
 
+    private struct CompiledReplacement: Sendable {
+        let regex: NSRegularExpression
+        let template: String
+
+        init(_ pattern: String, _ template: String) {
+            // Patterns are compile-time literals: a failure here is a programming error.
+            self.regex = try! NSRegularExpression(pattern: pattern)
+            self.template = template
+        }
+
+        func apply(to text: String) -> String {
+            regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..., in: text),
+                withTemplate: template
+            )
+        }
+    }
+
+    private static let sanitizeReplacements: [CompiledReplacement] = [
+        // Numeric ranges with an en/em dash ("10–15") become ASCII ranges ("10-15")
+        CompiledReplacement(#"(?<=\d)[ \t]*[–—][ \t]*(?=\d)"#, "-"),
+        // Convert leading em/en-dash bullets to simple ASCII hyphens
+        CompiledReplacement(#"(?m)^[ \t]*[—–][ \t]*"#, "- "),
+        // Strip AI-looking inline em/en-dashes (" — " / "—") into natural commas (avoiding double punctuation)
+        CompiledReplacement(#"(?<=[:;,.\!\?\(])[ \t]*[—–][ \t]*"#, " "),
+        CompiledReplacement(#"[ \t]*[—–][ \t]*"#, ", "),
+        CompiledReplacement(#",[ \t]*([,\.;:\!\?\)])"#, "$1"),
+        // Collapse accidental double/multiple spaces on the same line
+        CompiledReplacement(#"[ \t]{2,}"#, " "),
+        // Strip trailing spaces before line breaks and leading spaces after line breaks
+        CompiledReplacement(#"[ \t]+\n"#, "\n"),
+        CompiledReplacement(#"\n[ \t]+"#, "\n"),
+        // Preserve intentional paragraph breaks (\n\n) while preventing excessive blank gaps
+        CompiledReplacement(#"\n{3,}"#, "\n\n"),
+    ]
+
+    private static let thoughtTagReplacements: [CompiledReplacement] = [
+        CompiledReplacement(#"(?s)<thought>.*?</thought>"#, ""),
+        CompiledReplacement(#"(?s)<think>.*?</think>"#, ""),
+        CompiledReplacement(#"(?s)<reasoning>.*?</reasoning>"#, ""),
+    ]
+
     static func sanitizeOutput(_ text: String) -> String {
         var result = stripInlineThoughtTags(text)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        // Numeric ranges with an en/em dash ("10–15") become ASCII ranges ("10-15")
-        result = result.replacingOccurrences(of: #"(?<=\d)[ \t]*[–—][ \t]*(?=\d)"#, with: "-", options: .regularExpression)
-        // Convert leading em/en-dash bullets to simple ASCII hyphens
-        result = result.replacingOccurrences(of: #"(?m)^[ \t]*[—–][ \t]*"#, with: "- ", options: .regularExpression)
-        // Strip AI-looking inline em/en-dashes (" — " / "—") into natural commas (avoiding double punctuation)
-        result = result.replacingOccurrences(of: #"(?<=[:;,.\!\?\(])[ \t]*[—–][ \t]*"#, with: " ", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"[ \t]*[—–][ \t]*"#, with: ", ", options: .regularExpression)
-        result = result.replacingOccurrences(of: #",[ \t]*([,\.;:\!\?\)])"#, with: "$1", options: .regularExpression)
-        // Collapse accidental double/multiple spaces on the same line
-        result = result.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
-        // Strip trailing spaces before line breaks and leading spaces after line breaks
-        result = result.replacingOccurrences(of: #"[ \t]+\n"#, with: "\n", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"\n[ \t]+"#, with: "\n", options: .regularExpression)
-        // Preserve intentional paragraph breaks (\n\n) while preventing excessive blank gaps
-        result = result.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+        for replacement in sanitizeReplacements {
+            result = replacement.apply(to: result)
+        }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func stripInlineThoughtTags(_ text: String) -> String {
+        guard text.contains("<") else { return text }
         var result = text
-        let patterns = [
-            #"(?s)<thought>.*?</thought>"#,
-            #"(?s)<think>.*?</think>"#,
-            #"(?s)<reasoning>.*?</reasoning>"#,
-        ]
-        for pattern in patterns {
-            result = result.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        for replacement in thoughtTagReplacements {
+            result = replacement.apply(to: result)
         }
         return result
     }
 
-    private static func supportsThinkingConfig(model: String) -> Bool {
+    /// Lite / preview Gemini 3 models reject `thinkingBudget: 0` (HTTP 400) and need `thinkingLevel: "minimal"`.
+    static func thinkingConfig(for model: String) -> GeminiThinkingConfig? {
         let lower = model.lowercased()
-        return lower.contains("gemini-3") || lower.contains("gemini-2.5")
+        if lower.contains("gemini-3") {
+            if lower.contains("flash-lite") || lower.contains("gemini-3-flash-preview") {
+                return GeminiThinkingConfig(thinkingLevel: "minimal", includeThoughts: false)
+            }
+            return GeminiThinkingConfig(thinkingBudget: 0, includeThoughts: false)
+        }
+        if lower.contains("gemini-2.5") {
+            return GeminiThinkingConfig(thinkingBudget: 0, includeThoughts: false)
+        }
+        return nil
     }
 
     static func audioMimeType(for format: String) -> String {
@@ -386,52 +424,65 @@ public struct TranscriptionClient: Sendable {
             }
         }
 
-        let thinkingConfig: GeminiThinkingConfig? = Self.supportsThinkingConfig(model: cleanModel)
-            ? GeminiThinkingConfig(thinkingBudget: 0, includeThoughts: false)
-            : nil
-
-        let payload = GeminiGenerateContentRequest(
-            systemInstruction: systemPrompt.map { GeminiContent(role: nil, parts: [.text($0)]) },
-            contents: [GeminiContent(role: "user", parts: userParts)],
-            generationConfig: GeminiGenerationConfig(
-                temperature: temperature,
-                maxOutputTokens: maxOutputTokens,
-                responseMimeType: responseMimeType,
-                responseSchema: responseSchema,
-                thinkingConfig: thinkingConfig
+        func makeRequest(thinkingConfig: GeminiThinkingConfig?) throws -> URLRequest {
+            let payload = GeminiGenerateContentRequest(
+                systemInstruction: systemPrompt.map { GeminiContent(role: nil, parts: [.text($0)]) },
+                contents: [GeminiContent(role: "user", parts: userParts)],
+                generationConfig: GeminiGenerationConfig(
+                    temperature: temperature,
+                    maxOutputTokens: maxOutputTokens,
+                    responseMimeType: responseMimeType,
+                    responseSchema: responseSchema,
+                    thinkingConfig: thinkingConfig
+                )
             )
-        )
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = timeoutSeconds
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+            request.httpBody = try JSONEncoder().encode(payload)
+            return request
+        }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = timeoutSeconds
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-        request.httpBody = try JSONEncoder().encode(payload)
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let urlError as URLError {
-            if let uploadedFileName {
-                await deleteGeminiUploadedFile(name: uploadedFileName, apiKey: apiKey)
+        func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch let urlError as URLError {
+                throw mapURLError(urlError)
+            } catch {
+                throw TranscriptionError.networkUnavailable
             }
-            throw mapURLError(urlError)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw TranscriptionError.invalidResponse
+            }
+            return (data, httpResponse)
+        }
+
+        let thinkingConfig = Self.thinkingConfig(for: cleanModel)
+        let data: Data
+        let httpResponse: HTTPURLResponse
+        do {
+            var (firstData, firstResponse) = try await send(makeRequest(thinkingConfig: thinkingConfig))
+            // Some models reject a given thinkingConfig shape with 400: retry once without it, like the backend.
+            if firstResponse.statusCode == 400, thinkingConfig != nil {
+                (firstData, firstResponse) = try await send(makeRequest(thinkingConfig: nil))
+            }
+            data = firstData
+            httpResponse = firstResponse
         } catch {
             if let uploadedFileName {
                 await deleteGeminiUploadedFile(name: uploadedFileName, apiKey: apiKey)
             }
-            throw TranscriptionError.networkUnavailable
+            throw error
         }
 
         if let uploadedFileName {
             await deleteGeminiUploadedFile(name: uploadedFileName, apiKey: apiKey)
         }
 
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw TranscriptionError.invalidResponse
-        }
         guard (200...299).contains(httpResponse.statusCode) else {
             throw mapHTTPError(statusCode: httpResponse.statusCode, data: data, provider: .googleAIStudio)
         }
@@ -1049,9 +1100,16 @@ private struct GeminiGenerationConfig: Encodable {
     let thinkingConfig: GeminiThinkingConfig?
 }
 
-private struct GeminiThinkingConfig: Encodable {
-    let thinkingBudget: Int
+struct GeminiThinkingConfig: Encodable, Equatable, Sendable {
+    let thinkingBudget: Int?
+    let thinkingLevel: String?
     let includeThoughts: Bool
+
+    init(thinkingBudget: Int? = nil, thinkingLevel: String? = nil, includeThoughts: Bool) {
+        self.thinkingBudget = thinkingBudget
+        self.thinkingLevel = thinkingLevel
+        self.includeThoughts = includeThoughts
+    }
 }
 
 private struct GeminiGenerateContentResponse: Decodable {

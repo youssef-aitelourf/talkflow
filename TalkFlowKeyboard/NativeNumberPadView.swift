@@ -25,8 +25,6 @@ final class NativeNumberPadView: UIView, UIInputViewAudioFeedback {
     private var globeLongPressFired = false
 
     private let hGap: CGFloat = 6.0
-    private let vGap: CGFloat = 10.0
-    private let keyHeight: CGFloat = 44.0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -150,6 +148,10 @@ final class NativeNumberPadView: UIView, UIInputViewAudioFeedback {
 
         let insetX: CGFloat = 6.5
         let topY: CGFloat = 8.0
+        let bottomInset: CGFloat = 4.0
+        // Landscape keyboards are ~60 pt shorter: shrink rows to the available height instead of overflowing.
+        let vGap: CGFloat = bounds.height < 190 ? 6.0 : 10.0
+        let keyHeight = max(26.0, min(44.0, (bounds.height - topY - bottomInset - 3 * vGap) / 4.0))
         let totalW = max(180, bounds.width - insetX * 2)
         let colW = (totalW - 2 * hGap) / 3.0
 
@@ -185,8 +187,8 @@ final class NativeNumberPadView: UIView, UIInputViewAudioFeedback {
 
     private func applyTheme() {
         let isDark = effectiveIsDark
-        let digitBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
-        let utilBg = isDark ? UIColor(white: 1.0, alpha: 0.11) : UIColor(red: 0.72, green: 0.74, blue: 0.78, alpha: 0.85)
+        let digitBg = isDark ? UIColor(white: 1.0, alpha: 0.25) : UIColor(white: 1.0, alpha: 0.96)
+        let utilBg = isDark ? UIColor(white: 1.0, alpha: 0.13) : UIColor(red: 0.72, green: 0.74, blue: 0.78, alpha: 0.85)
         let fg: UIColor = isDark ? .white : .black
         let symCfg = UIImage.SymbolConfiguration(pointSize: 19, weight: .medium)
 

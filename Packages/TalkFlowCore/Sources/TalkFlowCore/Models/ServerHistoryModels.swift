@@ -39,19 +39,27 @@ public struct ServerHistoryItem: Decodable, Sendable, Equatable {
 }
 
 public enum ServerHistoryMapper {
+    // ISO8601DateFormatter is documented thread-safe but not marked Sendable.
+    private nonisolated(unsafe) static let fractionalISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    private nonisolated(unsafe) static let plainISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
     public static func parseCreatedAt(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFractional.date(from: trimmed) {
+        if let date = fractionalISOFormatter.date(from: trimmed) {
             return date
         }
-
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        if let date = plain.date(from: trimmed) {
+        if let date = plainISOFormatter.date(from: trimmed) {
             return date
         }
         return nil

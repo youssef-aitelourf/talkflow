@@ -1,6 +1,7 @@
 import Foundation
 
-public final class MeetingRecordStore {
+// Immutable after init (file URLs + a thread-safe FileManager), so it can be shared with background tasks.
+public final class MeetingRecordStore: @unchecked Sendable {
     private let fileURL: URL
     private let deletedFileURL: URL
     private let fileManager: FileManager
@@ -66,12 +67,33 @@ public final class MeetingRecordStore {
         Self.excludeFromBackup(parentDir)
 
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
         guard let data = try? encoder.encode(records) else { return }
         try? data.write(to: fileURL, options: Self.secureWriteOptions)
         Self.excludeFromBackup(fileURL)
+    }
+
+    /// Same as `load()`, decoded off the caller's actor (large meetings can take a while to parse).
+    public func loadAsync() async -> [MeetingRecord] {
+        await Task.detached(priority: .utility) { [self] in
+            load()
+        }.value
+    }
+
+    /// Same as `save(_:)`, encoded and written off the caller's actor.
+    public func saveAsync(_ records: [MeetingRecord]) async {
+        await Task.detached(priority: .utility) { [self] in
+            save(records)
+        }.value
+    }
+
+    @discardableResult
+    public func upsertAsync(_ record: MeetingRecord) async -> [MeetingRecord] {
+        await Task.detached(priority: .utility) { [self] in
+            upsert(record)
+        }.value
     }
 
     @discardableResult

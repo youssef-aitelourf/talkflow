@@ -3,7 +3,7 @@
 Package Swift 6 partagé iOS 17+ / macOS 14+. **Toute logique métier partagée entre iOS, clavier et Mac vit ici, accompagnée d’un test Swift Testing dans `Tests/TalkFlowCoreTests/`.**
 
 ## Invariants métier
-- **Pipeline dictée** : WAV 16 kHz mono (`WAVEncoder`) → garde silence/RMS (`SpeechActivityMonitor`) → `TranscriptionClient` → Gemini `generateContent` en JSON structuré (`thinkingBudget: 0`, `includeThoughts: false`), OpenRouter ou serveur `TalkFlowServerClient`. Au-dessus de 10 Mo : Gemini Files API ; plafond 50 Mo.
+- **Pipeline dictée** : WAV 16 kHz mono (`WAVEncoder`) → garde silence/RMS (`SpeechActivityMonitor`) → `TranscriptionClient` → Gemini `generateContent` en JSON structuré (`TranscriptionClient.thinkingConfig(for:)` : `thinkingLevel: "minimal"` pour les `gemini-3*-flash-lite` / `gemini-3-flash-preview`, sinon `thinkingBudget: 0` ; `includeThoughts: false` ; retry unique sans `thinkingConfig` sur HTTP 400), OpenRouter ou serveur `TalkFlowServerClient`. Au-dessus de 10 Mo : Gemini Files API ; plafond 50 Mo.
 - **Nettoyage déterministe** : zéro tiret cadratin (`—`) et zéro double espace. Les 4 styles (`Naturel`, `Message`, `Pro`, `Brut`) et prompts restent couverts par `TranscriptionClientTests`.
 - **Mode local direct préservé** : garder Google AI Studio et OpenRouter fonctionnels à côté de `.talkflowServer`.
 - **Réunions (`MeetingModels`, `MeetingTranscriptionService`, `MeetingRecordStore`)** :

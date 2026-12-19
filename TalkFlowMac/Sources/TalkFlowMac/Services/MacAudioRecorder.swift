@@ -1,3 +1,4 @@
+import AudioToolbox
 @preconcurrency import AVFoundation
 import Foundation
 import Observation
@@ -5,6 +6,7 @@ import TalkFlowCore
 
 struct MacRecordedAudio: Sendable {
     let data: Data
+    let audioFormat: String
     let durationSeconds: TimeInterval
 }
 
@@ -180,14 +182,16 @@ final class MacAudioRecorder {
 
     private(set) var isRecording = false
     private(set) var elapsedSeconds: TimeInterval = 0
-    private(set) var normalizedPower: Float = 0
     private(set) var recentPowers: [Float] = Array(repeating: 0.08, count: 9)
 
     private static let stopDrainMilliseconds = 100
+    nonisolated private static let idleTeardownSeconds: TimeInterval = 150
+    nonisolated private static let m4aCompressionThresholdSeconds: TimeInterval = 2.0
 
     private var engine: AVAudioEngine?
     private let captureBox = MacPCMCaptureBox()
     private var meteringTask: Task<Void, Never>?
+    @ObservationIgnored private var idleTeardownTask: Task<Void, Never>?
     @ObservationIgnored private var configRecoveryTask: Task<Void, Never>?
     @ObservationIgnored private var activeAutoStopHandler: (@MainActor (AutoStopReason) -> Void)?
     private var startDate: Date?
@@ -207,16 +211,35 @@ final class MacAudioRecorder {
 
     /// Pre-warms `AVAudioEngine` (graph + tap + `prepare()`) without starting hardware capture
     /// so Push-to-Talk starts immediately without cutting the first syllable or showing the mic dot while idle.
+    /// Automatically tears down the engine after 150s of inactivity.
     func prepareIfAuthorized() {
-        guard Self.authorizationStatus == .authorized, !isRecording, engine == nil else { return }
-        _ = try? buildPreparedEngine()
+        guard Self.authorizationStatus == .authorized, !isRecording else { return }
+        if engine != nil {
+            scheduleIdleTeardown()
+            return
+        }
+        if (try? buildPreparedEngine()) != nil {
+            scheduleIdleTeardown()
+        }
     }
 
     func teardownEngine() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         configRecoveryTask?.cancel()
         configRecoveryTask = nil
         activeAutoStopHandler = nil
         teardownEngineOnly()
+    }
+
+    private func scheduleIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.idleTeardownSeconds))
+            guard !Task.isCancelled, let self, !self.isRecording else { return }
+            self.idleTeardownTask = nil
+            self.teardownEngineOnly()
+        }
     }
 
     private func teardownEngineOnly() {
@@ -261,6 +284,8 @@ final class MacAudioRecorder {
         autoStopOnSilence: Bool,
         onAutoStop: @escaping @MainActor (AutoStopReason) -> Void
     ) throws {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         configRecoveryTask?.cancel()
         configRecoveryTask = nil
         activeAutoStopHandler = onAutoStop
@@ -277,7 +302,6 @@ final class MacAudioRecorder {
 
         startDate = Date()
         elapsedSeconds = 0
-        normalizedPower = 0
         recentPowers = Array(repeating: 0.08, count: 9)
         self.autoStopOnSilence = autoStopOnSilence
         speechMonitor = SpeechActivityMonitor(
@@ -314,17 +338,9 @@ final class MacAudioRecorder {
         stopAndWarmEngine()
         startDate = nil
         isRecording = false
-        normalizedPower = 0
         recentPowers = Array(repeating: 0.08, count: 9)
 
-        guard pcmData.count >= 1600 else {
-            throw MacAudioRecorderError.emptyAudio
-        }
-        guard SpeechActivityMonitor.containsSpeech(inPCM16: pcmData) else {
-            throw MacAudioRecorderError.emptyAudio
-        }
-        let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcmData, sampleRate: 16_000)
-        return MacRecordedAudio(data: wavData, durationSeconds: duration)
+        return try await Self.processCapturedPCMOffMainActor(pcmData: pcmData, durationSeconds: duration)
     }
 
     func cancelRecording() {
@@ -339,7 +355,6 @@ final class MacAudioRecorder {
         startDate = nil
         isRecording = false
         elapsedSeconds = 0
-        normalizedPower = 0
         recentPowers = Array(repeating: 0.08, count: 9)
     }
 
@@ -392,9 +407,11 @@ final class MacAudioRecorder {
     private func stopAndWarmEngine() {
         guard let engine else { return }
         engine.stop()
-        // Keep the graph prepared for instant next start without keeping the mic active
+        // Keep the graph prepared for instant next start without keeping the mic active,
+        // and automatically tear down after 150 s of inactivity.
         if engine.inputNode.outputFormat(forBus: 0).sampleRate > 0 {
             engine.prepare()
+            scheduleIdleTeardown()
         } else {
             teardownEngineOnly()
         }
@@ -476,17 +493,18 @@ final class MacAudioRecorder {
             while !Task.isCancelled {
                 guard let self, self.isRecording else { break }
                 let nowDate = Date()
-                if let start = self.startDate {
-                    self.elapsedSeconds = nowDate.timeIntervalSince(start)
+                let exactElapsed = self.startDate.map { nowDate.timeIntervalSince($0) } ?? self.elapsedSeconds
+                let wholeSeconds = floor(max(0, exactElapsed))
+                if wholeSeconds != self.elapsedSeconds {
+                    self.elapsedSeconds = wholeSeconds
                 }
                 let power = self.captureBox.currentPower()
-                self.normalizedPower = power
                 var bars = self.recentPowers
                 bars.removeFirst()
                 bars.append(max(0.08, min(1.0, power * 1.15)))
                 self.recentPowers = bars
 
-                if self.elapsedSeconds >= limit {
+                if exactElapsed >= limit {
                     onAutoStop(.maxDurationReached)
                     return
                 }
@@ -511,5 +529,146 @@ final class MacAudioRecorder {
                 try? await Task.sleep(for: .milliseconds(65))
             }
         }
+    }
+
+    nonisolated private static func processCapturedPCMOffMainActor(
+        pcmData: Data,
+        durationSeconds: TimeInterval
+    ) async throws -> MacRecordedAudio {
+        try await Task.detached(priority: .userInitiated) {
+            guard pcmData.count >= 1600 else {
+                throw MacAudioRecorderError.emptyAudio
+            }
+            guard SpeechActivityMonitor.containsSpeech(inPCM16: pcmData) else {
+                throw MacAudioRecorderError.emptyAudio
+            }
+            if durationSeconds >= Self.m4aCompressionThresholdSeconds,
+               let m4aData = encodeM4A(pcm16MonoData: pcmData)
+            {
+                return MacRecordedAudio(data: m4aData, audioFormat: "m4a", durationSeconds: durationSeconds)
+            }
+            let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcmData, sampleRate: 16_000)
+            return MacRecordedAudio(data: wavData, audioFormat: "wav", durationSeconds: durationSeconds)
+        }.value
+    }
+
+    nonisolated private static func encodeM4A(pcm16MonoData: Data) -> Data? {
+        let bytesPerFrame = MemoryLayout<Int16>.size
+        let totalFrames = pcm16MonoData.count / bytesPerFrame
+        guard totalFrames > 0 else { return nil }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("talkflow-dictation-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        var outputFormat = AudioStreamBasicDescription(
+            mSampleRate: 16_000,
+            mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: 1024,
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+
+        var extFile: ExtAudioFileRef?
+        let createStatus = ExtAudioFileCreateWithURL(
+            tempURL as CFURL,
+            kAudioFileM4AType,
+            &outputFormat,
+            nil,
+            AudioFileFlags.eraseFile.rawValue,
+            &extFile
+        )
+        guard createStatus == noErr, let file = extFile else {
+            return nil
+        }
+
+        var disposed = false
+        defer {
+            if !disposed {
+                ExtAudioFileDispose(file)
+            }
+        }
+
+        var clientFormat = AudioStreamBasicDescription(
+            mSampleRate: 16_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(bytesPerFrame),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(bytesPerFrame),
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        let clientStatus = ExtAudioFileSetProperty(
+            file,
+            kExtAudioFileProperty_ClientDataFormat,
+            UInt32(MemoryLayout<AudioStreamBasicDescription>.size),
+            &clientFormat
+        )
+        guard clientStatus == noErr else { return nil }
+
+        var converter: AudioConverterRef?
+        var converterSize = UInt32(MemoryLayout<AudioConverterRef?>.size)
+        if ExtAudioFileGetProperty(file, kExtAudioFileProperty_AudioConverter, &converterSize, &converter) == noErr,
+           let converter
+        {
+            var bitRate: UInt32 = 32_000
+            let bitRateStatus = AudioConverterSetProperty(
+                converter,
+                kAudioConverterEncodeBitRate,
+                UInt32(MemoryLayout<UInt32>.size),
+                &bitRate
+            )
+            if bitRateStatus == noErr {
+                // Tell ExtAudioFile the converter settings changed so they are applied.
+                var nullConfig: UnsafeRawPointer?
+                ExtAudioFileSetProperty(
+                    file,
+                    kExtAudioFileProperty_ConverterConfig,
+                    UInt32(MemoryLayout<UnsafeRawPointer?>.size),
+                    &nullConfig
+                )
+            }
+        }
+
+        let writeStatus: OSStatus = pcm16MonoData.withUnsafeBytes { rawBuffer in
+            guard let basePtr = rawBuffer.baseAddress else { return -1 }
+            let chunkFrames = 8192
+            var frameOffset = 0
+            while frameOffset < totalFrames {
+                let framesToWrite = min(chunkFrames, totalFrames - frameOffset)
+                let byteOffset = frameOffset * bytesPerFrame
+                let byteCount = framesToWrite * bytesPerFrame
+                var bufferList = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: UInt32(byteCount),
+                        mData: UnsafeMutableRawPointer(mutating: basePtr.advanced(by: byteOffset))
+                    )
+                )
+                let status = ExtAudioFileWrite(file, UInt32(framesToWrite), &bufferList)
+                if status != noErr {
+                    return status
+                }
+                frameOffset += framesToWrite
+            }
+            return noErr
+        }
+        guard writeStatus == noErr else { return nil }
+
+        let disposeStatus = ExtAudioFileDispose(file)
+        disposed = true
+        guard disposeStatus == noErr else { return nil }
+
+        guard let encoded = try? Data(contentsOf: tempURL), encoded.count > 128 else {
+            return nil
+        }
+        return encoded
     }
 }

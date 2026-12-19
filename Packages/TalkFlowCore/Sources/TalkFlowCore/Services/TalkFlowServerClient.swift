@@ -223,7 +223,8 @@ public struct TalkFlowServerClient: Sendable {
         systemPrompt: String,
         device: String,
         durationSeconds: TimeInterval,
-        app: String? = nil
+        app: String? = nil,
+        audioFormat: String = "wav"
     ) async throws -> ServerTranscriptionResult {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -254,8 +255,11 @@ public struct TalkFlowServerClient: Sendable {
         }
 
         body.append(Data("--\(boundary)\r\n".utf8))
-        body.append(Data("Content-Disposition: form-data; name=\"audio\"; filename=\"dictation.wav\"\r\n".utf8))
-        body.append(Data("Content-Type: audio/wav\r\n\r\n".utf8))
+        let ext = audioFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fileExt = ext.isEmpty ? "wav" : ext
+        let mimeType = TranscriptionClient.audioMimeType(for: fileExt)
+        body.append(Data("Content-Disposition: form-data; name=\"audio\"; filename=\"dictation.\(fileExt)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
         body.append(audioData)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
@@ -537,14 +541,19 @@ public struct TalkFlowServerClient: Sendable {
         baseURL: String,
         token: String,
         limit: Int = 50,
-        offset: Int = 0
+        offset: Int = 0,
+        updatedSince: Date? = nil
     ) async throws -> MeetingCloudListPage {
         let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/meetings")
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
-        components?.queryItems = [
+        var queryItems = [
             URLQueryItem(name: "limit", value: String(max(1, limit))),
             URLQueryItem(name: "offset", value: String(max(0, offset))),
         ]
+        if let updatedSince {
+            queryItems.append(URLQueryItem(name: "updated_since", value: Self.iso8601String(from: updatedSince)))
+        }
+        components?.queryItems = queryItems
         guard let url = components?.url else {
             throw TranscriptionError.invalidResponse
         }
@@ -578,11 +587,8 @@ public struct TalkFlowServerClient: Sendable {
             path: "/v1/meetings/\(record.id.uuidString.lowercased())"
         )
 
-        let isoFormatter = ISO8601DateFormatter()
-        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
         let payload = ServerMeetingUpsertRequestWire(
-            created_at: isoFormatter.string(from: record.createdAt),
+            created_at: Self.iso8601String(from: record.createdAt),
             source_file_name: record.sourceFileName,
             duration_seconds: record.durationSeconds,
             participants: record.participants.map { MeetingParticipantWire(name: $0.name, role: $0.role) },
@@ -736,7 +742,8 @@ public struct TalkFlowServerClient: Sendable {
         token: String,
         limit: Int = 200,
         offset: Int = 0,
-        query: String? = nil
+        query: String? = nil,
+        since: String? = nil
     ) async throws -> ServerHistoryListResponse {
         let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/history")
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
@@ -747,6 +754,10 @@ public struct TalkFlowServerClient: Sendable {
         let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmedQuery.isEmpty {
             queryItems.append(URLQueryItem(name: "q", value: trimmedQuery))
+        }
+        let trimmedSince = since?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedSince.isEmpty {
+            queryItems.append(URLQueryItem(name: "since", value: trimmedSince))
         }
         components?.queryItems = queryItems
         guard let url = components?.url else {
@@ -812,6 +823,21 @@ public struct TalkFlowServerClient: Sendable {
         } catch {
             throw TranscriptionError.invalidResponse
         }
+    }
+
+    /// Best-effort `GET /health` that opens the TLS/HTTP2 connection while the user is still speaking.
+    public func warmUpConnection(baseURL: String) async {
+        guard let endpoint = try? Self.endpointURL(baseURL: baseURL, path: "/health") else { return }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5
+        _ = try? await session.data(for: request)
+    }
+
+    private static let iso8601Style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
+    static func iso8601String(from date: Date) -> String {
+        date.formatted(iso8601Style)
     }
 
     // MARK: - HTTP

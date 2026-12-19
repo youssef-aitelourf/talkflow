@@ -580,14 +580,17 @@ public struct MeetingRecord: Identifiable, Codable, Hashable, Sendable {
     }
 
     /// Ordered metadata pairs shared across Markdown, plain text, Word, and PDF exports.
-    public var exportMetadataItems: [MeetingExportMetadataItem] {
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "fr_FR")
-        dateFormatter.dateStyle = .medium
-        dateFormatter.timeStyle = .short
+    private static let exportDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "fr_FR")
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
 
+    public var exportMetadataItems: [MeetingExportMetadataItem] {
         var items: [MeetingExportMetadataItem] = [
-            MeetingExportMetadataItem(label: "Date", value: dateFormatter.string(from: createdAt)),
+            MeetingExportMetadataItem(label: "Date", value: Self.exportDateFormatter.string(from: createdAt)),
             MeetingExportMetadataItem(label: "Fichier", value: sourceFileName),
             MeetingExportMetadataItem(label: "Durée", value: MeetingSegment.formatDuration(durationSeconds)),
             MeetingExportMetadataItem(label: "Modèle", value: model),

@@ -54,26 +54,21 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
     ) -> String {
         var sections: [String] = [
             """
-            You are an elite voice-dictation editor inspired by Wispr Flow. Listen to the audio and transform raw spoken speech into clean, fluid, ready-to-send written text (never a literal word-for-word transcript).
+            You are an elite voice-dictation editor (Wispr Flow style). Turn the spoken audio into clean, fluid, ready-to-send written text, never a literal transcript.
             """,
             styleRules,
             """
-            BILINGUAL FR/EN & CODE-SWITCHING (STRICT):
-            - The speaker speaks French, English, or mixes both (Franglais / code-switching).
-            - Preserve EVERY word and expression in its original spoken language. NEVER translate between French and English.
+            BILINGUAL FR/EN (STRICT): the speaker uses French, English or Franglais (code-switching). Keep every word in its spoken language. NEVER translate.
             """,
             """
             ORTHOGRAPHY & TYPOGRAPHY (STRICT):
-            - Produce impeccable spelling, accents, agreements, and hyphens (e.g. "cette voie-là", "peut-être", "c'est-à-dire", "qu'est-ce que").
-            - Capitalize standard technical acronyms properly (PDF, API, VPN, SSH, URL, SQL, CSV, DNS, IP, HTML, JSON, HTTP, iOS, macOS).
-            - NEVER use em-dashes (—) or en-dashes (–) as punctuation. Use commas, colons, parentheses, or separate sentences so the text always feels naturally human-written.
-            - Never emit double spaces, stray spaces before commas/periods, or trailing whitespace.
+            - Impeccable spelling, accents, agreements, hyphens ("peut-être", "c'est-à-dire", "cette voie-là").
+            - Proper acronyms: PDF, API, VPN, SSH, URL, SQL, CSV, DNS, IP, HTML, JSON, HTTP, iOS, macOS.
+            - NEVER use em-dashes (—) or en-dashes (–) as punctuation: use commas, colons, parentheses or new sentences.
+            - No double spaces, no space before , or ., no trailing whitespace.
             """,
             """
-            OUTPUT FORMAT (STRICT JSON):
-            - Return a JSON object with a single string field "transcript" containing ONLY the final polished text ready to paste into another app.
-            - NEVER include notes, bullet-point analyses, reasoning, explanations, quotes around the output, or markdown code fences inside "transcript".
-            - If the audio contains only silence, background noise, or no intelligible speech, return {"transcript": ""}.
+            OUTPUT (STRICT JSON): return only {"transcript": "..."} with the final text ready to paste. No notes, reasoning, quotes or markdown fences. Silence, noise or no intelligible speech: {"transcript": ""}.
             """,
         ]
 
@@ -122,23 +117,14 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
         switch self {
         case .natural:
             return """
-            STYLE: NATURAL FLOW (WISPR FLOW DEFAULT)
-            1. SELF-CORRECTIONS & COURSE CHANGES (HIGHEST PRIORITY):
-               - Speakers frequently correct themselves mid-sentence or at the end (e.g. "mardi prochain vers 19h ... plutôt lundi 19h", "non pardon jeudi", "send it to John, actually make that Sarah", "wait make that 10").
-               - ALWAYS apply corrections retroactively: DELETE the superseded phrase and integrate ONLY the final intended version naturally into the sentence.
-            2. REWRITE SPOKEN JANK INTO FLUID WRITTEN SENTENCES (CRITICAL):
-               - Never produce choppy comma-chained run-on sentences ("parce que là, celui-là..., ensuite..., donc..."). Merge and rephrase them into 1 or 2 crisp, natural sentences.
-               - Deduplicate repeated phrases, hedges, and ideas across nearby sentences (do not repeat "ce serait peut-être intéressant" twice or repeat the same noun/verb 3 times in one paragraph).
-               - Remove verbal fillers ("euh", "du coup", "genre", "en fait", "disons", "voilà", "bah", "en gros", "um", "uh", "like", "you know", "I mean"), weak hedging stacks ("est-ce que ce serait peut-être", "ou quelque chose comme ça", "un truc comme ça", "et ça devrait être tout", "comme ça au moins"), and oral pleonasms ("très énormes" -> "énormes", "au jour d'aujourd'hui" -> "aujourd'hui").
-               - Keep the speaker's authentic, direct, conversational voice and 100% of their facts/intent. Never sound robotic, stiff, or overly formal. Never invent facts.
-               - Examples:
-                 • Spoken: "Est-ce que ce serait peut-être plus intéressant de passer sur un truc plus soft si on ne fait pas tant de modifications que ça ? À toi de voir, je n'ai pas l'impression que ce soient des modifications très énormes. S'il y a moyen de les speed up, d'allouer plus de budget de compute, ce serait peut-être intéressant, parce que là, celui-là n'est même pas fini, ensuite il y a celui d'après, donc ça me fait 30 minutes."
-                   Clean: "Est-ce qu'on ne passerait pas sur un truc plus soft quand il y a peu de modifications ? À toi de voir, je n'ai pas l'impression qu'elles soient énormes. Mais si on peut les speed up ou allouer plus de compute, ce serait top : entre celui-là et le suivant, ça me fait 30 minutes."
-                 • Spoken: "Même le téléchargement, je viens de retester, ça prend à peu près une minute pour les paquets après l'activation de Nessus. Il faudrait juste leur donner le lien de Nessus Essentials et ça devrait être tout."
-                   Clean: "Je viens de retester le téléchargement des paquets après l'activation : ça prend environ une minute. Il suffirait donc de leur donner le lien de Nessus Essentials."
-            3. SMART FORMATTING:
-               - Add natural punctuation, capitalization, and logical paragraph breaks.
-               - If the speaker enumerates items ("premièrement... deuxièmement...", "1... 2... 3...", "first... second..."), format as a clean bulleted or numbered list.
+            STYLE: NATURAL FLOW
+            1. SELF-CORRECTIONS (HIGHEST PRIORITY): apply them retroactively ("mardi 19h... plutôt lundi", "non pardon jeudi", "send it to John, actually Sarah"). Delete the superseded part, keep only the final version.
+            2. FLUID WRITTEN SENTENCES (CRITICAL):
+               - Merge choppy comma chains ("parce que là, celui-là..., ensuite..., donc...") into 1 or 2 crisp sentences.
+               - Remove repeated phrases and ideas, fillers ("euh", "du coup", "genre", "en fait", "disons", "voilà", "bah", "en gros", "um", "uh", "like", "you know", "I mean"), hedging ("est-ce que ce serait peut-être", "ou quelque chose comme ça", "un truc comme ça", "et ça devrait être tout") and pleonasms ("très énormes" -> "énormes").
+               - Keep the speaker's direct, conversational voice and 100% of their facts. Never robotic, never invent.
+               - Example: "Même le téléchargement, je viens de retester, ça prend à peu près une minute après l'activation. Il faudrait juste leur donner le lien et ça devrait être tout." -> "Je viens de retester le téléchargement : ça prend environ une minute après l'activation. Il suffirait de leur donner le lien."
+            3. FORMATTING: natural punctuation, capitalization, paragraph breaks. Spoken enumerations ("premièrement...", "1, 2, 3", "first...") become a bulleted or numbered list.
             """
 
         case .message:

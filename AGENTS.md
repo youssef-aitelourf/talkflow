@@ -4,7 +4,7 @@ Application personnelle de dictée vocale (FR/EN/franglais) et de transcription/
 
 ## Stack
 
-- **Cœur partagé** : Swift 6 / SwiftPM (`Packages/TalkFlowCore`, iOS 17+ & macOS 14+, Swift Testing — 139 tests).
+- **Cœur partagé** : Swift 6 / SwiftPM (`Packages/TalkFlowCore`, iOS 17+ & macOS 14+, Swift Testing — 150 tests).
 - **iPhone** : `TalkFlowApp` (SwiftUI) + `TalkFlowKeyboard` (**UIKit pur, zéro SwiftUI**), projet généré par XcodeGen (`project.yml`).
 - **macOS** : `TalkFlowMac` (SwiftUI + AppKit `NSPanel`, SwiftPM, build local).
 - **Backend voisin** : `../talkflow-api` (FastAPI + SQLite + Docker derrière Caddy sur Contabo).

@@ -30,12 +30,13 @@ final class FloatingHUDController {
     private let viewModel: MacDictationViewModel
     private var entries: [HUDPanelEntry] = []
     private var isShowing = false
+    /// Panels (and their SwiftUI hosting views) are created lazily at the first `show()`.
+    private var hasCreatedPanels = false
     private var visibilityGeneration: UInt64 = 0
     private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
 
     init(viewModel: MacDictationViewModel) {
         self.viewModel = viewModel
-        syncPanelsWithScreens()
 
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -55,6 +56,7 @@ final class FloatingHUDController {
     }
 
     func show() {
+        hasCreatedPanels = true
         isShowing = true
         visibilityGeneration &+= 1
         let expectedGeneration = visibilityGeneration
@@ -107,6 +109,7 @@ final class FloatingHUDController {
     }
 
     private func handleScreenParametersChanged() {
+        guard hasCreatedPanels else { return }
         syncPanelsWithScreens()
         guard isShowing else { return }
 
@@ -249,7 +252,11 @@ private struct FloatingHUDView: View {
             case .idle, .starting:
                 if let toast = viewModel.hudToastMessage {
                     pillContainer {
-                        toastPill(message: toast, isError: viewModel.hudToastIsError)
+                        toastPill(
+                            message: toast,
+                            isError: viewModel.hudToastIsError,
+                            action: viewModel.hudToastAction
+                        )
                     }
                 } else {
                     EmptyView()
@@ -264,13 +271,18 @@ private struct FloatingHUDView: View {
             .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.94)))
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .fill(Color.black.opacity(0.42))
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                     )
             )
-            .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 6)
+            .environment(\.colorScheme, .dark)
+            .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 5)
             .padding(.horizontal, HUDLayout.horizontalShadowPadding)
             .padding(.top, HUDLayout.topShadowPadding)
             .padding(.bottom, HUDLayout.bottomShadowPadding)
@@ -294,20 +306,11 @@ private struct FloatingHUDView: View {
                 .fill(Color.red)
                 .frame(width: 8, height: 8)
 
-            // Live 9-bar voice waveform
-            HStack(spacing: 3) {
-                ForEach(Array(viewModel.recorder.recentPowers.enumerated()), id: \.offset) { _, power in
-                    Capsule()
-                        .fill(Color.white)
-                        .frame(width: 3, height: max(5, CGFloat(power) * 24))
-                        .animation(.easeOut(duration: 0.08), value: power)
-                }
-            }
-            .frame(height: 24)
+            // Live 9-bar voice waveform (isolated: only this small view re-renders at the metering rate)
+            HUDWaveformView(recorder: viewModel.recorder)
 
-            Text(formattedDuration(viewModel.recorder.elapsedSeconds))
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.88))
+            // Elapsed time (refreshed at 1 Hz by the recorder, isolated as well)
+            HUDDurationLabel(recorder: viewModel.recorder)
 
             if handsFree {
                 Text("Mains libres")
@@ -356,25 +359,82 @@ private struct FloatingHUDView: View {
         .padding(.horizontal, 6)
     }
 
-    private func toastPill(message: String, isError: Bool) -> some View {
-        HStack(alignment: isError ? .top : .center, spacing: 8) {
+    @ViewBuilder
+    private func toastPill(message: String, isError: Bool, action: MacHUDToastAction?) -> some View {
+        let content = HStack(alignment: isError ? .top : .center, spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(isError ? .orange : .green)
                 .padding(.top, isError ? 1 : 0)
-            Text(message)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.white)
-                .lineLimit(isError ? 2 : 1)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: !isError, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(message)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(isError ? 2 : 1)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: !isError, vertical: true)
+                if let hint = Self.actionHint(for: action) {
+                    Text(hint)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
         }
         .frame(maxWidth: isError ? 410 : nil, alignment: .leading)
         .padding(.horizontal, 4)
+
+        if action != nil {
+            Button {
+                viewModel.performToastAction()
+            } label: {
+                content.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(Self.actionHint(for: action) ?? "")
+        } else {
+            content
+        }
     }
 
-    private func formattedDuration(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
-        return String(format: "%d:%02d", total / 60, total % 60)
+    private static func actionHint(for action: MacHUDToastAction?) -> String? {
+        switch action {
+        case .openHub: "Cliquer pour ouvrir TalkFlow"
+        case .retryPending: "Cliquer pour réessayer"
+        case nil: nil
+        }
+    }
+}
+
+/// 9-bar waveform drawn in a single `Canvas` (no per-bar view / implicit animation).
+private struct HUDWaveformView: View {
+    let recorder: MacAudioRecorder
+
+    private static let barWidth: CGFloat = 3
+    private static let barSpacing: CGFloat = 3
+    private static let height: CGFloat = 24
+
+    var body: some View {
+        let powers = recorder.recentPowers
+        let width = CGFloat(powers.count) * Self.barWidth + CGFloat(max(0, powers.count - 1)) * Self.barSpacing
+        Canvas { context, size in
+            for (index, power) in powers.enumerated() {
+                let barHeight = max(5, CGFloat(power) * size.height)
+                let x = CGFloat(index) * (Self.barWidth + Self.barSpacing)
+                let rect = CGRect(x: x, y: (size.height - barHeight) / 2, width: Self.barWidth, height: barHeight)
+                context.fill(Path(roundedRect: rect, cornerRadius: Self.barWidth / 2), with: .color(.white))
+            }
+        }
+        .frame(width: width, height: Self.height)
+    }
+}
+
+private struct HUDDurationLabel: View {
+    let recorder: MacAudioRecorder
+
+    var body: some View {
+        let total = max(0, Int(recorder.elapsedSeconds))
+        Text(String(format: "%d:%02d", total / 60, total % 60))
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.88))
     }
 }

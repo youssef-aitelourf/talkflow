@@ -222,7 +222,8 @@ final class WebAudioCapture: NSObject {
         if (track) track.onended = () => interrupted('track-ended');
         context = new AudioContext({ latencyHint: 'interactive' });
         await context.resume();
-        processor = context.createScriptProcessor(1024, 1, 1);
+        // 4096 frames (~85 ms) per callback: 4x fewer base64 messages across the WebKit IPC bridge.
+        processor = context.createScriptProcessor(4096, 1, 1);
         sink = context.createGain();
         sink.gain.value = 0;
         processor.connect(sink);

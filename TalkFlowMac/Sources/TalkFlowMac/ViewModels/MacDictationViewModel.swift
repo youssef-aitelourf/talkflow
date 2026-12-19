@@ -32,6 +32,31 @@ enum MacDictationState: Equatable {
     }
 }
 
+/// Action triggered when the user clicks a floating HUD toast.
+enum MacHUDToastAction: Equatable {
+    case openHub(MacSidebarTab?)
+    case retryPending(UUID)
+}
+
+/// Serializes `PendingAudioStore` disk access on a dedicated queue so the `MainActor`
+/// (which also drives the `CGEventTap` hotkeys) never blocks on file I/O.
+private final class PendingAudioIO: @unchecked Sendable {
+    let store: PendingAudioStore
+    private let queue = DispatchQueue(label: "com.youssef.talkflow.mac.pending-audio", qos: .userInitiated)
+
+    init(store: PendingAudioStore) {
+        self.store = store
+    }
+
+    func run<T: Sendable>(_ work: @escaping @Sendable (PendingAudioStore) -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: work(self.store))
+            }
+        }
+    }
+}
+
 enum MacConnectionTestState: Equatable {
     case idle
     case testing
@@ -48,7 +73,7 @@ final class MacDictationViewModel {
     private let secretStore: any SecretStoring
     private let client: TranscriptionClient
     private let historyStore: TranscriptionHistoryStore
-    private let pendingAudioStore: PendingAudioStore
+    private let pendingIO: PendingAudioIO
     private let settingsStore: TranscriptionSettingsStore
     private let serverAccountStore: ServerAccountSnapshotStore
     private let statsCacheStore: ServerStatsCacheStore
@@ -58,6 +83,9 @@ final class MacDictationViewModel {
     private static let autoStopSilenceKey = "talkflow.mac.autoStopSilence.v1"
     private static let apiKeysPurgedKey = "talkflow.mac.serverOnlyAPIKeysPurged.v1"
     private static let pendingAudioAppsKey = "talkflow.mac.pendingAudioApps.v1"
+    /// Minimum delay between two server refreshes triggered by tab changes.
+    private static let syncTTL: TimeInterval = 45
+    private static let prewarmMinInterval: TimeInterval = 8
 
     var settings: TranscriptionSettings {
         didSet {
@@ -79,12 +107,19 @@ final class MacDictationViewModel {
     }
 
     private(set) var state: MacDictationState = .idle
-    private(set) var history: [TranscriptionRecord]
+    private(set) var history: [TranscriptionRecord] {
+        didSet {
+            totalWordCount = Self.wordCount(of: history)
+        }
+    }
+    /// Cached total of words across `history` (recomputed only when history changes).
+    private(set) var totalWordCount: Int = 0
     private(set) var pendingAudios: [PendingAudioRecord]
     private(set) var retryingPendingID: UUID?
     private(set) var currentText: String = ""
     private(set) var hudToastMessage: String?
     private(set) var hudToastIsError: Bool = false
+    private(set) var hudToastAction: MacHUDToastAction?
     private(set) var isServerLoggedIn: Bool = false
     private(set) var serverUser: ServerUser?
     private(set) var availableServerModels: [ServerModel] = []
@@ -94,6 +129,8 @@ final class MacDictationViewModel {
     private(set) var statsErrorMessage: String?
     /// Tab the main window should show (set by the menu bar "Se connecter" entry).
     var requestedTab: MacSidebarTab?
+    /// Tab currently displayed in the Hub (used by ⌘R). Not observed: no view depends on it.
+    @ObservationIgnored var activeTab: MacSidebarTab = .home
     private(set) var hasMicrophonePermission: Bool = false
     private(set) var hasAccessibilityPermission: Bool = false
     private(set) var isEventTapActive: Bool = false
@@ -102,7 +139,14 @@ final class MacDictationViewModel {
 
     private var toastClearTask: Task<Void, Never>?
     var onClearServerSession: (() -> Void)?
+    /// Opens (or focuses) the Hub window; wired by the app delegate. The tab is optional.
+    @ObservationIgnored var onOpenHub: ((MacSidebarTab?) -> Void)?
     private var permissionPollTask: Task<Void, Never>?
+    private var pendingIOSeq: UInt64 = 0
+    private var pendingAppliedSeq: UInt64 = 0
+    private var lastHistorySync: Date?
+    private var lastStatsSync: Date?
+    private var lastPrewarm: Date?
     private var transcriptionTask: Task<Void, Never>?
     private var startGeneration: UInt64 = 0
     private var transcriptionGeneration: UInt64 = 0
@@ -111,12 +155,22 @@ final class MacDictationViewModel {
     private var cachedServerToken: String?
     /// Localized name of the frontmost app when the current dictation started.
     private var dictationTargetApp: String?
+    /// PID of the frontmost app when the current dictation started (paste is skipped if it changed).
+    private var dictationTargetPID: pid_t?
     @ObservationIgnored nonisolated(unsafe) private var appActiveObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var accessibilityObserver: NSObjectProtocol?
 
     deinit {
         if let appActiveObserver {
             NotificationCenter.default.removeObserver(appActiveObserver)
         }
+        if let accessibilityObserver {
+            DistributedNotificationCenter.default().removeObserver(accessibilityObserver)
+        }
+    }
+
+    private static func wordCount(of records: [TranscriptionRecord]) -> Int {
+        records.reduce(0) { $0 + $1.wordCount }
     }
 
     init(
@@ -135,7 +189,7 @@ final class MacDictationViewModel {
         self.serverAccountStore = serverAccountStore
         self.client = client
         self.historyStore = historyStore
-        self.pendingAudioStore = pendingAudioStore
+        self.pendingIO = PendingAudioIO(store: pendingAudioStore)
         self.settingsStore = settingsStore
         var loadedSettings = settingsStore.load()
         Self.applyAccountOnlyMode(
@@ -144,7 +198,9 @@ final class MacDictationViewModel {
             secretStore: secretStore
         )
         self.settings = loadedSettings
-        self.history = historyStore.load()
+        let loadedHistory = historyStore.load()
+        self.history = loadedHistory
+        self.totalWordCount = Self.wordCount(of: loadedHistory)
         self.pendingAudios = pendingAudioStore.load()
 
         if let rawPreset = UserDefaults.standard.string(forKey: Self.hotkeyPresetKey),
@@ -178,8 +234,7 @@ final class MacDictationViewModel {
         hotkeyMonitor.preset = hotkeyPreset
         hotkeyMonitor.start()
         isEventTapActive = hotkeyMonitor.isUsingEventTap
-        installAppActiveObserver()
-        startPermissionWatcherIfNeeded()
+        installPermissionObservers()
         Task {
             await refreshServerAccount()
             await refreshServerHistory()
@@ -190,6 +245,10 @@ final class MacDictationViewModel {
         if let appActiveObserver {
             NotificationCenter.default.removeObserver(appActiveObserver)
             self.appActiveObserver = nil
+        }
+        if let accessibilityObserver {
+            DistributedNotificationCenter.default().removeObserver(accessibilityObserver)
+            self.accessibilityObserver = nil
         }
         permissionPollTask?.cancel()
         permissionPollTask = nil
@@ -233,8 +292,9 @@ final class MacDictationViewModel {
 
     func refreshPermissions() {
         let micAuthorized = (MacAudioRecorder.authorizationStatus == .authorized)
+        let micJustAuthorized = micAuthorized && !hasMicrophonePermission
         hasMicrophonePermission = micAuthorized
-        if micAuthorized {
+        if micJustAuthorized {
             recorder.prepareIfAuthorized()
         }
         let trusted = TextInjector.isAccessibilityTrusted
@@ -267,7 +327,9 @@ final class MacDictationViewModel {
         }
     }
 
-    private func installAppActiveObserver() {
+    /// Reacts to app activation (user coming back from System Settings) and to the system-wide
+    /// Accessibility trust change notification instead of polling forever.
+    private func installPermissionObservers() {
         if let appActiveObserver {
             NotificationCenter.default.removeObserver(appActiveObserver)
         }
@@ -277,6 +339,21 @@ final class MacDictationViewModel {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.refreshPermissions()
+            }
+        }
+
+        if let accessibilityObserver {
+            DistributedNotificationCenter.default().removeObserver(accessibilityObserver)
+        }
+        accessibilityObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.accessibility.api"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                // The trust database is updated slightly after the notification fires.
+                try? await Task.sleep(for: .milliseconds(400))
                 self?.refreshPermissions()
             }
         }
@@ -306,16 +383,19 @@ final class MacDictationViewModel {
         }
     }
 
+    /// Bounded polling (60 s max) started only after the user clicks "Autoriser";
+    /// notifications cover the rest of the time.
     private func startPermissionWatcherIfNeeded() {
         permissionPollTask?.cancel()
         guard !hasAccessibilityPermission || !hasMicrophonePermission else { return }
         permissionPollTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while !Task.isCancelled, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .seconds(2))
-                guard let self else { break }
+                guard let self, !Task.isCancelled else { return }
                 self.refreshPermissions()
                 if self.hasAccessibilityPermission && self.hasMicrophonePermission {
-                    break
+                    return
                 }
             }
         }
@@ -325,6 +405,10 @@ final class MacDictationViewModel {
 
     private func configureHotkeys() {
         hotkeyMonitor.preset = hotkeyPreset
+        hotkeyMonitor.onArming = { [weak self] in
+            // Fn is down: re-arm the (possibly torn down) audio engine so the first syllable isn't lost.
+            self?.recorder.prepareIfAuthorized()
+        }
         hotkeyMonitor.onStartRecording = { [weak self] handsFree in
             self?.beginStartRecording(handsFree: handsFree)
         }
@@ -377,17 +461,35 @@ final class MacDictationViewModel {
         }
     }
 
-    private static func resolveDictationTargetApp() -> String? {
-        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return nil }
+    private static func resolveDictationTarget() -> (name: String?, pid: pid_t?) {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return (nil, nil) }
         if let ownBundleID = Bundle.main.bundleIdentifier,
            frontmost.bundleIdentifier == ownBundleID
         {
-            return nil
+            return (nil, nil)
         }
         if frontmost.processIdentifier == ProcessInfo.processInfo.processIdentifier {
-            return nil
+            return (nil, nil)
         }
-        return frontmost.localizedName
+        return (frontmost.localizedName, frontmost.processIdentifier)
+    }
+
+    /// Fire-and-forget `GET /health` so the TLS handshake / connection is warm before the upload.
+    private func prewarmServerConnection() {
+        let now = Date()
+        if let lastPrewarm, now.timeIntervalSince(lastPrewarm) < Self.prewarmMinInterval { return }
+        var base = settings.resolvedTalkflowServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard let url = URL(string: base + "/health"),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              scheme == "https" || (scheme == "http" && (host == "127.0.0.1" || host == "localhost"))
+        else { return }
+        lastPrewarm = now
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 4
+        URLSession.shared.dataTask(with: request) { _, _, _ in }.resume()
     }
 
     func beginStartRecording(handsFree: Bool) {
@@ -399,10 +501,17 @@ final class MacDictationViewModel {
 
         guard isServerLoggedIn else {
             hotkeyMonitor.notifyExternalStop()
-            showToast("Se connecter — ouvre TalkFlow › Réglages › Compte", isError: true)
+            showToast(
+                "Se connecter — ouvre TalkFlow › Réglages › Compte",
+                isError: true,
+                action: .openHub(.settings)
+            )
             return
         }
-        dictationTargetApp = Self.resolveDictationTargetApp()
+        let target = Self.resolveDictationTarget()
+        dictationTargetApp = target.name
+        dictationTargetPID = target.pid
+        prewarmServerConnection()
 
         startGeneration &+= 1
         let generation = startGeneration
@@ -486,6 +595,7 @@ final class MacDictationViewModel {
         let style = settings.style
         let prompt = settings.effectiveSystemPrompt
         let targetApp = dictationTargetApp
+        let targetPID = dictationTargetPID
 
         transcriptionGeneration &+= 1
         let generation = transcriptionGeneration
@@ -494,6 +604,7 @@ final class MacDictationViewModel {
         transcriptionTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
+            // PCM -> speech check -> M4A/WAV encoding all happen off the MainActor inside the recorder.
             let audio: MacRecordedAudio
             do {
                 audio = try await self.recorder.stopRecording()
@@ -513,25 +624,29 @@ final class MacDictationViewModel {
             guard generation == self.transcriptionGeneration, !Task.isCancelled else { return }
 
             // Write-ahead: persist audio on disk before upload so a crash, cancel, or network failure never loses a dictation
-            let pendingRecord = self.pendingAudioStore.save(
-                audioData: audio.data,
-                durationSeconds: audio.durationSeconds,
+            let pendingRecord = await self.savePendingAudio(
+                audio: audio,
                 style: style,
-                audioFormat: "wav",
-                lastError: "En attente de transcription…",
-                sourceWasKeyboard: false
+                lastError: "En attente de transcription…"
             )
             if let pendingRecord {
                 self.savePendingApp(targetApp, for: pendingRecord.id)
-                self.activePendingAudioID = pendingRecord.id
-                self.pendingAudios = self.pendingAudioStore.load()
             }
+            guard generation == self.transcriptionGeneration, !Task.isCancelled else {
+                // Cancelled while the audio was being written: keep the file, flag it as cancelled.
+                if let pendingRecord {
+                    let id = pendingRecord.id
+                    self.updatePendingAudios { $0.updateError(id: id, message: "Transcription annulée") }
+                }
+                return
+            }
+            self.activePendingAudioID = pendingRecord?.id
 
             let apiKey = self.serverToken()
             do {
                 let output = try await self.client.transcribeDetailed(
                     audioData: audio.data,
-                    audioFormat: "wav",
+                    audioFormat: audio.audioFormat,
                     provider: provider,
                     model: model,
                     apiKey: apiKey,
@@ -546,8 +661,9 @@ final class MacDictationViewModel {
 
                 let text = output.text
                 if let pendingRecord {
-                    self.pendingAudios = self.pendingAudioStore.delete(id: pendingRecord.id)
-                    self.removePendingApp(for: pendingRecord.id)
+                    let id = pendingRecord.id
+                    self.updatePendingAudios { $0.delete(id: id) }
+                    self.removePendingApp(for: id)
                 }
                 self.activePendingAudioID = nil
                 self.transcriptionTask = nil
@@ -563,26 +679,20 @@ final class MacDictationViewModel {
                 )
                 self.history = self.historyStore.append(record)
                 self.state = .idle
-                Task {
-                    await self.refreshServerHistory()
-                    await self.refreshServerStats()
+                // The new record is already in the local history (with its server id): no need to
+                // re-download the last 200 items. Stats are only marked stale and refreshed lazily.
+                self.lastStatsSync = nil
+                if output.serverRecordID == nil {
+                    Task { await self.refreshServerHistory(force: true) }
                 }
 
-                let injection = self.textInjector.inject(text)
-                switch injection {
-                case .insertedDirectly, .pastedDirectly:
-                    self.syncHUDVisibility()
-                case .copiedToClipboardOnly:
-                    self.showToast("Copié — fais ⌘V (active Accessibilité pour coller auto)", isError: false)
-                }
+                self.deliver(text, targetPID: targetPID)
             } catch {
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                     if generation == self.transcriptionGeneration {
                         if let pendingRecord {
-                            self.pendingAudios = self.pendingAudioStore.updateError(
-                                id: pendingRecord.id,
-                                message: "Transcription annulée"
-                            )
+                            let id = pendingRecord.id
+                            self.updatePendingAudios { $0.updateError(id: id, message: "Transcription annulée") }
                         }
                         self.activePendingAudioID = nil
                         self.transcriptionTask = nil
@@ -593,31 +703,92 @@ final class MacDictationViewModel {
                 }
                 guard generation == self.transcriptionGeneration else { return }
                 self.handleServerSessionError(error)
+                let message = error.localizedDescription
+                var retryID: UUID?
                 if let pendingRecord {
-                    self.pendingAudios = self.pendingAudioStore.updateError(
-                        id: pendingRecord.id,
-                        message: error.localizedDescription
-                    )
+                    let id = pendingRecord.id
+                    retryID = id
+                    self.updatePendingAudios { $0.updateError(id: id, message: message) }
                 } else {
-                    let saved = self.pendingAudioStore.save(
-                        audioData: audio.data,
-                        durationSeconds: audio.durationSeconds,
-                        style: style,
-                        audioFormat: "wav",
-                        lastError: error.localizedDescription,
-                        sourceWasKeyboard: false
-                    )
+                    let saved = await self.savePendingAudio(audio: audio, style: style, lastError: message)
                     if let saved {
                         self.savePendingApp(targetApp, for: saved.id)
+                        retryID = saved.id
                     }
-                    self.pendingAudios = self.pendingAudioStore.load()
                 }
                 self.activePendingAudioID = nil
                 self.transcriptionTask = nil
                 self.state = .idle
-                self.showToast(error.localizedDescription, isError: true)
+                self.showToast(
+                    message,
+                    isError: true,
+                    action: retryID.map { .retryPending($0) } ?? .openHub(nil)
+                )
             }
         }
+    }
+
+    /// Inserts the transcription in the app that was frontmost when dictation started.
+    /// If the user switched app meanwhile, never paste blindly: copy and tell them.
+    private func deliver(_ text: String, targetPID: pid_t?) {
+        if let targetPID,
+           let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           frontPID != targetPID
+        {
+            textInjector.copyToClipboardOnly(text)
+            showToast("Copié — app changée", isError: false)
+            return
+        }
+
+        switch textInjector.inject(text) {
+        case .insertedDirectly, .pastedDirectly:
+            syncHUDVisibility()
+        case .copiedToClipboardOnly:
+            showToast("Copié — fais ⌘V (active Accessibilité pour coller auto)", isError: false)
+        case .blockedSecureField:
+            showToast("Copié — champ sécurisé, collage bloqué", isError: false)
+        }
+    }
+
+    // MARK: - Pending audio (disk I/O off the MainActor)
+
+    /// Applies a mutation of `PendingAudioStore` on the dedicated I/O queue and publishes the result.
+    /// Results are applied in call order thanks to a sequence number.
+    private func updatePendingAudios(_ work: @escaping @Sendable (PendingAudioStore) -> [PendingAudioRecord]) {
+        pendingIOSeq &+= 1
+        let seq = pendingIOSeq
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await self.pendingIO.run(work)
+            if seq >= self.pendingAppliedSeq {
+                self.pendingAppliedSeq = seq
+                self.pendingAudios = result
+            }
+        }
+    }
+
+    private func savePendingAudio(audio: MacRecordedAudio, style: DictationStyle, lastError: String) async -> PendingAudioRecord? {
+        pendingIOSeq &+= 1
+        let seq = pendingIOSeq
+        let data = audio.data
+        let duration = audio.durationSeconds
+        let format = audio.audioFormat
+        let (record, all) = await pendingIO.run { store in
+            let saved = store.save(
+                audioData: data,
+                durationSeconds: duration,
+                style: style,
+                audioFormat: format,
+                lastError: lastError,
+                sourceWasKeyboard: false
+            )
+            return (saved, store.load())
+        }
+        if seq >= pendingAppliedSeq {
+            pendingAppliedSeq = seq
+            pendingAudios = all
+        }
+        return record
     }
 
     func cancelRecording(toast: String? = nil) {
@@ -644,7 +815,7 @@ final class MacDictationViewModel {
         }
         let hadPendingAudio = (activePendingAudioID != nil)
         if let activeID = activePendingAudioID {
-            pendingAudios = pendingAudioStore.updateError(id: activeID, message: "Transcription annulée")
+            updatePendingAudios { $0.updateError(id: activeID, message: "Transcription annulée") }
             activePendingAudioID = nil
         }
         hotkeyMonitor.notifyExternalStop()
@@ -806,8 +977,8 @@ final class MacDictationViewModel {
         refreshLoginState()
         connectionTestState = .idle
         Task {
-            await refreshServerHistory()
-            await refreshServerStats()
+            await refreshServerHistory(force: true)
+            await refreshServerStats(force: true)
         }
     }
 
@@ -832,6 +1003,8 @@ final class MacDictationViewModel {
         historyStore.removeAll()
         history = []
         currentText = ""
+        lastHistorySync = nil
+        lastStatsSync = nil
         MeetingRecordStore().clearAll()
         onClearServerSession?()
         refreshLoginState()
@@ -910,8 +1083,13 @@ final class MacDictationViewModel {
         pb.setString(text, forType: .string)
     }
 
-    func refreshServerHistory() async {
+    /// Downloads `/v1/history` (200 items). Tab changes are throttled by a 45 s TTL; pass `force`
+    /// for explicit user refreshes.
+    func refreshServerHistory(force: Bool = false) async {
         guard isServerLoggedIn, !isLoadingHistory else { return }
+        if !force, let lastHistorySync, Date().timeIntervalSince(lastHistorySync) < Self.syncTTL {
+            return
+        }
         isLoadingHistory = true
         defer { isLoadingHistory = false }
         let token = serverToken()
@@ -924,6 +1102,7 @@ final class MacDictationViewModel {
             )
             let records = response.items.compactMap { ServerHistoryMapper.transcriptionRecord(from: $0) }
             history = historyStore.mergeWithServer(records)
+            lastHistorySync = Date()
         } catch {
             handleServerSessionError(error)
         }
@@ -968,13 +1147,16 @@ final class MacDictationViewModel {
     }
 
     /// Fetches `/v1/stats` for the current account; keeps the cached response when offline.
-    func refreshServerStats() async {
+    func refreshServerStats(force: Bool = false) async {
         guard isServerLoggedIn else {
             serverStats = nil
             statsErrorMessage = nil
             return
         }
         guard !isLoadingStats else { return }
+        if !force, serverStats != nil, let lastStatsSync, Date().timeIntervalSince(lastStatsSync) < Self.syncTTL {
+            return
+        }
         isLoadingStats = true
         defer { isLoadingStats = false }
         do {
@@ -987,6 +1169,7 @@ final class MacDictationViewModel {
             serverStats = fresh
             statsCacheStore.save(fresh)
             statsErrorMessage = nil
+            lastStatsSync = Date()
         } catch {
             handleServerSessionError(error)
             statsErrorMessage = error.localizedDescription
@@ -1027,14 +1210,16 @@ final class MacDictationViewModel {
 
     func retryPendingAudio(_ pending: PendingAudioRecord) async {
         guard retryingPendingID == nil else { return }
-        guard let audioData = pendingAudioStore.readAudioData(for: pending.id) else {
-            pendingAudios = pendingAudioStore.delete(id: pending.id)
+        retryingPendingID = pending.id
+        defer { retryingPendingID = nil }
+
+        let pendingID = pending.id
+        let audioData = await pendingIO.run { $0.readAudioData(for: pendingID) }
+        guard let audioData else {
+            updatePendingAudios { $0.delete(id: pendingID) }
             removePendingApp(for: pending.id)
             return
         }
-
-        retryingPendingID = pending.id
-        defer { retryingPendingID = nil }
 
         let provider = TranscriptionProvider.talkflowServer
         let model = settings.activeModel
@@ -1072,23 +1257,24 @@ final class MacDictationViewModel {
                 serverID: output.serverRecordID
             )
             history = historyStore.append(record)
-            Task {
-                await refreshServerHistory()
-                await refreshServerStats()
+            lastStatsSync = nil
+            if output.serverRecordID == nil {
+                Task { await refreshServerHistory(force: true) }
             }
-            pendingAudios = pendingAudioStore.delete(id: pending.id)
+            updatePendingAudios { $0.delete(id: pendingID) }
             removePendingApp(for: pending.id)
             copyToClipboard(text)
             showToast("Dictée récupérée et copiée", isError: false)
         } catch {
             handleServerSessionError(error)
-            pendingAudios = pendingAudioStore.updateError(id: pending.id, message: error.localizedDescription)
-            showToast(error.localizedDescription, isError: true)
+            let message = error.localizedDescription
+            updatePendingAudios { $0.updateError(id: pendingID, message: message) }
+            showToast(message, isError: true, action: .retryPending(pendingID))
         }
     }
 
     func deletePendingAudio(id: UUID) {
-        pendingAudios = pendingAudioStore.delete(id: id)
+        updatePendingAudios { $0.delete(id: id) }
         removePendingApp(for: id)
     }
 
@@ -1122,30 +1308,70 @@ final class MacDictationViewModel {
         let dateStr = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate])
         panel.nameFieldStringValue = "talkflow-historique-\(dateStr).json"
 
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try data.write(to: url, options: .atomic)
-                showToast("Historique exporté en JSON", isError: false)
-            } catch {
-                showToast(error.localizedDescription, isError: true)
+        // Non-blocking: sheet on the Hub window (or a regular async panel), never `runModal()`
+        // which would freeze the MainActor and the global hotkeys.
+        let handler: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak panel] response in
+            guard response == .OK, let url = panel?.url else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await Task.detached(priority: .utility) {
+                        try data.write(to: url, options: .atomic)
+                    }.value
+                    self.showToast("Historique exporté en JSON", isError: false)
+                } catch {
+                    self.showToast(error.localizedDescription, isError: true)
+                }
+            }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow, !(window is NSPanel) {
+            panel.beginSheetModal(for: window) { response in
+                Task { @MainActor in handler(response) }
+            }
+        } else {
+            panel.begin { response in
+                Task { @MainActor in handler(response) }
             }
         }
     }
 
     // MARK: - HUD Helpers
 
-    private func showToast(_ message: String, isError: Bool) {
+    private func showToast(_ message: String, isError: Bool, action: MacHUDToastAction? = nil) {
         hudToastMessage = message
         hudToastIsError = isError
+        // Error toasts are always actionable: default to opening the Hub.
+        hudToastAction = action ?? (isError ? .openHub(nil) : nil)
         syncHUDVisibility()
 
         toastClearTask?.cancel()
-        let duration: Duration = isError ? .milliseconds(4500) : .milliseconds(2400)
+        let isActionable = hudToastAction != nil
+        let duration: Duration = isError ? (isActionable ? .milliseconds(6500) : .milliseconds(4500)) : .milliseconds(2400)
         toastClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled, let self else { return }
             self.hudToastMessage = nil
+            self.hudToastAction = nil
             self.syncHUDVisibility()
+        }
+    }
+
+    /// Called when the user clicks the floating toast.
+    func performToastAction() {
+        let action = hudToastAction
+        clearToast()
+        syncHUDVisibility()
+        switch action {
+        case .openHub(let tab):
+            onOpenHub?(tab)
+        case .retryPending(let id):
+            if let pending = pendingAudios.first(where: { $0.id == id }) {
+                Task { await retryPendingAudio(pending) }
+            } else {
+                onOpenHub?(nil)
+            }
+        case nil:
+            break
         }
     }
 
@@ -1154,6 +1380,7 @@ final class MacDictationViewModel {
         toastClearTask = nil
         hudToastMessage = nil
         hudToastIsError = false
+        hudToastAction = nil
     }
 
     private func syncHUDVisibility() {
