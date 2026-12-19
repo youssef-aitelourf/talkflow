@@ -320,6 +320,36 @@ final class AudioRecorderService: NSObject {
     nonisolated(unsafe) private var sessionObservers: [NSObjectProtocol] = []
     private var activeAutoStopHandler: (@MainActor (AutoStopReason) -> Void)?
 
+    /// Serial queue for `AVAudioSession` activation/deactivation: never runs on the main thread
+    /// (avoids `AVAudioSession Hang Risk` on launch/scene transitions).
+    private static let audioSessionQueue = DispatchQueue(label: "com.talkflow.audio-session", qos: .userInitiated)
+    /// `true` only when this service successfully called `setActive(true)` and has not deactivated yet.
+    private var ownsAudioSession = false
+
+    private func activateAudioSessionIfNeeded(options: AVAudioSession.CategoryOptions) -> Bool {
+        Self.audioSessionQueue.sync {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                if session.category != .playAndRecord || session.categoryOptions != options {
+                    try session.setCategory(.playAndRecord, mode: .default, options: options)
+                }
+                try session.setActive(true)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    /// Deactivates the session only if we activated it, off the main thread.
+    private func deactivateAudioSessionIfNeeded() {
+        guard ownsAudioSession else { return }
+        ownsAudioSession = false
+        Self.audioSessionQueue.async {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
     deinit {
         if let configObserver {
             NotificationCenter.default.removeObserver(configObserver)
@@ -391,16 +421,11 @@ final class AudioRecorderService: NSObject {
         }
 
         let targetOptions = mixWithOthers ? Self.warmSessionOptions : Self.oneShotSessionOptions
-        let session = AVAudioSession.sharedInstance()
-        do {
-            if session.category != .playAndRecord || session.categoryOptions != targetOptions {
-                try session.setCategory(.playAndRecord, mode: .default, options: targetOptions)
-            }
-            try session.setActive(true)
-        } catch {
+        guard activateAudioSessionIfNeeded(options: targetOptions) else {
             isEngineWarm = false
             return false
         }
+        ownsAudioSession = true
 
         let newEngine = AVAudioEngine()
         let inputNode = newEngine.inputNode
@@ -437,13 +462,9 @@ final class AudioRecorderService: NSObject {
             NotificationCenter.default.removeObserver(configObserver)
             self.configObserver = nil
         }
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-        }
         engine = nil
         isEngineWarm = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        deactivateAudioSessionIfNeeded()
     }
 
     func startRecording(
@@ -524,7 +545,7 @@ final class AudioRecorderService: NSObject {
             }
             engine = nil
             isEngineWarm = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            deactivateAudioSessionIfNeeded()
         }
     }
 

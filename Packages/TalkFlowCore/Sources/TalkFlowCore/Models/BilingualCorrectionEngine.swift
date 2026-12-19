@@ -126,6 +126,17 @@ public final class BilingualCorrectionEngine {
         else { return nil }
 
         let englishZipf = englishDictionary?.zipfFrequency(of: lower) ?? 0
+        // Curated fast corrections that are also accent restorations must not be hijacked by the
+        // auxiliary + past-participle heuristic below ("est tres" -> "très", never "trés"; "a meme" -> "même", never "mémé").
+        if lower == "tres" || lower == "meme",
+           let preferred = accented.first(where: { $0.word == (lower == "tres" ? "très" : "même") }) {
+            return AccentRestoration(
+                word: preferred.word,
+                alternatives: [],
+                isUnambiguous: true,
+                englishZipf: englishZipf
+            )
+        }
         if let prev = previousWord?.lowercased().replacingOccurrences(of: "\u{2019}", with: "'"),
            Self.frenchPastParticipleAuxiliaries.contains(prev),
            let participle = accented.first(where: {
@@ -296,9 +307,13 @@ public final class BilingualCorrectionEngine {
         let prevWord = LanguageContextModel.previousWord(from: contextBeforeInput, currentWord: word)
         let isStartOfSentence = Self.isWordAtStartOfSentence(contextBeforeInput: contextBeforeInput, currentWord: word)
 
-        // Context-aware cache key (P7): includes P(fr) bucket, prevWord, layout, field traits, ignored & known status
+        // Context-aware cache key (P7): includes P(fr) bucket, prevWord, prev-prev word (contextual bigrams),
+        // layout, field traits, ignored & known status
         let canCache = (touchPoints == nil || touchPoints?.isEmpty == true)
-        let cacheKey = "\(word)|\(rawToken ?? "")|\(prevWord?.lowercased() ?? "")|\(probs.frenchBucket)|\(layoutMode.rawValue)|\(fieldTraits.shouldSuppressAutoCorrection)|\(isStartOfSentence)|\(ignoredWords.contains(lower))|\(vocabularyStore?.isKnownWord(word) ?? false)"
+        let prevPrevLower = prevWord.flatMap {
+            Self.wordBeforePrevious(in: contextBeforeInput, currentWord: word, previousWord: $0)
+        }?.lowercased() ?? ""
+        let cacheKey = "\(word)|\(rawToken ?? "")|\(prevWord?.lowercased() ?? "")|\(prevPrevLower)|\(probs.frenchBucket)|\(layoutMode.rawValue)|\(fieldTraits.shouldSuppressAutoCorrection)|\(isStartOfSentence)|\(ignoredWords.contains(lower))|\(vocabularyStore?.isKnownWord(word) ?? false)"
         if canCache, let hit = cache[cacheKey] {
             return hit
         }
@@ -307,6 +322,7 @@ public final class BilingualCorrectionEngine {
         if let homographOutcome = evaluateHomographAndSingleLetter(
             word: word,
             previousWord: prevWord,
+            contextBeforeInput: contextBeforeInput,
             isStartOfSentence: isStartOfSentence,
             languageProbabilities: probs,
             fieldTraits: fieldTraits,
@@ -548,6 +564,19 @@ public final class BilingualCorrectionEngine {
         let extraSuggestions: [KeyboardSuggestion]
     }
 
+    /// Valid French/Franglais tokens that must never be rewritten by auto-correction.
+    /// - Common French elisions the bundled dictionaries do not list as words (`m'a`, `n'a`).
+    /// - Everyday French plural forms missing from the frequency dictionaries (`poulpes`).
+    /// - English software-engineering terms used in Franglais sentences.
+    private static let protectedValidWords: Set<String> = [
+        "m'a", "n'a", "m’a", "n’a",
+        "poulpes",
+        "refactor", "debounce", "deploy", "merge", "rebase", "commit", "push", "pull", "fetch",
+        "build", "release", "staging", "backend", "frontend", "endpoint", "callback", "payload",
+        "token", "cache", "debug", "hotfix", "rollback", "cherry-pick", "standup", "sprint",
+        "ticket", "feature",
+    ]
+
     private func resolveAutoCorrection(
         word: String,
         rawToken: String?,
@@ -568,6 +597,11 @@ public final class BilingualCorrectionEngine {
             return AutoCorrectionDecision(autoCorrection: shortcut, replaceCount: nil, extraSuggestions: [])
         }
 
+        let normalizedLower = lower.replacingOccurrences(of: "\u{2019}", with: "'")
+        if Self.protectedValidWords.contains(lower) || Self.protectedValidWords.contains(normalizedLower) {
+            return AutoCorrectionDecision(autoCorrection: nil, replaceCount: nil, extraSuggestions: [])
+        }
+
         // 1b. Contextual "venir de" + infinitive ("Je viens decrire" -> "d'écrire") and
         // French accent restoration ("probleme" -> "problème", "c'etait regle" -> "réglé").
         // Runs before learned vocabulary and the "valid in any language" rule: an unaccented copy of a
@@ -586,7 +620,11 @@ public final class BilingualCorrectionEngine {
                 }
                 return AutoCorrectionDecision(autoCorrection: cased, replaceCount: nil, extraSuggestions: venirAlts)
             }
-            if let restoration = accentRestorationCandidate(for: word, previousWord: previousWord) {
+            // "tres" / "meme" are curated fast corrections (4a/4c below): do not let the auxiliary
+            // participle heuristic override them ("trés"/"mémé").
+            let isCuratedAccentHomograph = lower == "tres" || lower == "meme"
+            if !isCuratedAccentHomograph,
+               let restoration = accentRestorationCandidate(for: word, previousWord: previousWord) {
                 let requiredFrench = restoration.englishZipf >= 3.0 ? 0.85 : 0.5
                 if probs.french >= requiredFrench {
                     let cased = KeyboardLayoutEngine.matchCasing(of: restoration.word, to: word)
@@ -1247,6 +1285,76 @@ public final class BilingualCorrectionEngine {
     private static let frenchVerbSubjects: Set<String> = [
         "il", "elle", "on", "qui", "ça", "ca", "ceci", "cela", "personne", "quelqu'un", "chacun", "tout",
     ]
+
+    /// Curated conjugated verb forms (never subject pronouns/nouns) after which `a` / `a la`
+    /// is unambiguously the preposition `à` / `à la`.
+    private static let frenchVerbFormsBeforeA: Set<String> = [
+        "vais", "vas", "va", "allons", "allez", "vont",
+        "aller", "allé", "allée", "allés", "allées",
+        "pense", "penses", "pensez", "pensent", "pensé",
+        "arrive", "arrives", "arrivez", "arrivent", "arrivé",
+        "commence", "commences", "commencez", "commencent", "commencé",
+        "reste", "restes", "restent",
+        "habite", "habites", "habitent",
+        "travaille", "travailles", "travaillent",
+        "suis", "es", "sommes", "êtes", "etes", "est", "sont",
+        "viens", "vient", "venons", "venez", "viennent",
+        "retourne", "retournes", "retournent",
+        "parle", "parles", "parlent",
+        "compte", "comptes", "comptent",
+        "joue", "joues", "jouent",
+        "mange", "manges", "mangent",
+        "bois", "boit", "boivent",
+        "cours", "court", "courent",
+        "marche", "marches", "marchent",
+        "monte", "montes", "montent",
+        "descend", "descends", "descendent",
+        "commande", "commandes", "commandent",
+        "demande", "demandes", "demandent",
+        "cherche", "cherches", "cherchent",
+        "trouve", "trouves", "trouvent",
+        "appelle", "appelles", "appellent",
+        "achete", "achetes", "achetent",
+        "prends", "prend", "prennent",
+        "mets", "met", "mettent",
+        "fais", "fait", "font",
+        "dis", "dit", "disent",
+        "c'est", "c’est",
+    ]
+
+    private static let standaloneBeforeBienSur: Set<String> = [
+        "oui", "non", "mais", "bon", "ben", "bah", "ah", "oh", "eh", "c'est",
+    ]
+
+    private static let frenchDeterminers: Set<String> = [
+        "le", "la", "les", "un", "une", "des", "du", "de",
+        "mon", "ma", "mes", "ton", "ta", "tes", "son", "sa", "ses",
+        "ce", "cet", "cette", "ces", "notre", "nos", "votre", "vos",
+        "leur", "leurs", "au", "aux", "chaque", "plusieurs", "quelques",
+    ]
+
+    /// Last word in the context before `previousWord` (e.g. `"vais"` for `"je vais a la"` with current `"la"`).
+    private static func wordBeforePrevious(
+        in contextBeforeInput: String?,
+        currentWord: String,
+        previousWord: String
+    ) -> String? {
+        guard let raw = contextBeforeInput, !raw.isEmpty else { return nil }
+        var trimmed = raw.count > 160 ? String(raw.suffix(160)) : raw
+        if trimmed.hasSuffix(currentWord) {
+            trimmed.removeLast(currentWord.count)
+        }
+        while let last = trimmed.last, last == " " || last == "\t" {
+            trimmed.removeLast()
+        }
+        guard trimmed.hasSuffix(previousWord) else { return nil }
+        trimmed.removeLast(previousWord.count)
+        return LanguageContextModel.previousWord(from: trimmed, currentWord: nil)
+    }
+
+    private static func normalizedWord(_ word: String?) -> String? {
+        word?.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
+    }
     private static let englishPronounSubjects: Set<String> = [
         "i", "you", "he", "she", "it", "we", "they", "that", "this", "who",
     ]
@@ -1258,13 +1366,14 @@ public final class BilingualCorrectionEngine {
     private func evaluateHomographAndSingleLetter(
         word: String,
         previousWord: String?,
+        contextBeforeInput: String?,
         isStartOfSentence: Bool,
         languageProbabilities probs: LanguageProbabilities,
         fieldTraits: KeyboardFieldTraits,
         ignoredWords: Set<String>
     ) -> CorrectionResult? {
         let lower = word.lowercased()
-        let prevLower = previousWord?.lowercased()
+        let prevLower = Self.normalizedWord(previousWord)
 
         // 1. Single-letter "i" -> "I" in English context (P2 + P5)
         if lower == "i" {
@@ -1283,7 +1392,8 @@ public final class BilingualCorrectionEngine {
             return CorrectionResult(bar: [], autoCorrection: nil, languageProbabilities: probs)
         }
 
-        // 2. Single-letter "a" in French: never auto-correct after verb subject ("il a"); offer "à" as neutral suggestion
+        // 2. Single-letter "a" in French: never auto-correct after verb subject ("il a"); offer "à" as neutral suggestion.
+        // After a curated conjugated non-subject verb ("je vais a"), auto-correct to "à".
         if lower == "a" {
             if probs.french >= 0.50 {
                 if let prevLower, Self.frenchVerbSubjects.contains(prevLower) {
@@ -1291,6 +1401,18 @@ public final class BilingualCorrectionEngine {
                     return CorrectionResult(bar: [], autoCorrection: nil, languageProbabilities: probs)
                 }
                 let accented = word == "A" ? "À" : "à"
+                if let prevLower,
+                   Self.frenchVerbFormsBeforeA.contains(prevLower),
+                   !fieldTraits.shouldSuppressAutoCorrection,
+                   !ignoredWords.contains("a") {
+                    let bar = KeyboardLayoutEngine.buildSuggestionBar(
+                        typedWord: word,
+                        autoCorrection: accented,
+                        alternatives: [],
+                        ignoredWords: ignoredWords
+                    )
+                    return CorrectionResult(bar: bar, autoCorrection: accented, languageProbabilities: probs)
+                }
                 let suggestion = KeyboardSuggestion(displayTitle: accented, replacementText: accented)
                 return CorrectionResult(bar: [suggestion], autoCorrection: nil, languageProbabilities: probs)
             }
@@ -1298,6 +1420,13 @@ public final class BilingualCorrectionEngine {
         }
 
         guard probs.french >= 0.50 else { return nil }
+
+        // `des` -> suggest "dès" (suggestion only: "il a des amis" stays untouched)
+        if lower == "des" && !ignoredWords.contains("des") {
+            let cased = KeyboardLayoutEngine.matchCasing(of: "dès", to: word)
+            let suggestion = KeyboardSuggestion(displayTitle: cased, replacementText: cased)
+            return CorrectionResult(bar: [suggestion], autoCorrection: nil, languageProbabilities: probs)
+        }
 
         // 3. Contextual French bigrams (P5)
         if let prev = previousWord, let prevLower {
@@ -1333,10 +1462,18 @@ public final class BilingualCorrectionEngine {
                 }
             }
 
-            // `bien sur` -> "sûr" (high confidence when P(fr) >= 0.65)
+            // `bien sur` -> "sûr" (high confidence when P(fr) >= 0.65).
+            // Keep a suggestion only when `bien sur` is part of a longer phrase whose next word
+            // can be a determiner/noun ("bien sur mon mur"), or when the preceding word is not a
+            // standalone answer marker ("oui bien sur" still auto-corrects).
             if prevLower == "bien" && lower == "sur" {
                 let accented = KeyboardLayoutEngine.matchCasing(of: "sûr", to: word)
-                if !fieldTraits.shouldSuppressAutoCorrection && !ignoredWords.contains("sur") && probs.french >= 0.65 {
+                let beforeBien = Self.normalizedWord(
+                    Self.wordBeforePrevious(in: contextBeforeInput, currentWord: word, previousWord: prev)
+                )
+                let standaloneContext = beforeBien == nil || Self.standaloneBeforeBienSur.contains(beforeBien ?? "")
+                if standaloneContext,
+                   !fieldTraits.shouldSuppressAutoCorrection && !ignoredWords.contains("sur") && probs.french >= 0.65 {
                     let bar = KeyboardLayoutEngine.buildSuggestionBar(
                         typedWord: word,
                         autoCorrection: accented,
@@ -1385,11 +1522,40 @@ public final class BilingualCorrectionEngine {
                 }
             }
 
-            // `a la` -> neutral suggestion "à la" (NEVER auto because "il a la clé")
+            // `a la` -> auto "à la" only after a curated conjugated non-subject verb
+            // ("je vais a la"); otherwise neutral suggestion (NEVER auto because "il a la clé").
             if prevLower == "a" && lower == "la" {
                 let prevAccented = prev.first?.isUppercase == true ? "À" : "à"
                 let replacement = "\(prevAccented) \(word)"
                 let replaceCount = prev.count + 1 + word.count
+                let beforeA = Self.normalizedWord(
+                    Self.wordBeforePrevious(in: contextBeforeInput, currentWord: word, previousWord: prev)
+                )
+                if let beforeA,
+                   Self.frenchVerbFormsBeforeA.contains(beforeA),
+                   !fieldTraits.shouldSuppressAutoCorrection,
+                   !ignoredWords.contains("a la") {
+                    let keep = KeyboardSuggestion(
+                        displayTitle: "\u{201C}\(prev) \(word)\u{201D}",
+                        replacementText: "\(prev) \(word)",
+                        isKeepOriginal: true,
+                        isAutoCorrection: false,
+                        replaceCharacterCount: replaceCount
+                    )
+                    let auto = KeyboardSuggestion(
+                        displayTitle: replacement,
+                        replacementText: replacement,
+                        isKeepOriginal: false,
+                        isAutoCorrection: true,
+                        replaceCharacterCount: replaceCount
+                    )
+                    return CorrectionResult(
+                        bar: [keep, auto],
+                        autoCorrection: replacement,
+                        autoCorrectionReplaceCount: replaceCount,
+                        languageProbabilities: probs
+                    )
+                }
                 let suggestion = KeyboardSuggestion(
                     displayTitle: replacement,
                     replacementText: replacement,

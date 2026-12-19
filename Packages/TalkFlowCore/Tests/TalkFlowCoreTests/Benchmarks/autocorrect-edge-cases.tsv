@@ -1,0 +1,165 @@
+id	tag	typed	expected
+a_prep_001	a_prep	je vais a la mosquee	je vais à la mosquée
+a_prep_002	a_prep	je vais a la	je vais à la
+a_prep_003	a_prep	je vais a paris	je vais à paris
+a_prep_004	a_prep	je vais a la maison	je vais à la maison
+a_prep_005	a_prep	on va a la plage	on va à la plage
+a_prep_006	a_prep	tu vas a l'ecole	tu vas à l'école
+a_prep_007	a_prep	nous allons a paris	nous allons à paris
+a_prep_008	a_prep	vous allez a la reunion	vous allez à la réunion
+a_prep_009	a_prep	ils vont a la mer	ils vont à la mer
+a_prep_010	a_prep	je pense a toi	je pense à toi
+a_prep_011	a_prep	pense a moi	pense à moi
+a_prep_012	a_prep	il arrive a midi	il arrive à midi
+a_prep_013	a_prep	elle arrive a la gare	elle arrive à la gare
+a_prep_014	a_prep	on commence a travailler	on commence à travailler
+a_prep_015	a_prep	ca commence a etre long	ça commence à être long
+a_prep_016	a_prep	je reste a la maison	je reste à la maison
+a_prep_017	a_prep	il habite a lyon	il habite à lyon
+a_prep_018	a_prep	elle travaille a la banque	elle travaille à la banque
+a_prep_019	a_prep	je vais a la reunion de 10h	je vais à la réunion de 10h
+a_prep_020	a_prep	j'ai mal a la tete	j'ai mal à la tête
+a_prep_021	a_prep	merci a tous	merci à tous
+a_prep_022	a_prep	bonjour a tous	bonjour à tous
+a_prep_023	a_prep	a demain	à demain
+a_prep_024	a_prep	a plus	à plus
+a_prep_025	a_prep	a tout a l'heure	à tout à l'heure
+a_prep_026	a_prep	a bientot	à bientôt
+a_prep_027	a_prep	a la prochaine	à la prochaine
+a_prep_028	a_prep	a mon avis	à mon avis
+a_verb_001	a_verb	il a faim	il a faim
+a_verb_002	a_verb	elle a un chat	elle a un chat
+a_verb_003	a_verb	on a un probleme	on a un problème
+a_verb_004	a_verb	ca a marche	ça a marché
+a_verb_005	a_verb	il y a un cafe	il y a un café
+a_verb_006	a_verb	y a rien	y a rien
+a_verb_007	a_verb	il a la cle	il a la clé
+a_verb_008	a_verb	elle a la cle	elle a la clé
+a_verb_009	a_verb	il a la mosquee	il a la mosquée
+a_verb_010	a_verb	il a deja mange	il a déjà mangé
+a_verb_011	a_verb	elle a tres bien dormi	elle a très bien dormi
+a_verb_012	a_verb	on a deja fini	on a déjà fini
+a_verb_013	a_verb	ca a ete dur	ça a été dur
+a_verb_014	a_verb	il a ete elu	il a été élu
+a_verb_015	a_verb	il n'a pas de probleme	il n'a pas de problème
+a_verb_016	a_verb	elle a deux freres	elle a deux frères
+ou_001	ou	ou est la gare	où est la gare
+ou_002	ou	ou est le probleme	où est le problème
+ou_003	ou	ou sont les cles	où sont les clés
+ou_004	ou	ou es tu	où es tu
+ou_005	ou	ou etes vous	où êtes vous
+ou_006	ou	ou va le bus	où va le bus
+ou_007	ou	tu vas ou	tu vas où
+ou_008	ou	tu habites ou	tu habites où
+ou_009	ou	on va ou ce soir	on va où ce soir
+ou_conj_001	ou_conj	tu veux du cafe ou du the	tu veux du café ou du thé
+ou_conj_002	ou_conj	rouge ou bleu	rouge ou bleu
+ou_conj_003	ou_conj	oui ou non	oui ou non
+ou_conj_004	ou_conj	ici ou la bas	ici ou là-bas
+la_001	la	je suis la	je suis là
+la_002	la	il est la	il est là
+la_003	la	elle est la	elle est là
+la_004	la	on est la	on est là
+la_005	la	c'est la	c'est là
+la_006	la	la bas	là-bas
+la_007	la	c'est la bas	c'est là-bas
+la_008	la	je vais la bas	je vais là-bas
+la_det_001	la_det	la maison	la maison
+la_det_002	la_det	la cle est sur la table	la clé est sur la table
+la_009	la	regarde la	regarde là
+du_001	du	du cafe	du café
+du_002	du	du pain	du pain
+du_003	du	je veux du the	je veux du thé
+du_004	du	il boit du lait	il boit du lait
+du_005	du	j'ai du partir	j'ai dû partir
+du_006	du	il a du partir	il a dû partir
+du_007	du	on a du attendre	on a dû attendre
+du_008	du	elle a du refaire	elle a dû refaire
+du_009	du	tu as du te tromper	tu as dû te tromper
+sur_001	sur	bien sur	bien sûr
+sur_002	sur	oui bien sur	oui bien sûr
+sur_003	sur	je suis sur	je suis sûr
+sur_004	sur	je suis sur de moi	je suis sûr de moi
+sur_005	sur	il est sur	il est sûr
+sur_006	sur	c'est sur	c'est sûr
+sur_prep_001	sur_prep	sur la table	sur la table
+sur_prep_002	sur_prep	sur le chemin	sur le chemin
+ca_001	ca	ca va	ça va
+ca_002	ca	ca va bien	ça va bien
+ca_003	ca	ca marche	ça marche
+ca_004	ca	ca a marche	ça a marché
+ca_005	ca	ca y est	ça y est
+ca_006	ca	comment ca va	comment ça va
+ca_007	ca	c'est ca	c'est ça
+ca_008	ca	ca me va	ça me va
+ca_009	ca	ca arrive	ça arrive
+ca_010	ca	ca depend	ça dépend
+des_001	des	des demain	dès demain
+des_002	des	des que possible	dès que possible
+des_003	des	des lundi	dès lundi
+des_004	des	des maintenant	dès maintenant
+des_005	des	des que tu arrives	dès que tu arrives
+des_art_001	des_art	il a des amis	il a des amis
+des_art_002	des_art	il a des problemes	il a des problèmes
+mur_001	mur	le mur est blanc	le mur est blanc
+mur_002	mur	le mur du jardin	le mur du jardin
+mur_003	mur	il est mur	il est mûr
+mur_004	mur	le fruit est mur	le fruit est mûr
+accent_001	accent	deja	déjà
+accent_002	accent	tres bien	très bien
+accent_003	accent	apres le dejeuner	après le déjeuner
+accent_004	accent	il est deja parti	il est déjà parti
+accent_005	accent	on se voit apres	on se voit après
+accent_006	accent	c'etait l'ete	c'était l'été
+accent_007	accent	il doit etre la	il doit être là
+accent_008	accent	il faut etre patient	il faut être patient
+accent_009	accent	c'est un probleme	c'est un problème
+accent_010	accent	pas de probleme	pas de problème
+accent_011	accent	c'est le meme	c'est le même
+accent_012	accent	on a le meme probleme	on a le même problème
+accent_013	accent	c'est tres bien	c'est très bien
+accent_014	accent	on va au cafe	on va au café
+accent_015	accent	une reunion a 10h	une réunion à 10h
+accent_016	accent	la reunion commence	la réunion commence
+accent_017	accent	je parle francais	je parle français
+accent_018	accent	il est francais	il est français
+accent_019	accent	l'ecole est fermee	l'école est fermée
+accent_020	accent	mon frere est a l'ecole	mon frère est à l'école
+english_001	english	I think we should check the deadline	I think we should check the deadline
+english_002	english	we need to update the ticket	we need to update the ticket
+english_003	english	please review the PR before the call	please review the PR before the call
+english_004	english	let's have a call tomorrow	let's have a call tomorrow
+english_005	english	can you send the email after the meeting	can you send the email after the meeting
+english_006	english	the meeting is at 10	the meeting is at 10
+english_007	english	I will check the file	I will check the file
+english_008	english	we have a deadline tomorrow	we have a deadline tomorrow
+english_009	english	this is a great update	this is a great update
+english_010	english	thanks for the feedback	thanks for the feedback
+english_011	english	the call is on zoom	the call is on zoom
+english_012	english	please push the branch	please push the branch
+english_013	english	the build is green	the build is green
+english_014	english	I need to fix a bug	I need to fix a bug
+english_015	english	can we schedule a meeting	can we schedule a meeting
+english_016	english	I will join the call late	I will join the call late
+english_017	english	the client wants a demo	the client wants a demo
+english_018	english	we need your approval	we need your approval
+english_019	english	please check the doc	please check the doc
+english_020	english	I sent the report yesterday	I sent the report yesterday
+english_021	english	the deadline was moved	the deadline was moved
+english_022	english	this is not urgent	this is not urgent
+franglais_001	franglais	je vais au meeting apres le call	je vais au meeting après le call
+franglais_002	franglais	on a un call a 14h	on a un call à 14h
+franglais_003	franglais	il faut check le deadline	il faut check le deadline
+franglais_004	franglais	je dois update le ticket	je dois update le ticket
+franglais_005	franglais	on se fait un call ce soir	on se fait un call ce soir
+franglais_006	franglais	c'est quoi le deadline	c'est quoi le deadline
+franglais_007	franglais	envoie moi le fichier par email	envoie moi le fichier par email
+franglais_008	franglais	je suis en meeting toute la journee	je suis en meeting toute la journée
+franglais_009	franglais	on a eu un bon feedback	on a eu un bon feedback
+franglais_010	franglais	le deploy est prevu demain	le deploy est prévu demain
+franglais_011	franglais	peux tu review ma PR	peux tu review ma PR
+franglais_012	franglais	je vais push ce soir	je vais push ce soir
+franglais_013	franglais	on doit merge avant le call	on doit merge avant le call
+franglais_014	franglais	le meeting est a 10h	le meeting est à 10h
+franglais_015	franglais	il y a un standup a 9h	il y a un standup à 9h
+franglais_016	franglais	j'ai un call avec le client apres	j'ai un call avec le client après

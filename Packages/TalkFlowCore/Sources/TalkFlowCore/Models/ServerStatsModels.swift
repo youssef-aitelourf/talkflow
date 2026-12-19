@@ -52,9 +52,24 @@ public struct ServerStatsDailyPoint: Codable, Sendable, Equatable, Identifiable 
     public func day(in timeZone: TimeZone = .current) -> Date? {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
-        let parts = date.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return nil }
-        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        let parts = date.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0].count == 4,
+              parts[1].count == 2,
+              parts[2].count == 2,
+              parts.allSatisfy({ part in
+                  part.allSatisfy { $0.isASCII && $0.isNumber }
+              }),
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]),
+              (1...12).contains(month),
+              day >= 1,
+              let monthStart = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
+              let daysInMonth = calendar.range(of: .day, in: .month, for: monthStart),
+              daysInMonth.contains(day)
+        else { return nil }
+        return calendar.date(from: DateComponents(year: year, month: month, day: day))
     }
 }
 
@@ -174,7 +189,13 @@ public enum StatsFormatting {
     public static func tokens(_ count: Int) -> String {
         let value = max(0, count)
         if value < 1_000 { return "\(value)" }
-        if value < 1_000_000 { return "\(compact(Double(value) / 1_000)) k" }
+        if value < 1_000_000 {
+            let roundedThousands = (Double(value) / 1_000 * 10).rounded(.toNearestOrAwayFromZero)
+            if roundedThousands < 10_000 {
+                return "\(compact(Double(value) / 1_000)) k"
+            }
+            return "\(compact(Double(value) / 1_000_000)) M"
+        }
         return "\(compact(Double(value) / 1_000_000)) M"
     }
 

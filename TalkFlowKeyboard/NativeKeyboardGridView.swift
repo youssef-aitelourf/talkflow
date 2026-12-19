@@ -666,6 +666,13 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             if key.action == .returnKey && !isReturnKeyEnabled { continue }
             let tid = ObjectIdentifier(touch)
 
+            // Play the input click + haptic FIRST for the new touch, before any synchronous rollover
+            // work (committing the previous character, autocorrect on space, autocap, suggestions)
+            // so the feedback lands in sync with the finger even during fast typing.
+            if key.action != .globe {
+                playKeyDownFeedback()
+            }
+
             // Fast two-thumb rollover (K1): when a second finger touches down (not Shift / 123),
             // commit all pending touches in chronological order so rapid typing never drops or reorders characters!
             if key.action != .shift && key.action != .pageToggle {
@@ -680,7 +687,6 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
             switch key.action {
             case .space:
-                playKeyDownFeedback()
                 pendingSpaceTouchID = tid
                 trackpadLastX = pt.x
                 trackpadResidualX = 0
@@ -688,14 +694,12 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
             case .backspace:
                 // Backspace fires immediately on touch down (native iOS behavior, K1)
-                UIDevice.current.playInputClick()
                 onBackspaceTap?()
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shift, insertedChar: nil)
 
             case .shift:
                 // Shift fires on touch down and supports chord + slide-to-letter (K1). When Shift is already
                 // armed (sentence start), disarming waits for release so a slide still types a capital.
-                UIDevice.current.playInputClick()
                 let now = CACurrentMediaTime()
                 let isQuickRepeat = now - lastShiftDownAt < timings.doubleTapWindow
                 lastShiftDownAt = now
@@ -710,7 +714,6 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
             case .pageToggle:
                 // Switch immediately on touch down so the user can slide onto a digit/symbol and release to return (K1)
-                UIDevice.current.playInputClick()
                 let next: KeyboardPage = (page == .letters) ? .numbers : .letters
                 activePageToggleTouchID = tid
                 pageToggleWasDraggedToKey = false
@@ -719,7 +722,6 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
             case .character(let base):
                 // K1: highlight + key popup + click/haptic on touch down; the character is emitted on release or rollover
-                playKeyDownFeedback()
                 let shiftAtTouch = shift
                 let char = page == .letters
                     ? KeyboardLayoutEngine.displayCharacter(base, shift: shiftAtTouch)
@@ -737,7 +739,6 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shiftAtTouch, insertedChar: char)
 
             case .insertString(let value):
-                playKeyDownFeedback()
                 touchSequenceCounter &+= 1
                 pendingCommits[tid] = PendingKeyTouch(
                     key: key,
@@ -767,7 +768,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     touchPoint: nil,
                     shiftAtTouch: shift,
                     sequence: touchSequenceCounter,
-                    feedbackFired: false
+                    feedbackFired: true
                 )
             }
         }
@@ -829,7 +830,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                             touchPoint: normalizedTouchPoint(for: pt),
                             shiftAtTouch: shift,
                             sequence: touchSequenceCounter,
-                            feedbackFired: false
+                            feedbackFired: true
                         )
                         shiftChordUsedLetter = true
                         showKeyPopup(for: targetKey, character: char, touchID: tid)
@@ -853,7 +854,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                             touchPoint: nil,
                             shiftAtTouch: .off,
                             sequence: touchSequenceCounter,
-                            feedbackFired: false
+                            feedbackFired: true
                         )
                         pageToggleWasDraggedToKey = true
                         showKeyPopup(for: targetKey, character: base, touchID: tid)

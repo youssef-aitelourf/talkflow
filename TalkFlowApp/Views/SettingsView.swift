@@ -78,6 +78,7 @@ struct SettingsView: View {
     @State private var serverConfirmPasswordDraft: String = ""
     @State private var serverAuthBusy: Bool = false
     @State private var serverAuthFeedback: String?
+    @State private var serverAuthSucceeded = false
     @State private var newWordDraft: String = ""
     @State private var newSnippetTrigger: String = ""
     @State private var newSnippetExpansion: String = ""
@@ -286,6 +287,7 @@ struct SettingsView: View {
                         await viewModel.logoutFromServer()
                         serverPasswordDraft = ""
                         serverAuthFeedback = nil
+                        serverAuthSucceeded = false
                     }
                 }
                 .disabled(serverAuthBusy)
@@ -358,7 +360,7 @@ struct SettingsView: View {
             if let serverAuthFeedback {
                 Text(serverAuthFeedback)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(serverAuthSucceeded ? .green : .red)
             }
 
             if case .failure(let message) = viewModel.connectionTestState {
@@ -585,6 +587,7 @@ struct SettingsView: View {
     private func syncDraftsForCurrentProvider() {
         serverURLDraft = viewModel.settings.resolvedTalkflowServerBaseURL
         serverAuthFeedback = nil
+        serverAuthSucceeded = false
     }
 
     private func commitDrafts() {
@@ -601,14 +604,17 @@ struct SettingsView: View {
     private func loginToServer() async {
         serverAuthBusy = true
         serverAuthFeedback = nil
+        serverAuthSucceeded = false
         defer { serverAuthBusy = false }
         do {
             commitServerURL()
             try await viewModel.loginToServer(email: serverEmailDraft, password: serverPasswordDraft)
             serverPasswordDraft = ""
             serverEmailDraft = ""
+            serverAuthSucceeded = true
             serverAuthFeedback = "Connecté."
         } catch {
+            serverAuthSucceeded = false
             serverAuthFeedback = error.localizedDescription
         }
     }

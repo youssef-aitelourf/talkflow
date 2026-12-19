@@ -7,6 +7,7 @@ final class NativeNumberPadView: UIView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { true }
     var timings: KeyboardTimings = .default
 
+    var onKeyDownFeedback: (() -> Void)?
     var onDigitTap: ((String) -> Void)?
     var onBackspaceTap: (() -> Void)?
     var onBackspaceHoldStart: (() -> Void)?
@@ -110,11 +111,16 @@ final class NativeNumberPadView: UIView, UIInputViewAudioFeedback {
         btn.tag = isUtility ? 1 : 0
         btn.accessibilityLabel = digit
         btn.accessibilityIdentifier = "numpad_\(digit)"
+        btn.addTarget(self, action: #selector(handleKeyDown), for: .touchDown)
         btn.addAction(UIAction { [weak self] _ in
-            UIDevice.current.playInputClick()
             self?.onDigitTap?(digit)
         }, for: .touchUpInside)
         return btn
+    }
+
+    @objc private func handleKeyDown() {
+        UIDevice.current.playInputClick()
+        onKeyDownFeedback?()
     }
 
     private func makeGlobeButton() -> UIButton {
@@ -218,6 +224,7 @@ final class NativeNumberPadView: UIView, UIInputViewAudioFeedback {
 
     @objc private func handleBackspaceDown() {
         UIDevice.current.playInputClick()
+        onKeyDownFeedback?()
         onBackspaceTap?()
         backspaceTimer?.invalidate()
         backspaceHoldActive = false
