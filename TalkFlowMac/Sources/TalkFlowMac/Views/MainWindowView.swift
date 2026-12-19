@@ -24,32 +24,17 @@ enum MacSidebarTab: String, CaseIterable, Identifiable {
     }
 
     static let primaryTabs: [MacSidebarTab] = [.home, .meetings, .history, .dictionary, .stats]
-}
-
-private struct MainWindowFullScreenAccessor: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { [weak view] in
-            if let window = view?.window {
-                window.collectionBehavior.insert(.fullScreenPrimary)
-            }
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { [weak nsView] in
-            if let window = nsView?.window {
-                window.collectionBehavior.insert(.fullScreenPrimary)
-            }
-        }
-    }
+    /// Order used by the ⌘1–⌘6 shortcuts.
+    static let orderedTabs: [MacSidebarTab] = primaryTabs + [.settings]
 }
 
 struct MainWindowView: View {
     @Bindable var viewModel: MacDictationViewModel
     @Bindable var meetingViewModel: MacMeetingViewModel
+    /// Reports the real hosting `NSWindow` (close observation, Dock policy, full screen).
+    var onWindowResolved: ((NSWindow) -> Void)?
     @State private var selectedTab: MacSidebarTab = .home
+    @State private var hostingWindow: NSWindow?
 
     var body: some View {
         NavigationSplitView {
@@ -73,96 +58,109 @@ struct MainWindowView: View {
                 MacSettingsTabView(viewModel: viewModel)
             }
         }
-        .background(MainWindowFullScreenAccessor())
+        .background(
+            HubWindowAccessor { window in
+                hostingWindow = window
+                onWindowResolved?(window)
+            }
+        )
         .frame(minWidth: 920, minHeight: 620)
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    hostingWindow?.close()
+                } label: {
+                    Label("Masquer dans la barre des menus", systemImage: "menubar.arrow.up.rectangle")
+                }
+                .help("Masquer dans la barre des menus (TalkFlow continue de tourner)")
+            }
+        }
         .onAppear {
+            viewModel.activeTab = selectedTab
             viewModel.refreshPermissions()
             consumeRequestedTab()
+        }
+        .onChange(of: selectedTab) { _, newValue in
+            viewModel.activeTab = newValue
         }
         .onChange(of: viewModel.requestedTab) { _, _ in
             consumeRequestedTab()
         }
     }
 
+    private var sidebarSelection: Binding<MacSidebarTab?> {
+        Binding(
+            get: { selectedTab },
+            set: { newValue in
+                if let newValue { selectedTab = newValue }
+            }
+        )
+    }
+
+    /// Native `List(selection:)` sidebar: arrow-key navigation, system accent color and vibrancy.
     private var sidebarContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // En-tête TalkFlow
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.indigo, Color.purple.opacity(0.88)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 28, height: 28)
-                    Image(systemName: "waveform")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("TalkFlow")
-                        .font(.system(size: 14, weight: .semibold))
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(viewModel.isServerLoggedIn ? Color.green : Color.orange)
-                            .frame(width: 6, height: 6)
-                        Text(viewModel.isServerLoggedIn ? "Connecté" : "Hors ligne")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
-            .padding(.bottom, 14)
-
-            // Navigation principale
-            VStack(spacing: 3) {
+        List(selection: sidebarSelection) {
+            Section {
                 ForEach(MacSidebarTab.primaryTabs) { tab in
-                    SidebarNavButton(
-                        tab: tab,
-                        isSelected: selectedTab == tab,
-                        badgeCount: tab == .meetings ? meetingViewModel.records.count : nil
-                    ) {
-                        selectedTab = tab
-                    }
+                    Label(tab.rawValue, systemImage: tab.icon)
+                        .badge(tab == .meetings ? meetingViewModel.records.count : 0)
+                        .tag(tab)
                 }
             }
-            .padding(.horizontal, 10)
-
-            Spacer(minLength: 12)
-
-            // Pied de sidebar
-            Rectangle()
-                .fill(Color.primary.opacity(0.08))
-                .frame(height: 0.5)
-                .padding(.horizontal, 12)
-
+            Section {
+                Label(MacSidebarTab.settings.rawValue, systemImage: MacSidebarTab.settings.icon)
+                    .tag(MacSidebarTab.settings)
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            sidebarHeader
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             sidebarFooterSummary
                 .padding(.horizontal, 10)
-                .padding(.top, 10)
-
-            SidebarNavButton(
-                tab: .settings,
-                isSelected: selectedTab == .settings,
-                badgeCount: nil
-            ) {
-                selectedTab = .settings
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 6)
-            .padding(.bottom, 12)
+                .padding(.vertical, 10)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var sidebarHeader: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.indigo, Color.purple.opacity(0.88)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 28, height: 28)
+                Image(systemName: "waveform")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("TalkFlow")
+                    .font(.system(size: 14, weight: .semibold))
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(viewModel.isServerLoggedIn ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(viewModel.isServerLoggedIn ? "Connecté" : "Hors ligne")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 6)
     }
 
     private var sidebarFooterSummary: some View {
-        let totalWords = viewModel.history.reduce(0) { $0 + $1.wordCount }
+        let totalWords = viewModel.totalWordCount
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: "sparkles")
@@ -195,59 +193,6 @@ struct MainWindowView: View {
         guard let tab = viewModel.requestedTab else { return }
         selectedTab = tab
         viewModel.requestedTab = nil
-    }
-}
-
-private struct SidebarNavButton: View {
-    let tab: MacSidebarTab
-    let isSelected: Bool
-    let badgeCount: Int?
-    let action: () -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 9) {
-                Image(systemName: tab.icon)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Color.indigo : Color.secondary)
-                    .frame(width: 18, alignment: .center)
-
-                Text(tab.rawValue)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.84))
-
-                Spacer()
-
-                if let badgeCount, badgeCount > 0 {
-                    Text("\(badgeCount)")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule()
-                                .fill(isSelected ? Color.indigo.opacity(0.16) : Color.primary.opacity(0.08))
-                        )
-                        .foregroundStyle(isSelected ? Color.indigo : Color.secondary)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? Color.primary.opacity(0.08)
-                            : (isHovered ? Color.primary.opacity(0.04) : Color.clear)
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
-        }
     }
 }
 
@@ -408,7 +353,7 @@ private struct MacHomeTabView: View {
     }
 
     private var kpiGrid: some View {
-        let totalWords = viewModel.history.reduce(0) { $0 + $1.wordCount }
+        let totalWords = viewModel.totalWordCount
         let lastStyleName = viewModel.history.first?.style?.displayName ?? viewModel.settings.style.displayName
 
         return Grid(horizontalSpacing: 14, verticalSpacing: 14) {
@@ -691,10 +636,9 @@ private struct MacHistoryTabView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                TextField("Rechercher dans l'historique…", text: $query)
-                    .textFieldStyle(.roundedBorder)
+                Spacer()
                 Button {
-                    Task { await viewModel.refreshServerHistory() }
+                    Task { await viewModel.refreshServerHistory(force: true) }
                 } label: {
                     Label("Actualiser", systemImage: "arrow.clockwise")
                 }
@@ -812,6 +756,7 @@ private struct MacHistoryTabView: View {
             }
         }
         .navigationTitle("Historique")
+        .searchable(text: $query, prompt: "Rechercher dans l'historique")
         .task { await viewModel.refreshServerHistory() }
     }
 }

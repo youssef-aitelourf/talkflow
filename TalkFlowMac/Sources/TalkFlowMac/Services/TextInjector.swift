@@ -14,6 +14,7 @@ final class TextInjector {
         case insertedDirectly
         case pastedDirectly
         case copiedToClipboardOnly
+        case blockedSecureField
     }
 
     private enum PasteboardRepresentation {
@@ -41,6 +42,17 @@ final class TextInjector {
         return AXIsProcessTrustedWithOptions(options)
     }
 
+    /// Copies the text to the clipboard without any injection (used when the user switched app mid-transcription).
+    func copyToClipboardOnly(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        restoreTask?.cancel()
+        restoreTask = nil
+        pendingRestoreItems = []
+        lastInjectedChangeCount = nil
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
     func inject(_ text: String) -> InjectionResult {
         let pasteboard = NSPasteboard.general
 
@@ -48,6 +60,12 @@ final class TextInjector {
             pasteboard.clearContents()
             pasteboard.setString(text, forType: .string)
             return .copiedToClipboardOnly
+        }
+
+        // Never inject or paste into password / secure text fields
+        if isFocusedElementSecureTextField() {
+            copyToClipboardOnly(text)
+            return .blockedSecureField
         }
 
         // Tier 1: Direct Accessibility insertion on native macOS text inputs (zero clipboard touch)
@@ -146,6 +164,27 @@ final class TextInjector {
         }
 
         return AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success
+    }
+
+    private func isFocusedElementSecureTextField() -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef,
+              CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
+        else {
+            return false
+        }
+        let element = unsafeDowncast(focusedRef, to: AXUIElement.self)
+
+        var subroleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+           let subrole = subroleRef as? String,
+           subrole == (kAXSecureTextFieldSubrole as String)
+        {
+            return true
+        }
+        return false
     }
 
     private func postCommandV() {

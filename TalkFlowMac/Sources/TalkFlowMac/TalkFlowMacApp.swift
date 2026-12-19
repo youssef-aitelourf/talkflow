@@ -8,9 +8,19 @@ final class TalkFlowMacAppDelegate: NSObject, NSApplicationDelegate {
     lazy var meetingViewModel = MacMeetingViewModel(dictationViewModel: viewModel)
     private var hudController: FloatingHUDController?
 
+    /// The real Hub `NSWindow`, resolved from the SwiftUI view hierarchy (see `HubWindowAccessor`).
+    private weak var hubWindow: NSWindow?
+    private var hubCloseObserver: NSObjectProtocol?
+    /// Wired by the SwiftUI scene so non-SwiftUI code (Dock reopen, HUD toast) can open the Hub.
+    var openHubWindowAction: (() -> Void)?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Keep TalkFlow lightweight as a menu-bar agent app (no cluttered Dock icon unless window opens)
         NSApp.setActivationPolicy(.accessory)
+
+        viewModel.onOpenHub = { [weak self] tab in
+            self?.openHub(tab: tab)
+        }
 
         let hud = FloatingHUDController(viewModel: viewModel)
         hudController = hud
@@ -20,6 +30,105 @@ final class TalkFlowMacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         viewModel.stopServices()
+    }
+
+    /// Closing the Hub must never quit the app: only "Quitter TalkFlow" does.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    /// Clicking the Dock icon (or relaunching) while no window is visible reopens the Hub.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            openHub(tab: nil)
+        }
+        return true
+    }
+
+    // MARK: - Hub window lifecycle
+
+    /// Called by `HubWindowAccessor` each time the Hub content is attached to a window.
+    func registerHubWindow(_ window: NSWindow) {
+        NSApp.setActivationPolicy(.regular)
+        guard hubWindow !== window else { return }
+        if let hubCloseObserver {
+            NotificationCenter.default.removeObserver(hubCloseObserver)
+        }
+        hubWindow = window
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        hubCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] notification in
+            let closing = notification.object as? NSWindow
+            Task { @MainActor [weak self] in
+                self?.hubWindowWillClose(closing)
+            }
+        }
+    }
+
+    private func hubWindowWillClose(_ closing: NSWindow?) {
+        // Back to a clean menu-bar-only mode (Dock icon disappears) unless another document window is open.
+        let hasOtherWindow = NSApp.windows.contains { window in
+            window !== closing
+                && window.isVisible
+                && !(window is NSPanel)
+                && window.canBecomeMain
+                && window.level == .normal
+        }
+        if !hasOtherWindow {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func openHub(tab: MacSidebarTab? = nil) {
+        if let tab {
+            viewModel.requestedTab = tab
+        }
+        NSApp.setActivationPolicy(.regular)
+        if let window = hubWindow, window.isVisible || window.isMiniaturized {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openHubWindowAction?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Explicit "Masquer dans la barre des menus": closes the Hub, TalkFlow keeps running.
+    func hideHubToMenuBar() {
+        hubWindow?.close()
+    }
+}
+
+/// Resolves the real `NSWindow` hosting a SwiftUI view (never match windows by title: `.navigationTitle` changes it).
+struct HubWindowAccessor: NSViewRepresentable {
+    let onResolve: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = AccessorView()
+        view.onResolve = onResolve
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? AccessorView)?.onResolve = onResolve
+    }
+
+    final class AccessorView: NSView {
+        var onResolve: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            let callback = onResolve
+            DispatchQueue.main.async {
+                callback?(window)
+            }
+        }
     }
 }
 
@@ -33,33 +142,78 @@ struct TalkFlowMacApp: App {
             menuBarContent
         } label: {
             Image(systemName: appDelegate.viewModel.state.isRecording ? "waveform.circle.fill" : "waveform")
+                .onAppear { registerOpenWindowAction() }
         }
 
         Window("TalkFlow", id: "main") {
-            MainWindowView(viewModel: appDelegate.viewModel, meetingViewModel: appDelegate.meetingViewModel)
-                .onAppear {
-                    NSApp.setActivationPolicy(.regular)
-                    NSApp.activate(ignoringOtherApps: true)
-                    for window in NSApp.windows where !(window is NSPanel) && window.title == "TalkFlow" {
-                        window.collectionBehavior.insert(.fullScreenPrimary)
-                    }
+            MainWindowView(
+                viewModel: appDelegate.viewModel,
+                meetingViewModel: appDelegate.meetingViewModel,
+                onWindowResolved: { window in
+                    appDelegate.registerHubWindow(window)
                 }
-                .onDisappear {
-                    // Return to clean menu-bar-only mode when the main window is closed
-                    Task { @MainActor in
-                        let hasOtherVisibleWindows = NSApp.windows.contains {
-                            $0.isVisible && !($0 is NSPanel) && $0.title == "TalkFlow"
-                        }
-                        if !hasOtherVisibleWindows {
-                            NSApp.setActivationPolicy(.accessory)
-                        }
-                    }
-                }
+            )
+            .onAppear {
+                registerOpenWindowAction()
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
         .defaultSize(width: 1200, height: 800)
         .windowResizability(.contentMinSize)
         .windowToolbarStyle(.unified(showsTitle: false))
+        .commands {
+            appCommands
+        }
     }
+
+    private func registerOpenWindowAction() {
+        let action = openWindow
+        appDelegate.openHubWindowAction = {
+            action(id: "main")
+        }
+    }
+
+    // MARK: - Standard macOS commands
+
+    @CommandsBuilder
+    private var appCommands: some Commands {
+        // ⌘, → Réglages
+        CommandGroup(replacing: .appSettings) {
+            Button("Réglages…") {
+                registerOpenWindowAction()
+                appDelegate.openHub(tab: .settings)
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
+
+        // ⌘1–⌘6 → onglets
+        CommandMenu("Aller à") {
+            ForEach(Array(MacSidebarTab.orderedTabs.enumerated()), id: \.element) { index, tab in
+                Button(tab.rawValue) {
+                    registerOpenWindowAction()
+                    appDelegate.openHub(tab: tab)
+                }
+                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+            }
+        }
+
+        // ⌘R → rafraîchir l'onglet courant
+        CommandGroup(after: .toolbar) {
+            Button("Actualiser") {
+                appDelegate.refreshCurrentTab()
+            }
+            .keyboardShortcut("r", modifiers: .command)
+        }
+
+        CommandGroup(after: .windowArrangement) {
+            Button("Masquer dans la barre des menus") {
+                appDelegate.hideHubToMenuBar()
+            }
+        }
+    }
+
+    // MARK: - Menu bar
 
     @ViewBuilder
     private var menuBarContent: some View {
@@ -77,10 +231,8 @@ struct TalkFlowMacApp: App {
             .disabled(vm.state == .transcribing || vm.state.isStarting)
         } else {
             Button {
-                vm.requestedTab = .settings
-                NSApp.setActivationPolicy(.regular)
-                openWindow(id: "main")
-                NSApp.activate(ignoringOtherApps: true)
+                registerOpenWindowAction()
+                appDelegate.openHub(tab: .settings)
             } label: {
                 Label("Se connecter", systemImage: "person.crop.circle")
             }
@@ -93,6 +245,30 @@ struct TalkFlowMacApp: App {
         } else if vm.state == .transcribing {
             Button("Annuler la transcription (Échap)") {
                 vm.cancelTranscription()
+            }
+        }
+
+        if !vm.pendingAudios.isEmpty {
+            Divider()
+            Section("Dictées en attente (\(vm.pendingAudios.count))") {
+                ForEach(vm.pendingAudios.prefix(5)) { pending in
+                    Button {
+                        Task { await vm.retryPendingAudio(pending) }
+                    } label: {
+                        Label(
+                            "Réessayer · \(Int(round(pending.durationSeconds))) s · \(pending.style.displayName)",
+                            systemImage: vm.retryingPendingID == pending.id ? "hourglass" : "arrow.clockwise"
+                        )
+                    }
+                    .disabled(vm.retryingPendingID != nil)
+                    .help(pending.lastError)
+                }
+                if vm.pendingAudios.count > 5 {
+                    Button("Voir tout dans l'historique…") {
+                        registerOpenWindowAction()
+                        appDelegate.openHub(tab: .history)
+                    }
+                }
             }
         }
 
@@ -121,11 +297,9 @@ struct TalkFlowMacApp: App {
         Divider()
 
         Button("Ouvrir TalkFlow…") {
-            NSApp.setActivationPolicy(.regular)
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
+            registerOpenWindowAction()
+            appDelegate.openHub()
         }
-        .keyboardShortcut(",", modifiers: .command)
 
         if !vm.hasAccessibilityPermission {
             Button("Autoriser l'Accessibilité…") {
@@ -139,5 +313,26 @@ struct TalkFlowMacApp: App {
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q", modifiers: .command)
+    }
+}
+
+extension TalkFlowMacAppDelegate {
+    /// ⌘R: force-refreshes the data of the tab currently shown in the Hub.
+    func refreshCurrentTab() {
+        let vm = viewModel
+        switch vm.activeTab {
+        case .home, .history, .dictionary:
+            Task {
+                await vm.refreshServerHistory(force: true)
+                await vm.refreshServerStats(force: true)
+            }
+        case .stats:
+            Task { await vm.refreshServerStats(force: true) }
+        case .meetings:
+            Task { await meetingViewModel.syncWithServer(force: true) }
+        case .settings:
+            vm.refreshPermissions()
+            Task { await vm.refreshServerAccount() }
+        }
     }
 }

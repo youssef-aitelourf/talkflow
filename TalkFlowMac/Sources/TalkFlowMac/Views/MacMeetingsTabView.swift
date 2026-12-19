@@ -14,7 +14,7 @@ struct MacMeetingsTabView: View {
     @Bindable var viewModel: MacMeetingViewModel
     @Bindable var dictationViewModel: MacDictationViewModel
 
-    @State private var showMeetingsSidebar: Bool = true
+    @State private var isImporterPresented: Bool = false
     @State private var resultSubtab: ResultSubtab = .summary
     @State private var searchQuery: String = ""
     @State private var selectedSpeakerFilter: String?
@@ -28,20 +28,31 @@ struct MacMeetingsTabView: View {
     @State private var reconcileNewParticipantName: String = ""
     @State private var reconcileNewParticipantRole: String = ""
     @State private var reconcileRegenerateSummary: Bool = true
-    @State private var reconcileErrorMessage: String?
 
     var body: some View {
-        HStack(spacing: 0) {
-            if showMeetingsSidebar {
+        VStack(spacing: 0) {
+            if viewModel.isProcessing || viewModel.isReconciling {
+                progressBanner
+            }
+            HStack(spacing: 0) {
                 meetingsListColumn
                 Rectangle()
                     .fill(Color.primary.opacity(0.08))
                     .frame(width: 0.5)
+                detailArea
             }
-            detailArea
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("Réunions")
+        .fileImporter(
+            isPresented: $isImporterPresented,
+            allowedContentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .movie],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                Task { await viewModel.selectFile(url: url) }
+            }
+        }
         .task {
             await viewModel.onAppear()
             await viewModel.syncWithServer()
@@ -92,7 +103,7 @@ struct MacMeetingsTabView: View {
                 if viewModel.isServerLoggedIn {
                     Button {
                         Task {
-                            await viewModel.syncWithServer()
+                            await viewModel.syncWithServer(force: true)
                         }
                     } label: {
                         Group {
@@ -144,9 +155,9 @@ struct MacMeetingsTabView: View {
                                 title: recordDisplayTitle(record),
                                 date: record.createdAt,
                                 durationText: MeetingSegment.formatDuration(record.durationSeconds),
-                                participantCount: max(record.participants.count, record.uniqueSpeakers.count),
+                                participantCount: max(record.participants.count, viewModel.derivedStats(for: record).speakers.count),
                                 isSelected: viewModel.selectedRecordID == record.id,
-                                isDisabled: viewModel.isProcessing || viewModel.isReconciling
+                                isDisabled: false
                             ) {
                                 viewModel.selectedRecordID = record.id
                             }
@@ -169,7 +180,7 @@ struct MacMeetingsTabView: View {
 
     @ViewBuilder
     private var detailArea: some View {
-        if let record = viewModel.selectedRecord, !viewModel.isProcessing {
+        if let record = viewModel.selectedRecord {
             resultView(record)
         } else {
             newMeetingSetupView
@@ -182,8 +193,6 @@ struct MacMeetingsTabView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(alignment: .top, spacing: 12) {
-                    sidebarToggleButton
-
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Nouvelle réunion")
                             .font(.system(size: 26, weight: .bold))
@@ -236,22 +245,18 @@ struct MacMeetingsTabView: View {
 
                 contextAndModelCard
 
-                if viewModel.isProcessing {
-                    progressCard
-                } else {
-                    Button {
-                        viewModel.startTranscription()
-                    } label: {
-                        Label("Transcrire et résumer", systemImage: "sparkles")
-                            .font(.system(size: 14, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
-                    .controlSize(.large)
-                    .disabled(!viewModel.canStartTranscription)
+                Button {
+                    viewModel.startTranscription()
+                } label: {
+                    Label("Transcrire et résumer", systemImage: "sparkles")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+                .controlSize(.large)
+                .disabled(!viewModel.canStartTranscription)
             }
             .frame(maxWidth: 780, alignment: .leading)
             .padding(28)
@@ -567,38 +572,47 @@ struct MacMeetingsTabView: View {
         .meetingSurfaceCard()
     }
 
-    private var progressCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                ProgressView().controlSize(.small)
+    /// Non-blocking progress banner (transcription or speaker reconciliation): the rest of the tab stays usable.
+    private var progressBanner: some View {
+        HStack(spacing: 12) {
+            ProgressView().controlSize(.small)
+            VStack(alignment: .leading, spacing: 4) {
                 Text(progressLabel)
                     .font(.subheadline.weight(.semibold))
-                Spacer()
-                Button("Annuler", role: .destructive) {
+                    .lineLimit(1)
+                if viewModel.isReconciling {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView(value: progressFraction)
+                        .progressViewStyle(.linear)
+                }
+            }
+            Button("Annuler", role: .destructive) {
+                if viewModel.isReconciling {
+                    viewModel.cancelReconciliation()
+                } else {
                     viewModel.cancelTranscription()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
-
-            ProgressView(value: progressFraction)
-                .progressViewStyle(.linear)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.indigo.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.indigo.opacity(0.22), lineWidth: 0.5)
-                )
-        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+        .background(Color.indigo.opacity(0.08))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.indigo.opacity(0.22))
+                .frame(height: 0.5)
+        }
     }
 
     // MARK: - Result View
 
     private func resultView(_ record: MeetingRecord) -> some View {
-        let maxContentWidth: CGFloat = showMeetingsSidebar ? 960 : 1100
+        let maxContentWidth: CGFloat = 960
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -629,7 +643,7 @@ struct MacMeetingsTabView: View {
                     )
                 }
 
-                let speakers = record.uniqueSpeakers
+                let speakers = viewModel.derivedStats(for: record).speakers
                 if !speakers.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("INTERVENANTS")
@@ -707,8 +721,6 @@ struct MacMeetingsTabView: View {
         VStack(alignment: .leading, spacing: 14) {
             // Barre d'actions bien rangée
             HStack(spacing: 8) {
-                sidebarToggleButton
-
                 Button {
                     openReconcileSheet(for: record)
                 } label: {
@@ -964,7 +976,8 @@ struct MacMeetingsTabView: View {
 
     private func transcriptResultView(_ record: MeetingRecord) -> some View {
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let speakers = record.uniqueSpeakers
+        let stats = viewModel.derivedStats(for: record)
+        let speakers = stats.speakers
         let filteredSegments = record.segments.filter { segment in
             let matchesSpeaker = selectedSpeakerFilter == nil || segment.speaker == selectedSpeakerFilter
             let matchesQuery = trimmedQuery.isEmpty
@@ -1022,8 +1035,9 @@ struct MacMeetingsTabView: View {
                 if !speakers.isEmpty {
                     FlowLayout(spacing: 6) {
                         speakerFilterButton(title: "Tous", speaker: nil, count: record.segments.count)
+                            .help("\(MeetingFormatters.integer(stats.totalWordCount)) mots au total")
                         ForEach(speakers, id: \.self) { speaker in
-                            let count = record.segments.filter { $0.speaker == speaker }.count
+                            let count = stats.segmentCountBySpeaker[speaker] ?? 0
                             speakerFilterButton(title: speaker, speaker: speaker, count: count)
                         }
                     }
@@ -1118,19 +1132,6 @@ struct MacMeetingsTabView: View {
             .foregroundStyle(isSelected ? tint : .primary.opacity(0.85))
         }
         .buttonStyle(.plain)
-    }
-
-    private var sidebarToggleButton: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                showMeetingsSidebar.toggle()
-            }
-        } label: {
-            Image(systemName: "sidebar.left")
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .help(showMeetingsSidebar ? "Masquer la liste des réunions" : "Afficher la liste des réunions")
     }
 
     // MARK: - Sheets
@@ -1261,19 +1262,6 @@ struct MacMeetingsTabView: View {
             Toggle("Mettre à jour le récapitulatif et les actions", isOn: $reconcileRegenerateSummary)
                 .disabled(viewModel.isReconciling)
 
-            if viewModel.isReconciling {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(viewModel.progressDescription)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-            } else if let reconcileErrorMessage {
-                Label(reconcileErrorMessage, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-
             HStack {
                 Spacer()
                 Button("Annuler") {
@@ -1283,26 +1271,20 @@ struct MacMeetingsTabView: View {
                 .disabled(viewModel.isReconciling)
 
                 Button {
-                    Task {
-                        addReconcileDraftParticipant()
-                        reconcileErrorMessage = nil
-                        let sanitizedParticipants = reconcileDraftParticipants.compactMap { p -> MeetingParticipant? in
-                            let name = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !name.isEmpty else { return nil }
-                            return MeetingParticipant(id: p.id, name: name, role: p.role)
-                        }
-                        let succeeded = await viewModel.reconcileSpeakers(
-                            for: record,
-                            participants: sanitizedParticipants,
-                            meetingContext: reconcileDraftContext,
-                            regenerateSummary: reconcileRegenerateSummary
-                        )
-                        if succeeded {
-                            isShowingReconcileSheet = false
-                        } else {
-                            reconcileErrorMessage = viewModel.errorMessage ?? "Impossible de recouper les intervenants."
-                        }
+                    addReconcileDraftParticipant()
+                    let sanitizedParticipants = reconcileDraftParticipants.compactMap { p -> MeetingParticipant? in
+                        let name = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty else { return nil }
+                        return MeetingParticipant(id: p.id, name: name, role: p.role)
                     }
+                    // Runs in the background (cancellable from the banner): close the sheet right away.
+                    viewModel.startReconcileSpeakers(
+                        for: record,
+                        participants: sanitizedParticipants,
+                        meetingContext: reconcileDraftContext,
+                        regenerateSummary: reconcileRegenerateSummary
+                    )
+                    isShowingReconcileSheet = false
                 } label: {
                     Label("Recouper", systemImage: "person.2.badge.gearshape")
                 }
@@ -1314,7 +1296,6 @@ struct MacMeetingsTabView: View {
         }
         .padding(20)
         .frame(width: 520)
-        .interactiveDismissDisabled(viewModel.isReconciling)
     }
 
     private func openReconcileSheet(for record: MeetingRecord) {
@@ -1323,7 +1304,6 @@ struct MacMeetingsTabView: View {
         reconcileNewParticipantName = ""
         reconcileNewParticipantRole = ""
         reconcileRegenerateSummary = true
-        reconcileErrorMessage = nil
         isShowingReconcileSheet = true
     }
 
@@ -1370,22 +1350,12 @@ struct MacMeetingsTabView: View {
     }
 
     private func formatInteger(_ value: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.locale = Locale(identifier: "fr_FR")
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        MeetingFormatters.integer(value)
     }
 
+    /// Non-blocking SwiftUI file importer (no `runModal()`).
     private func presentOpenPanel() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.audio, .mpeg4Audio, .mp3, .wav, .movie]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
-            Task {
-                await viewModel.selectFile(url: url)
-            }
-        }
+        isImporterPresented = true
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -1412,6 +1382,20 @@ struct MacMeetingsTabView: View {
 }
 
 // MARK: - Supporting Components
+
+@MainActor
+private enum MeetingFormatters {
+    private static let integerFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "fr_FR")
+        return formatter
+    }()
+
+    static func integer(_ value: Int) -> String {
+        integerFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+}
 
 private struct MeetingSidebarCard: View {
     let title: String
