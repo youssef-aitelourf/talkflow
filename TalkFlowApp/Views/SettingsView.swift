@@ -2,9 +2,73 @@ import SwiftUI
 import TalkFlowCore
 import UIKit
 
+/// Keyboard pairing (`TFPAIR:<64 hex>`) for builds without App Group (SideStore): the user taps this field
+/// with the TalkFlow keyboard, which types its secret; the app stores it and restarts `FlowSessionServer`.
+/// Shared by `SettingsView` and the onboarding pairing step.
+struct KeyboardPairingField: View {
+    @Bindable var viewModel: DictationViewModel
+    var onPaired: (() -> Void)?
+
+    @State private var probeText: String = ""
+    @State private var pairingSucceeded: Bool = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("Touche ici avec le clavier TalkFlow…", text: $probeText)
+                .textFieldStyle(.roundedBorder)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused($isFocused)
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        prepareProbe()
+                    }
+                )
+                .onChange(of: isFocused) { _, focused in
+                    if focused {
+                        prepareProbe()
+                    }
+                }
+                .onChange(of: probeText) { _, newValue in
+                    if let token = SharedTranscriptionBridge.extractPairingToken(from: newValue) {
+                        viewModel.completeKeyboardPairing(bridgeToken: token)
+                        probeText = ""
+                        pairingSucceeded = true
+                        isFocused = false
+                        onPaired?()
+                    }
+                }
+                .sensoryFeedback(.success, trigger: pairingSucceeded) { _, newValue in newValue }
+
+            if pairingSucceeded || viewModel.isKeyboardPaired {
+                Label("✓ Clavier appairé", systemImage: "checkmark.circle.fill")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.green)
+            }
+
+            Text("Sous SideStore sans App Group, touche ce champ avec le clavier TalkFlow pour lui transmettre ta session en 1 seconde.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func prepareProbe() {
+        viewModel.activateBackgroundBridge()
+        if !probeText.hasPrefix("TFPAIR:") {
+            probeText = "TFPAIR:"
+        }
+    }
+}
+
 struct SettingsView: View {
     @Bindable var viewModel: DictationViewModel
-    @Environment(\.dismiss) private var dismiss
+
+    private enum LoginField: Hashable {
+        case email
+        case password
+    }
 
     @State private var serverURLDraft: String = ""
     @State private var showServerURLField: Bool = false
@@ -19,9 +83,8 @@ struct SettingsView: View {
     @State private var newSnippetExpansion: String = ""
     @State private var showResetCorrectorAlert: Bool = false
     @State private var correctorResetFeedback: String?
-    @State private var keyboardSyncProbeText: String = ""
-    @State private var keyboardPairingSucceeded: Bool = false
-    @FocusState private var isKeyboardSyncProbeFocused: Bool
+    @State private var hapticIntensityDraft: Double = TranscriptionSettings.defaultKeyboardHapticsIntensity
+    @FocusState private var focusedLoginField: LoginField?
 
     var body: some View {
         NavigationStack {
@@ -39,20 +102,16 @@ struct SettingsView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Réglages")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Fermer") {
-                        commitDrafts()
-                        dismiss()
-                    }
-                }
-            }
             .onAppear {
                 syncDraftsForCurrentProvider()
+                hapticIntensityDraft = viewModel.settings.keyboardHapticsIntensity
                 viewModel.refreshLearnedKeyboardWords()
                 if viewModel.isServerLoggedIn {
                     viewModel.activateBackgroundBridge()
                 }
+            }
+            .onDisappear {
+                commitDrafts()
             }
             .task {
                 if viewModel.isServerLoggedIn {
@@ -87,11 +146,13 @@ struct SettingsView: View {
                     HStack {
                         Text("Intensité")
                         Spacer()
-                        Text(Self.hapticIntensityLabel(viewModel.settings.keyboardHapticsIntensity))
+                        Text(Self.hapticIntensityLabel(hapticIntensityDraft))
                             .foregroundStyle(.secondary)
                     }
+                    // The slider edits a local draft; settings, App Group and Keychain are written only
+                    // once the finger is lifted (`onEditingChanged == false`).
                     Slider(
-                        value: $viewModel.settings.keyboardHapticsIntensity,
+                        value: $hapticIntensityDraft,
                         in: TranscriptionSettings.keyboardHapticsIntensityRange,
                         step: 0.04
                     ) {
@@ -102,8 +163,12 @@ struct SettingsView: View {
                     } maximumValueLabel: {
                         Text("Fort")
                             .font(.caption2)
+                    } onEditingChanged: { isEditing in
+                        if !isEditing {
+                            viewModel.settings.keyboardHapticsIntensity = hapticIntensityDraft
+                        }
                     }
-                    .onChange(of: viewModel.settings.keyboardHapticsIntensity) { _, intensity in
+                    .onChange(of: hapticIntensityDraft) { _, intensity in
                         // Same mapping as the keyboard, so the preview feels like typing.
                         let feedback = KeyboardHapticFeedback(sliderValue: intensity)
                         let style: UIImpactFeedbackGenerator.FeedbackStyle
@@ -170,10 +235,7 @@ struct SettingsView: View {
             }
 
             Button {
-                dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    viewModel.relaunchOnboarding()
-                }
+                viewModel.relaunchOnboarding()
             } label: {
                 Label("Relancer l'assistant de configuration", systemImage: "wand.and.stars")
             }
@@ -191,47 +253,7 @@ struct SettingsView: View {
             }
 
             if !viewModel.isAppGroupActive && viewModel.isServerLoggedIn {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField("Touche ici avec le clavier TalkFlow…", text: $keyboardSyncProbeText)
-                        .textFieldStyle(.roundedBorder)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($isKeyboardSyncProbeFocused)
-                        .simultaneousGesture(
-                            TapGesture().onEnded {
-                                viewModel.activateBackgroundBridge()
-                                if !keyboardSyncProbeText.hasPrefix("TFPAIR:") {
-                                    keyboardSyncProbeText = "TFPAIR:"
-                                }
-                            }
-                        )
-                        .onChange(of: isKeyboardSyncProbeFocused) { _, isFocused in
-                            if isFocused {
-                                viewModel.activateBackgroundBridge()
-                                if !keyboardSyncProbeText.hasPrefix("TFPAIR:") {
-                                    keyboardSyncProbeText = "TFPAIR:"
-                                }
-                            }
-                        }
-                        .onChange(of: keyboardSyncProbeText) { _, newValue in
-                            if let token = SharedTranscriptionBridge.extractPairingToken(from: newValue) {
-                                viewModel.completeKeyboardPairing(bridgeToken: token)
-                                keyboardSyncProbeText = ""
-                                keyboardPairingSucceeded = true
-                            }
-                        }
-
-                    if keyboardPairingSucceeded || viewModel.isKeyboardPaired {
-                        Label("✓ Clavier appairé", systemImage: "checkmark.circle.fill")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.green)
-                    }
-
-                    Text("Sous SideStore sans App Group, touche ce champ avec le clavier TalkFlow pour lui transmettre ta session en 1 seconde.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 2)
+                KeyboardPairingField(viewModel: viewModel)
             }
         } footer: {
             Text("Sous SideStore, ce pont peut être indisponible : l'historique et les stats viennent alors uniquement de ton compte TalkFlow.")
@@ -304,9 +326,12 @@ struct SettingsView: View {
                     .keyboardType(.emailAddress)
                     .autocorrectionDisabled()
                     .submitLabel(.next)
+                    .focused($focusedLoginField, equals: .email)
+                    .onSubmit { focusedLoginField = .password }
                 SecureField("Mot de passe", text: $serverPasswordDraft)
                     .textContentType(.password)
                     .submitLabel(.go)
+                    .focused($focusedLoginField, equals: .password)
                     .onSubmit {
                         let ready = !serverAuthBusy
                             && !serverEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -553,7 +578,7 @@ struct SettingsView: View {
         } header: {
             Text("Comportement")
         } footer: {
-            Text("WAV 16 kHz mono (~1,9 Mo/min), envoyé à ton compte TalkFlow. Jusqu'à 25 min / 50 Mo par dictée.")
+            Text("M4A AAC 32 kbps mono (~0,24 Mo/min) dès 2 s de dictée, WAV 16 kHz sinon, envoyé à ton compte TalkFlow. Jusqu'à 25 min / 50 Mo par dictée.")
         }
     }
 
@@ -568,9 +593,9 @@ struct SettingsView: View {
 
     private func commitServerURL() {
         let trimmed = serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        viewModel.settings.talkflowServerBaseURL = trimmed.isEmpty
-            ? TranscriptionSettings.defaultTalkflowServerBaseURL
-            : trimmed
+        let resolved = trimmed.isEmpty ? TranscriptionSettings.defaultTalkflowServerBaseURL : trimmed
+        guard viewModel.settings.talkflowServerBaseURL != resolved else { return }
+        viewModel.settings.talkflowServerBaseURL = resolved
     }
 
     private func loginToServer() async {

@@ -26,13 +26,16 @@ final class TalkFlowUITests: XCTestCase {
         XCTAssertTrue(messageStyleButton.exists)
         messageStyleButton.tap()
 
-        // 3. History sheet opens and closes cleanly
-        app.buttons["Historique"].tap()
+        // 3. History tab opens (native TabView, no sheet to close)
+        let historyTab = app.tabBars.buttons["Historique"]
+        XCTAssertTrue(historyTab.waitForExistence(timeout: 5), "History tab should be in the tab bar")
+        historyTab.tap()
         XCTAssertTrue(app.navigationBars["Historique"].waitForExistence(timeout: 5))
-        app.buttons["Fermer"].tap()
 
-        // 4. Settings sheet: AZERTY/QWERTY, Dictionary word add, Snippet add
-        app.buttons["Réglages"].tap()
+        // 4. Settings tab: AZERTY/QWERTY, Dictionary word add, Snippet add
+        let settingsTab = app.tabBars.buttons["Réglages"]
+        XCTAssertTrue(settingsTab.exists, "Settings tab should be in the tab bar")
+        settingsTab.tap()
         XCTAssertTrue(app.navigationBars["Réglages"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["AZERTY"].exists)
         XCTAssertTrue(app.buttons["QWERTY"].exists)
@@ -63,7 +66,10 @@ final class TalkFlowUITests: XCTestCase {
             XCTAssertTrue(app.staticTexts["« mon mail »"].waitForExistence(timeout: 4))
         }
 
-        app.buttons["Fermer"].tap()
+        // 5. Back to the dictation tab
+        let dictationTab = app.tabBars.buttons["Dicter"]
+        XCTAssertTrue(dictationTab.exists, "Dictation tab should be in the tab bar")
+        dictationTab.tap()
         XCTAssertTrue(app.navigationBars["TalkFlow"].waitForExistence(timeout: 5))
     }
 

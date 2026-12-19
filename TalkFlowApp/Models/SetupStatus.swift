@@ -8,7 +8,12 @@ enum OnboardingStep: String, CaseIterable, Identifiable {
     case microphone
     case apiKey
     case keyboard
+    /// Conditional: only shown without App Group once logged in and while the keyboard is not paired.
+    case keyboardPairing
     case actionButton
+
+    /// Steps that are part of the standard flow (the pairing step is inserted dynamically).
+    static let standardSteps: [OnboardingStep] = [.microphone, .apiKey, .keyboard, .actionButton]
 
     var id: String { rawValue }
 
@@ -20,6 +25,8 @@ enum OnboardingStep: String, CaseIterable, Identifiable {
             return "Compte TalkFlow"
         case .keyboard:
             return "Clavier iOS"
+        case .keyboardPairing:
+            return "Appairage du clavier"
         case .actionButton:
             return "Bouton Action"
         }
@@ -33,6 +40,8 @@ enum OnboardingStep: String, CaseIterable, Identifiable {
             return "Compte"
         case .keyboard:
             return "Clavier"
+        case .keyboardPairing:
+            return "Appairage"
         case .actionButton:
             return "Action"
         }
@@ -46,6 +55,8 @@ enum OnboardingStep: String, CaseIterable, Identifiable {
             return "key.fill"
         case .keyboard:
             return "keyboard.fill"
+        case .keyboardPairing:
+            return "link"
         case .actionButton:
             return "button.horizontal.top.press.fill"
         }

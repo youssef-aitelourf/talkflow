@@ -13,6 +13,12 @@ struct ServerAccountsView: View {
     @State private var revealedPasswordLabel: String?
     @State private var pendingDisableToggle: AdminUserSummary?
     @State private var pendingPasswordReset: AdminUserSummary?
+    @FocusState private var focusedNewAccountField: NewAccountField?
+
+    private enum NewAccountField: Hashable {
+        case email
+        case displayName
+    }
 
     var body: some View {
         List {
@@ -50,7 +56,13 @@ struct ServerAccountsView: View {
                     .textInputAutocapitalization(.never)
                     .keyboardType(.emailAddress)
                     .autocorrectionDisabled()
+                    .submitLabel(.next)
+                    .focused($focusedNewAccountField, equals: .email)
+                    .onSubmit { focusedNewAccountField = .displayName }
                 TextField("Nom affiché", text: $newDisplayName)
+                    .submitLabel(.done)
+                    .focused($focusedNewAccountField, equals: .displayName)
+                    .onSubmit { focusedNewAccountField = nil }
                 Button("Créer le compte") {
                     Task { await createUser() }
                 }
@@ -232,16 +244,31 @@ struct ServerChangePasswordView: View {
     @State private var confirmPassword = ""
     @State private var isBusy = false
     @State private var feedback: String?
+    @FocusState private var focusedField: PasswordField?
+
+    private enum PasswordField: Hashable {
+        case current
+        case new
+        case confirm
+    }
 
     var body: some View {
         Form {
             Section {
                 SecureField("Mot de passe actuel", text: $currentPassword)
                     .textContentType(.password)
+                    .submitLabel(.next)
+                    .focused($focusedField, equals: .current)
+                    .onSubmit { focusedField = .new }
                 SecureField("Nouveau mot de passe", text: $newPassword)
                     .textContentType(.newPassword)
+                    .submitLabel(.next)
+                    .focused($focusedField, equals: .new)
+                    .onSubmit { focusedField = .confirm }
                 SecureField("Confirmer", text: $confirmPassword)
                     .textContentType(.newPassword)
+                    .submitLabel(.go)
+                    .focused($focusedField, equals: .confirm)
                     .onSubmit {
                         if canSubmit && !isBusy { Task { await submit() } }
                     }
@@ -260,6 +287,9 @@ struct ServerChangePasswordView: View {
         }
         .navigationTitle("Mot de passe")
         .navigationBarTitleDisplayMode(.inline)
+        .sensoryFeedback(.success, trigger: feedback) { _, newValue in
+            newValue == "Mot de passe mis à jour."
+        }
     }
 
     private var canSubmit: Bool {

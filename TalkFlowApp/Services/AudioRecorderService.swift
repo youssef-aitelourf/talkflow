@@ -3,9 +3,105 @@ import Foundation
 import Observation
 import TalkFlowCore
 
+/// Raw 16 kHz mono PCM16 captured from the microphone, before encoding (cheap to hand off).
+struct CapturedAudio: Sendable {
+    let pcm: Data
+    let durationSeconds: TimeInterval
+}
+
+/// Upload-ready dictation audio: `format` is `"m4a"` (AAC 32 kbps mono) or `"wav"` (16 kHz mono PCM16).
 struct RecordedAudio: Sendable {
     let data: Data
+    let format: String
     let durationSeconds: TimeInterval
+}
+
+/// Encodes captured PCM off the MainActor: speech check, WAV, and M4A/AAC 32 kbps for dictations of 2 s or more.
+/// Falls back to WAV when the dictation is shorter than `minimumM4ADuration` or when the AAC encoder fails.
+enum DictationAudioEncoder {
+    static let minimumM4ADuration: TimeInterval = 2
+    private static let sampleRate = 16_000
+    private static let queue = DispatchQueue(label: "com.talkflow.dictation-encoder", qos: .userInitiated)
+
+    static func encode(_ captured: CapturedAudio) async throws -> RecordedAudio {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    continuation.resume(returning: try encodeSync(captured))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func encodeSync(_ captured: CapturedAudio) throws -> RecordedAudio {
+        guard !captured.pcm.isEmpty else {
+            throw AudioRecorderError.failedToReadRecording
+        }
+        guard SpeechActivityMonitor.containsSpeech(inPCM16: captured.pcm) else {
+            throw AudioRecorderError.noSpeechDetected
+        }
+
+        if captured.durationSeconds >= minimumM4ADuration,
+           let m4a = try? encodeM4A(pcm: captured.pcm),
+           !m4a.isEmpty {
+            return RecordedAudio(data: m4a, format: "m4a", durationSeconds: captured.durationSeconds)
+        }
+
+        let wav = WAVEncoder.encodePCM16Mono(pcmData: captured.pcm, sampleRate: UInt32(sampleRate))
+        return RecordedAudio(data: wav, format: "wav", durationSeconds: captured.durationSeconds)
+    }
+
+    private static func encodeM4A(pcm: Data) throws -> Data {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("talkflow-dictation-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try writeM4A(pcm: pcm, to: url)
+        return try Data(contentsOf: url)
+    }
+
+    /// Streams the PCM through `AVAudioFile` (AAC-LC, 16 kHz, mono, 32 kbps) in 1 s slices.
+    /// The file is finalised when it leaves this function's scope.
+    private static func writeM4A(pcm: Data, to url: URL) throws {
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 32_000,
+        ]
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        let format = file.processingFormat
+        let totalFrames = pcm.count / MemoryLayout<Int16>.size
+        let sliceFrames = sampleRate
+        var offset = 0
+
+        try pcm.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            while offset < totalFrames {
+                let count = min(sliceFrames, totalFrames - offset)
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+                      let channel = buffer.floatChannelData?[0]
+                else {
+                    throw AudioRecorderError.failedToReadRecording
+                }
+                buffer.frameLength = AVAudioFrameCount(count)
+                for index in 0..<count {
+                    let sample = raw.loadUnaligned(
+                        fromByteOffset: (offset + index) * MemoryLayout<Int16>.size,
+                        as: Int16.self
+                    )
+                    channel[index] = Float(sample) / 32_768.0
+                }
+                try file.write(from: buffer)
+                offset += count
+            }
+        }
+    }
 }
 
 enum AudioRecorderError: Error, LocalizedError {
@@ -383,7 +479,9 @@ final class AudioRecorderService: NSObject {
         startMeteringLoop(maxDurationSeconds: maxDurationSeconds, onAutoStop: onAutoStop)
     }
 
-    func stopRecording(keepEngineWarm: Bool = true) throws -> RecordedAudio {
+    /// Stops capturing and returns the raw PCM. Encoding (WAV / M4A) and the speech check run off the
+    /// MainActor in `DictationAudioEncoder`.
+    func stopRecording(keepEngineWarm: Bool = true) throws -> CapturedAudio {
         guard isRecording else {
             throw AudioRecorderError.noActiveRecording
         }
@@ -405,12 +503,7 @@ final class AudioRecorderService: NSObject {
         guard !pcmData.isEmpty else {
             throw AudioRecorderError.failedToReadRecording
         }
-        guard SpeechActivityMonitor.containsSpeech(inPCM16: pcmData) else {
-            throw AudioRecorderError.noSpeechDetected
-        }
-
-        let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcmData, sampleRate: 16_000)
-        return RecordedAudio(data: wavData, durationSeconds: duration)
+        return CapturedAudio(pcm: pcmData, durationSeconds: duration)
     }
 
     func cancelRecording(keepEngineWarm: Bool = true) {
@@ -463,13 +556,20 @@ final class AudioRecorderService: NSObject {
             while !Task.isCancelled {
                 guard let self, self.isRecording else { break }
                 let nowDate = Date()
+                var elapsed = self.elapsedSeconds
                 if let start = self.startDate {
-                    self.elapsedSeconds = nowDate.timeIntervalSince(start)
+                    elapsed = nowDate.timeIntervalSince(start)
+                    // The timer label only shows whole seconds: publish once per second, not at 12.5 Hz.
+                    if Int(elapsed) != Int(self.elapsedSeconds) {
+                        self.elapsedSeconds = elapsed
+                    }
                 }
                 let power = self.captureBox.currentPower()
-                self.normalizedPower = power
+                if abs(power - self.normalizedPower) > 0.01 {
+                    self.normalizedPower = power
+                }
 
-                if self.elapsedSeconds >= limit {
+                if elapsed >= limit {
                     onAutoStop(.maxDurationReached)
                     break
                 }

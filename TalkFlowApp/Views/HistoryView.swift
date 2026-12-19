@@ -1,11 +1,50 @@
+import CoreTransferable
 import SwiftUI
 import TalkFlowCore
+import UniformTypeIdentifiers
+
+/// JSON export of the history. The file is only serialised when the user actually shares it
+/// (`FileRepresentation`), never while rendering the view.
+struct HistoryExportDocument: Transferable {
+    let records: [TranscriptionRecord]
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .json) { document in
+            let data = try TranscriptionHistoryExporter.exportJSONData(records: document.records)
+            let dateStr = ISO8601DateFormatter.string(
+                from: Date(),
+                timeZone: .current,
+                formatOptions: [.withFullDate]
+            )
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("TalkFlowHistoryExports", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let url = directory.appendingPathComponent("talkflow-historique-\(dateStr).json")
+            try data.write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
+    }
+}
 
 struct HistoryView: View {
     @Bindable var viewModel: DictationViewModel
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var showClearConfirmation = false
+    @State private var searchText = ""
+
+    /// Instant local filter over text, style and model.
+    private var filteredHistory: [TranscriptionRecord] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return viewModel.history }
+        return viewModel.history.filter { record in
+            record.text.localizedCaseInsensitiveContains(query)
+                || (record.style?.displayName.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -97,7 +136,11 @@ struct HistoryView: View {
                             }
 
                             Section("Dictées récentes") {
-                                ForEach(viewModel.history) { record in
+                                if isSearching && filteredHistory.isEmpty {
+                                    ContentUnavailableView.search(text: searchText)
+                                        .listRowBackground(Color.clear)
+                                }
+                                ForEach(filteredHistory) { record in
                                     VStack(alignment: .leading, spacing: 8) {
                                         HStack(alignment: .top) {
                                             Text(record.text)
@@ -162,6 +205,7 @@ struct HistoryView: View {
             }
             .navigationTitle("Historique")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "Rechercher dans les dictées")
             .refreshable {
                 await viewModel.refreshAllHistory()
             }
@@ -183,23 +227,20 @@ struct HistoryView: View {
             }
             .toolbar {
                 if !viewModel.history.isEmpty {
-                    ToolbarItemGroup(placement: .topBarLeading) {
-                        if let exportURL = viewModel.historyJSONExportURL() {
-                            ShareLink(item: exportURL) {
-                                Image(systemName: "square.and.arrow.up")
-                            }
-                            .accessibilityLabel("Exporter en JSON")
+                    ToolbarItem(placement: .topBarLeading) {
+                        ShareLink(
+                            item: HistoryExportDocument(records: viewModel.history),
+                            preview: SharePreview("Historique TalkFlow (JSON)")
+                        ) {
+                            Image(systemName: "square.and.arrow.up")
                         }
+                        .accessibilityLabel("Exporter en JSON")
+                    }
 
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button("Vider", role: .destructive) {
                             showClearConfirmation = true
                         }
-                    }
-                }
-
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Fermer") {
-                        dismiss()
                     }
                 }
             }

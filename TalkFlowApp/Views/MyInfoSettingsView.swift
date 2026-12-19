@@ -2,9 +2,14 @@ import SwiftUI
 import TalkFlowCore
 
 /// Local "Mes infos" editor for homemade keyboard AutoFill (K6.4).
-/// Data is stored AES-GCM encrypted inside the App Group container, never logged, and never sent over the network.
+/// With an App Group, data is stored AES-GCM encrypted inside the shared container (readable by the keyboard),
+/// never logged, and never sent over the network. Without App Group (SideStore builds) nothing can be shared
+/// with the keyboard, and the profile is only kept in memory while the app is running.
 struct MyInfoSettingsView: View {
     @Bindable var viewModel: DictationViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var didSave = false
 
     @State private var givenName: String = ""
     @State private var familyName: String = ""
@@ -23,6 +28,8 @@ struct MyInfoSettingsView: View {
 
     var body: some View {
         Form {
+            storageStatusSection
+
             Section {
                 TextField("Prénom", text: $givenName)
                     .textContentType(.givenName)
@@ -78,19 +85,73 @@ struct MyInfoSettingsView: View {
             } header: {
                 Text("Adresse postale")
             } footer: {
-                Text("Ces informations restent strictement sur ton appareil (chiffrées AES-GCM dans l'App Group) et ne sont jamais envoyées sur le réseau.")
+                Text("Ces informations ne sont jamais envoyées sur le réseau.")
             }
         }
         .navigationTitle("Mes infos")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear(perform: loadFromViewModel)
-        .onDisappear(perform: persistToViewModel)
+        .onDisappear {
+            if !didSave {
+                persistToViewModel()
+            }
+        }
+        .sensoryFeedback(.success, trigger: didSave) { _, newValue in newValue }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Enregistrer") {
+                Button {
                     persistToViewModel()
+                    didSave = true
+                    // Short visual confirmation, then back to the settings list.
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(700))
+                        dismiss()
+                    }
+                } label: {
+                    if didSave {
+                        Label("Enregistré", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("Enregistrer")
+                    }
+                }
+                .disabled(didSave)
+            }
+        }
+    }
+
+    /// Where the profile lives and what the keyboard can do with it.
+    private var storageStatusSection: some View {
+        Section {
+            if viewModel.isAppGroupActive {
+                Label {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Partagé avec le clavier")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Stocké chiffré (AES-GCM) dans l'App Group, hors sauvegarde iCloud. Le clavier TalkFlow peut proposer ces infos en saisie automatique.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundStyle(.green)
+                }
+            } else {
+                Label {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("App Group indisponible (SideStore)")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Sans App Group, ces infos restent uniquement dans l'app, en mémoire : elles sont perdues à la fermeture de l'app et le clavier TalkFlow ne peut pas les lire. L'AutoFill du clavier est donc désactivé sur cette installation.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
                 }
             }
+        } header: {
+            Text("Stockage")
         }
     }
 

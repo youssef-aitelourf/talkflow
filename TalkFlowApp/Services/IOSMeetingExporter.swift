@@ -96,6 +96,13 @@ enum IOSMeetingExporter: Sendable {
         }
     }
 
+    /// Deletes export files (PDF / Markdown / text) older than `maxAge` from the temporary export folder.
+    static func purgeStaleExports(maxAge: TimeInterval = 24 * 3_600) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(exportDirectoryName, isDirectory: true)
+        IOSMeetingAudioPreparer.purgeEntries(in: dir, olderThan: maxAge)
+    }
+
     static func writeTemporaryExportFile(
         record: MeetingRecord,
         format: IOSMeetingExportFormat,

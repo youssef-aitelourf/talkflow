@@ -16,14 +16,12 @@ struct TalkFlowApp: App {
             if CommandLine.arguments.contains("--keyboard-preview") {
                 KeyboardPreviewView()
             } else {
-                DictationView(viewModel: viewModel, meetingViewModel: meetingViewModel)
+                RootTabView(viewModel: viewModel, meetingViewModel: meetingViewModel)
                     .onOpenURL { url in
                         if url.isFileURL {
                             viewModel.showOnboardingSheet = false
-                            viewModel.showSettingsSheet = false
-                            viewModel.showHistorySheet = false
                             viewModel.showStatsSheet = false
-                            viewModel.showMeetingsSheet = true
+                            viewModel.selectedTab = .meetings
                             Task {
                                 await meetingViewModel.importIncomingFile(url: url)
                             }
@@ -40,7 +38,20 @@ struct TalkFlowApp: App {
                             await viewModel.refreshServerAccount()
                         }
                     }
+                    .task(priority: .background) {
+                        await Self.cleanUpTemporaryFiles(viewModel: viewModel)
+                    }
             }
         }
+    }
+
+    /// Launch housekeeping on a background-priority task (never blocks the first frame):
+    /// meeting exports, stale Dictaphone inbox / chunk files and expired pending audio.
+    private static func cleanUpTemporaryFiles(viewModel: DictationViewModel) async {
+        await Task.detached(priority: .background) {
+            IOSMeetingExporter.purgeStaleExports()
+            IOSMeetingAudioPreparer.purgeStaleTempFiles()
+        }.value
+        await viewModel.purgeExpiredPendingAudios()
     }
 }

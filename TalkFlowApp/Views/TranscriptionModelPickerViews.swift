@@ -52,7 +52,7 @@ struct ServerCatalogModelPickerSection: View {
                         .font(.footnote)
                         .foregroundStyle(.red)
                     Button("Réessayer") {
-                        Task { await loadCatalog() }
+                        Task { await loadCatalog(force: true) }
                     }
                 }
             } else {
@@ -94,7 +94,13 @@ struct ServerCatalogModelPickerSection: View {
             await loadCatalog()
         }
         .onChange(of: viewModel.settings.resolvedTalkflowServerBaseURL) { _, _ in
-            Task { await loadCatalog() }
+            Task { await loadCatalog(force: true) }
+        }
+        // Stays in sync when the model is switched from the Dicter tab pill.
+        .onChange(of: viewModel.settings.activeModel) { _, newValue in
+            if selectedModelID != newValue, models.contains(where: { $0.id == newValue }) {
+                selectedModelID = newValue
+            }
         }
     }
 
@@ -105,7 +111,7 @@ struct ServerCatalogModelPickerSection: View {
         return model.label
     }
 
-    private func loadCatalog() async {
+    private func loadCatalog(force: Bool = false) async {
         guard viewModel.isServerLoggedIn else {
             models = []
             selectedModelID = viewModel.settings.activeModel
@@ -116,7 +122,7 @@ struct ServerCatalogModelPickerSection: View {
         defer { isLoading = false }
 
         do {
-            let fetched = try await viewModel.fetchServerModelCatalog()
+            let fetched = try await viewModel.fetchServerModelCatalog(force: force)
             applyCatalog(fetched)
         } catch {
             loadError = error.localizedDescription
