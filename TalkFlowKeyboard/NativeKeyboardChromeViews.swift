@@ -77,6 +77,8 @@ final class NativeKeyboardTopBarView: UIView {
     private var currentSuggestions: [KeyboardSuggestion] = []
     /// Predictions shown in an empty field ("Je", "Le", "Bonjour"): banners may take their place.
     private var currentSuggestionsAreEmptyFieldPredictions = false
+    /// The bar is no longer cleared after a tap, so a fast double tap would apply the same suggestion twice.
+    private var currentSuggestionsConsumed = false
     private var currentLayoutMode: KeyboardLayoutMode = .azerty
     private var currentAccents: [String] = []
     private var currentAvailableText: String?
@@ -493,6 +495,7 @@ final class NativeKeyboardTopBarView: UIView {
         currentSuggestions = capped
         currentSuggestionsAreEmptyFieldPredictions = isEmptyFieldPrediction
         if contentChanged {
+            currentSuggestionsConsumed = false
             applySuggestionsToPool()
         }
         refreshCenterContent()
@@ -949,7 +952,12 @@ final class NativeKeyboardTopBarView: UIView {
     }
 
     @objc private func handleSuggestionButtonTap(_ sender: UIButton) {
-        guard sender.tag >= 0 && sender.tag < currentSuggestions.count else { return }
+        guard !currentSuggestionsConsumed,
+              sender.tag >= 0 && sender.tag < currentSuggestions.count else { return }
+        currentSuggestionsConsumed = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.currentSuggestionsConsumed = false
+        }
         onSuggestionTap?(currentSuggestions[sender.tag])
     }
 
