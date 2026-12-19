@@ -266,6 +266,7 @@ final class KeyboardViewController: UIInputViewController {
     private var remoteTranscribingPollTask: Task<Void, Never>?
     private var remoteRecordingPollTask: Task<Void, Never>?
     private var isPairingInProgress = false
+    private var isHostProbeInFlight = false
     private static let maxKeyboardRecordingSeconds = 240 // 4 min (~7.6 MB PCM, safely under 10 MB inline API cap)
     private static let pendingAudioMaxAgeSeconds: TimeInterval = 86_400 // 24 h
 
@@ -1261,7 +1262,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func probeHostConfigAndSession() {
+        guard !isHostProbeInFlight else { return }
+        isHostProbeInFlight = true
         Task { @MainActor [weak self] in
+            defer { self?.isHostProbeInFlight = false }
             _ = await self?.performHostProbe()
         }
     }

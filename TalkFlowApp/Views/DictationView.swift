@@ -63,37 +63,49 @@ struct DictationView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 14) {
-                providerStatusBar
+            ScrollView {
+                VStack(spacing: 14) {
+                    providerStatusBar
+                        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
 
-                styleSelectorBar
+                    styleSelectorBar
+                        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
 
-                if !viewModel.isServerLoggedIn {
-                    loginCallToAction
+                    if !viewModel.isServerLoggedIn {
+                        loginCallToAction
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                    }
+
+                    if !viewModel.setupStatus.isCoreSetupComplete {
+                        incompleteSetupBanner
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                    }
+
+                    if viewModel.showKeyboardReadyBanner {
+                        keyboardReadyBanner
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                    }
+
+                    if let errorMessage = viewModel.errorMessage {
+                        errorBanner(errorMessage)
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                    }
+
+                    transcriptCard
                 }
-
-                if !viewModel.setupStatus.isCoreSetupComplete {
-                    incompleteSetupBanner
-                }
-
-                if viewModel.showKeyboardReadyBanner {
-                    keyboardReadyBanner
-                }
-
-                if let errorMessage = viewModel.errorMessage {
-                    errorBanner(errorMessage)
-                }
-
-                transcriptCard
-
-                Spacer(minLength: 4)
-
-                recordingDock
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .padding(.bottom, 20)
+            .scrollDismissesKeyboard(.interactively)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                recordingDock
+                    .padding(.horizontal, 20)
+                    .padding(.top, 6)
+                    .padding(.bottom, 8)
+                    .background(.ultraThinMaterial)
+            }
             .navigationTitle("TalkFlow")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -309,6 +321,8 @@ struct DictationView: View {
             Button("Ouvrir") {
                 viewModel.selectedTab = .settings
             }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
         }
@@ -496,6 +510,7 @@ struct DictationView: View {
                 Color.clear.frame(width: 52, height: 52)
             }
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .padding(.top, 4)
     }
 

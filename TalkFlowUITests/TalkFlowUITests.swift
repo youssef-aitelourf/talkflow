@@ -8,6 +8,11 @@ final class TalkFlowUITests: XCTestCase {
     @MainActor
     func testOnboardingSkipStyleSwitchDictionaryAndSnippets() throws {
         let app = XCUIApplication()
+        // Isolate from other UI tests that dismiss onboarding (UserDefaults persists in the app container).
+        app.launchArguments += [
+            "-talkflow.onboardingDismissed.v1",
+            "NO",
+        ]
         app.launch()
 
         // 1. Onboarding appears on clean simulator launch (missing mic, key, keyboard)
