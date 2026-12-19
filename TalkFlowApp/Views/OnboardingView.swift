@@ -13,6 +13,13 @@ struct OnboardingView: View {
     @State private var serverPasswordDraft: String = ""
     @State private var keyFeedback: String?
     @State private var isTestingKey: Bool = false
+    @State private var pairingCompleted: Bool = false
+    @FocusState private var focusedField: CredentialField?
+
+    private enum CredentialField: Hashable {
+        case email
+        case password
+    }
 
     var body: some View {
         NavigationStack {
@@ -49,7 +56,7 @@ struct OnboardingView: View {
             .onAppear {
                 viewModel.refreshSetupStatus()
                 let missing = viewModel.setupStatus.missingSteps
-                steps = missing.isEmpty ? OnboardingStep.allCases : missing
+                steps = missing.isEmpty ? OnboardingStep.standardSteps : missing
                 currentIndex = 0
             }
             .onChange(of: scenePhase) { _, newPhase in
@@ -57,13 +64,36 @@ struct OnboardingView: View {
                     viewModel.refreshSetupStatus()
                 }
             }
+            .sensoryFeedback(.selection, trigger: currentIndex)
         }
         .interactiveDismissDisabled(false)
     }
 
+    /// Pairing is offered without App Group, once logged in, while the keyboard is not paired yet.
+    private var shouldOfferKeyboardPairing: Bool {
+        !viewModel.isAppGroupActive
+            && viewModel.isServerLoggedIn
+            && (!viewModel.isKeyboardPaired || pairingCompleted)
+    }
+
+    /// Standard steps plus the conditional `TFPAIR:` pairing step (right after the keyboard step).
+    private var visibleSteps: [OnboardingStep] {
+        var result = steps.filter { $0 != .keyboardPairing }
+        guard shouldOfferKeyboardPairing else { return result }
+        let insertionIndex: Int
+        if let keyboardIndex = result.firstIndex(of: .keyboard) {
+            insertionIndex = keyboardIndex + 1
+        } else {
+            insertionIndex = result.firstIndex(of: .actionButton) ?? result.count
+        }
+        result.insert(.keyboardPairing, at: insertionIndex)
+        return result
+    }
+
     private var currentStep: OnboardingStep? {
-        guard steps.indices.contains(currentIndex) else { return nil }
-        return steps[currentIndex]
+        let all = visibleSteps
+        guard all.indices.contains(currentIndex) else { return nil }
+        return all[currentIndex]
     }
 
     private var statusPillsRow: some View {
@@ -118,6 +148,8 @@ struct OnboardingView: View {
             accountStepView
         case .keyboard:
             keyboardStepView
+        case .keyboardPairing:
+            keyboardPairingStepView
         case .actionButton:
             actionButtonStepView
         }
@@ -129,7 +161,7 @@ struct OnboardingView: View {
                 icon: "mic.fill",
                 color: .accentColor,
                 title: "Autoriser le microphone",
-                subtitle: "TalkFlow enregistre ta voix localement en WAV uniquement quand tu appuies sur Dicter, puis supprime le fichier juste après transcription."
+                subtitle: "TalkFlow enregistre ta voix uniquement quand tu appuies sur Dicter, puis supprime le fichier juste après transcription."
             )
 
             if viewModel.setupStatus.isMicrophoneGranted {
@@ -194,11 +226,14 @@ struct OnboardingView: View {
                     .keyboardType(.emailAddress)
                     .autocorrectionDisabled()
                     .submitLabel(.next)
+                    .focused($focusedField, equals: .email)
+                    .onSubmit { focusedField = .password }
                     .padding(12)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                 SecureField("Mot de passe", text: $serverPasswordDraft)
                     .textContentType(.password)
                     .submitLabel(.go)
+                    .focused($focusedField, equals: .password)
                     .onSubmit {
                         if !isTestingKey && !onboardingCredentialSubmitDisabled { saveAndTestServerLogin() }
                     }
@@ -266,6 +301,36 @@ struct OnboardingView: View {
         }
     }
 
+    private var keyboardPairingStepView: some View {
+        VStack(spacing: 16) {
+            stepHero(
+                icon: "link",
+                color: .teal,
+                title: "Appairer le clavier",
+                subtitle: "Cette installation n'a pas d'App Group : le clavier TalkFlow reçoit ta session en 1 tap, sans rien taper."
+            )
+
+            if viewModel.isKeyboardPaired {
+                doneBadge("Clavier appairé : la dictée depuis le clavier est prête.")
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                instructionRow(number: "1", text: "Active le clavier TalkFlow avec « Autoriser l'accès complet ».")
+                instructionRow(number: "2", text: "Touche le champ ci-dessous : le clavier TalkFlow s'ouvre (globe 🌐 pour le choisir).")
+                instructionRow(number: "3", text: "Le clavier transmet un secret chiffré à l'app, c'est tout.")
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+
+            KeyboardPairingField(viewModel: viewModel) {
+                pairingCompleted = true
+            }
+            .padding(16)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
     private var actionButtonStepView: some View {
         VStack(spacing: 16) {
             stepHero(
@@ -324,7 +389,7 @@ struct OnboardingView: View {
 
             Spacer()
 
-            let isLast = currentIndex >= steps.count - 1
+            let isLast = currentIndex >= visibleSteps.count - 1
             Button {
                 if isLast {
                     viewModel.completeOrSkipOnboarding()
@@ -391,7 +456,8 @@ struct OnboardingView: View {
     }
 
     private func advanceStep() {
-        if currentIndex + 1 < steps.count {
+        focusedField = nil
+        if currentIndex + 1 < visibleSteps.count {
             withAnimation(.snappy) {
                 currentIndex += 1
             }

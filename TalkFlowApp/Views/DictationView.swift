@@ -1,10 +1,65 @@
 import SwiftUI
 import TalkFlowCore
 
-struct DictationView: View {
+/// Root of the iPhone app: four native tabs (Dicter, Historique, Réunions, Réglages).
+struct RootTabView: View {
     @Bindable var viewModel: DictationViewModel
     @Bindable var meetingViewModel: IOSMeetingViewModel
     @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TabView(selection: $viewModel.selectedTab) {
+            DictationView(viewModel: viewModel)
+                .tabItem {
+                    Label("Dicter", systemImage: "mic.fill")
+                        .accessibilityIdentifier("tabDictation")
+                }
+                .tag(AppTab.dictation)
+
+            HistoryView(viewModel: viewModel)
+                .tabItem {
+                    Label("Historique", systemImage: "clock.arrow.circlepath")
+                        .accessibilityIdentifier("tabHistory")
+                }
+                .badge(viewModel.pendingAudios.count)
+                .tag(AppTab.history)
+
+            MeetingsView(viewModel: meetingViewModel, dictationViewModel: viewModel)
+                .tabItem {
+                    Label("Réunions", systemImage: "person.2.wave.2")
+                        .accessibilityIdentifier("meetingsButton")
+                }
+                .tag(AppTab.meetings)
+
+            SettingsView(viewModel: viewModel)
+                .tabItem {
+                    Label("Réglages", systemImage: "gearshape")
+                        .accessibilityIdentifier("tabSettings")
+                }
+                .tag(AppTab.settings)
+        }
+        .fullScreenCover(isPresented: $viewModel.showOnboardingSheet) {
+            OnboardingView(viewModel: viewModel)
+        }
+        .task {
+            viewModel.activateBackgroundBridge()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                viewModel.refreshSetupStatus()
+                // `FlowSessionServer` is only restarted when it is no longer running.
+                viewModel.activateBackgroundBridge()
+            }
+        }
+    }
+}
+
+/// "Dicter" tab.
+struct DictationView: View {
+    @Bindable var viewModel: DictationViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isEditorFocused: Bool
+    @State private var isSwitchingModel = false
 
     var body: some View {
         NavigationStack {
@@ -44,24 +99,6 @@ struct DictationView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        viewModel.syncKeyboardHistory()
-                        viewModel.showHistorySheet = true
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "clock.arrow.circlepath")
-                            if !viewModel.pendingAudios.isEmpty {
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 8, height: 8)
-                                    .offset(x: 3, y: -2)
-                            }
-                        }
-                    }
-                    .accessibilityLabel("Historique")
-                }
-
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
                         viewModel.showStatsSheet = true
                     } label: {
                         Image(systemName: "chart.bar.xaxis")
@@ -69,23 +106,12 @@ struct DictationView: View {
                     .accessibilityLabel("Statistiques")
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        viewModel.showMeetingsSheet = true
-                    } label: {
-                        Image(systemName: "person.2.wave.2")
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Terminé") {
+                        isEditorFocused = false
                     }
-                    .accessibilityLabel("Réunions")
-                    .accessibilityIdentifier("meetingsButton")
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        viewModel.showSettingsSheet = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("Réglages")
+                    .fontWeight(.semibold)
                 }
             }
             .overlay(alignment: .top) {
@@ -95,31 +121,18 @@ struct DictationView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.snappy, value: viewModel.showCopiedBanner)
-            .animation(.snappy, value: viewModel.showKeyboardReadyBanner)
-            .animation(.snappy, value: viewModel.state)
-            .sheet(isPresented: $viewModel.showSettingsSheet) {
-                SettingsView(viewModel: viewModel)
-            }
-            .sheet(isPresented: $viewModel.showHistorySheet) {
-                HistoryView(viewModel: viewModel)
-            }
+            .animation(reduceMotion ? nil : .snappy, value: viewModel.showCopiedBanner)
+            .animation(reduceMotion ? nil : .snappy, value: viewModel.showKeyboardReadyBanner)
+            .animation(reduceMotion ? nil : .snappy, value: viewModel.state)
+            .sensoryFeedback(.selection, trigger: viewModel.settings.style)
+            .sensoryFeedback(.selection, trigger: viewModel.settings.activeModel)
             .sheet(isPresented: $viewModel.showStatsSheet) {
                 StatsView(viewModel: viewModel)
             }
-            .sheet(isPresented: $viewModel.showMeetingsSheet) {
-                MeetingsView(viewModel: meetingViewModel, dictationViewModel: viewModel)
-            }
-            .sheet(isPresented: $viewModel.showOnboardingSheet) {
-                OnboardingView(viewModel: viewModel)
-            }
-            .task {
-                viewModel.activateBackgroundBridge()
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    viewModel.refreshSetupStatus()
-                    viewModel.activateBackgroundBridge(forceRestart: viewModel.state == .idle)
+            .task(id: viewModel.isServerLoggedIn) {
+                // Cached 45 s + deduplicated: switching tabs back and forth never re-fires the request.
+                if viewModel.isServerLoggedIn {
+                    _ = try? await viewModel.fetchServerModelCatalog()
                 }
             }
         }
@@ -127,27 +140,7 @@ struct DictationView: View {
 
     private var providerStatusBar: some View {
         HStack(spacing: 8) {
-            Button {
-                viewModel.showSettingsSheet = true
-            } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(viewModel.hasActiveAPIKey ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text("TalkFlow")
-                        .font(.caption.weight(.semibold))
-                    Text("•")
-                        .foregroundStyle(.secondary)
-                    Text(viewModel.activeModelDisplay)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.thinMaterial, in: Capsule())
-            }
-            .buttonStyle(.plain)
+            modelPill
 
             if viewModel.isBackgroundSessionActive && viewModel.state == .idle {
                 Button {
@@ -167,6 +160,87 @@ struct DictationView: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    /// 1-tap model switcher: readable model name, synchronised with the account profile.
+    @ViewBuilder
+    private var modelPill: some View {
+        if viewModel.isServerLoggedIn {
+            Menu {
+                if viewModel.availableServerModels.isEmpty {
+                    Text("Chargement des modèles…")
+                } else {
+                    Picker("Modèle audio", selection: modelSelection) {
+                        ForEach(viewModel.availableServerModels) { model in
+                            Text(model.label).tag(model.id)
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    viewModel.selectedTab = .settings
+                } label: {
+                    Label("Tous les réglages", systemImage: "gearshape")
+                }
+            } label: {
+                modelPillLabel(showsChevron: true)
+            }
+            .disabled(isSwitchingModel)
+            .accessibilityLabel("Modèle audio : \(viewModel.activeModelDisplay)")
+            .accessibilityHint("Touche pour changer de modèle")
+        } else {
+            Button {
+                viewModel.selectedTab = .settings
+            } label: {
+                modelPillLabel(showsChevron: false)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func modelPillLabel(showsChevron: Bool) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(viewModel.hasActiveAPIKey ? Color.green : Color.orange)
+                .frame(width: 8, height: 8)
+            Text("TalkFlow")
+                .font(.caption.weight(.semibold))
+            Text("•")
+                .foregroundStyle(.secondary)
+            Text(viewModel.activeModelDisplay)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if isSwitchingModel {
+                ProgressView()
+                    .controlSize(.mini)
+            } else if showsChevron {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.thinMaterial, in: Capsule())
+    }
+
+    private var modelSelection: Binding<String> {
+        Binding(
+            get: { viewModel.settings.activeModel },
+            set: { newID in
+                guard newID != viewModel.settings.activeModel, !isSwitchingModel else { return }
+                isSwitchingModel = true
+                Task {
+                    defer { isSwitchingModel = false }
+                    do {
+                        try await viewModel.selectServerTranscriptionModel(id: newID)
+                    } catch {
+                        viewModel.errorMessage = error.localizedDescription
+                    }
+                }
+            }
+        )
     }
 
     private var styleSelectorBar: some View {
@@ -233,7 +307,7 @@ struct DictationView: View {
             }
             Spacer()
             Button("Ouvrir") {
-                viewModel.showSettingsSheet = true
+                viewModel.selectedTab = .settings
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
@@ -322,6 +396,7 @@ struct DictationView: View {
                 }
 
                 TextEditor(text: $viewModel.currentText)
+                    .focused($isEditorFocused)
                     .scrollContentBackground(.hidden)
                     .font(.body)
                     .padding(12)
@@ -388,9 +463,10 @@ struct DictationView: View {
                                 .padding(.vertical, 2)
                                 .background(Color.accentColor.opacity(0.2), in: Capsule())
                         }
-                        Text("\(formatDuration(viewModel.audioRecorder.elapsedSeconds)) / \(formatDuration(TimeInterval(viewModel.settings.maxRecordingSeconds)))")
-                            .font(.footnote.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.red)
+                        RecordingTimerLabel(
+                            recorder: viewModel.audioRecorder,
+                            maxSeconds: viewModel.settings.maxRecordingSeconds
+                        )
                     }
                 case .transcribing:
                     Text("Envoi vers \(viewModel.settings.provider.shortName)…")
@@ -425,18 +501,13 @@ struct DictationView: View {
 
     private var recordButton: some View {
         let isRecording = viewModel.state == .recording
-        let pulseScale = isRecording ? 1.0 + CGFloat(viewModel.audioRecorder.normalizedPower) * 0.35 : 1.0
 
         return Button {
             viewModel.toggleRecording()
         } label: {
             ZStack {
                 if isRecording {
-                    Circle()
-                        .fill(Color.red.opacity(0.22))
-                        .frame(width: 92, height: 92)
-                        .scaleEffect(pulseScale)
-                        .animation(.easeOut(duration: 0.09), value: viewModel.audioRecorder.normalizedPower)
+                    RecordingHalo(recorder: viewModel.audioRecorder)
                 }
 
                 Circle()
@@ -467,11 +538,37 @@ struct DictationView: View {
             .background(Color.green, in: Capsule())
             .shadow(radius: 4, y: 2)
     }
+}
 
-    private func formatDuration(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
-        let minutes = total / 60
-        let remaining = total % 60
-        return String(format: "%02d:%02d", minutes, remaining)
+private func formatRecordingDuration(_ seconds: TimeInterval) -> String {
+    let total = max(0, Int(seconds))
+    return String(format: "%02d:%02d", total / 60, total % 60)
+}
+
+/// Elapsed / max timer. Isolated so only this label re-renders as the recorder ticks.
+private struct RecordingTimerLabel: View {
+    let recorder: AudioRecorderService
+    let maxSeconds: Int
+
+    var body: some View {
+        Text("\(formatRecordingDuration(recorder.elapsedSeconds)) / \(formatRecordingDuration(TimeInterval(maxSeconds)))")
+            .font(.footnote.monospacedDigit().weight(.semibold))
+            .foregroundStyle(.red)
+    }
+}
+
+/// Input-level halo around the record button. Isolated (reads `normalizedPower` itself) so the ~12 Hz
+/// level updates never invalidate `DictationView`; static when Reduce Motion is on.
+private struct RecordingHalo: View {
+    let recorder: AudioRecorderService
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let power = CGFloat(recorder.normalizedPower)
+        Circle()
+            .fill(Color.red.opacity(reduceMotion ? 0.18 + 0.2 * Double(power) : 0.22))
+            .frame(width: 92, height: 92)
+            .scaleEffect(reduceMotion ? 1.0 : 1.0 + power * 0.35)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: recorder.normalizedPower)
     }
 }

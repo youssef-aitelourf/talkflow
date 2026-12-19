@@ -58,6 +58,8 @@ final class IOSMeetingViewModel {
     private(set) var records: [MeetingRecord]
     var includeTableOfContents: Bool = true
 
+    private static let syncTTL: TimeInterval = 45
+    private var lastSuccessfulSyncAt: Date?
     private var activeTask: Task<Void, Never>?
     private var statusClearTask: Task<Void, Never>?
 
@@ -108,6 +110,7 @@ final class IOSMeetingViewModel {
         newParticipantRole = ""
         meetingContext = ""
         availableServerModels = []
+        lastSuccessfulSyncAt = nil
         errorMessage = nil
         statusMessage = nil
     }
@@ -202,7 +205,12 @@ final class IOSMeetingViewModel {
         await loadServerCatalogIfNeeded()
     }
 
-    func syncWithServer() async {
+    /// Synchronises meetings with the account. Skipped while a sync is in flight or when the last one
+    /// succeeded less than 45 s ago, unless `force` (manual sync / pull-to-refresh).
+    func syncWithServer(force: Bool = false) async {
+        if !force, let last = lastSuccessfulSyncAt, Date().timeIntervalSince(last) < Self.syncTTL {
+            return
+        }
         await syncWithServer(allowConflictRefresh: true)
     }
 
@@ -266,6 +274,7 @@ final class IOSMeetingViewModel {
                     allowConflictRefresh: allowConflictRefresh
                 )
             }
+            lastSuccessfulSyncAt = Date()
         } catch {
             dictationViewModel.handleAuxiliaryServerError(error)
         }
@@ -457,8 +466,12 @@ final class IOSMeetingViewModel {
                 }
             }
 
+            // Transcoded chunks live on disk; they are mapped only when the upload starts and removed afterwards.
+            var preparedAudio: PreparedMeetingAudio?
+            defer { preparedAudio?.cleanup() }
+
             do {
-                let chunks = try await self.audioPreparer.prepareChunks(
+                let prepared = try await self.audioPreparer.prepareChunks(
                     from: fileURL,
                     chunkDurationSeconds: MeetingCostEstimate.defaultChunkDurationSeconds
                 ) { [weak self] fraction in
@@ -466,8 +479,10 @@ final class IOSMeetingViewModel {
                         self?.preparationProgress = fraction
                     }
                 }
+                preparedAudio = prepared
 
                 try Task.checkCancellation()
+                let chunks = try prepared.makeAudioChunks()
 
                 let request = MeetingTranscriptionRequest(
                     sourceFileName: metadata.fileName,
@@ -683,10 +698,7 @@ final class IOSMeetingViewModel {
     }
 
     func openSettingsFromMeetings() {
-        dictationViewModel.showMeetingsSheet = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak dictationViewModel] in
-            dictationViewModel?.showSettingsSheet = true
-        }
+        dictationViewModel.selectedTab = .settings
     }
 
     // MARK: - Private Helpers

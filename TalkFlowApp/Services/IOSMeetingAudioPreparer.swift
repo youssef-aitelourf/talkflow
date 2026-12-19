@@ -37,8 +37,49 @@ enum IOSMeetingAudioPreparerError: Error, LocalizedError, Equatable {
     }
 }
 
+/// One transcoded M4A chunk kept on disk.
+struct PreparedMeetingChunk: Sendable, Equatable {
+    let fileURL: URL
+    let offsetSeconds: Double
+    let durationSeconds: Double
+}
+
+/// Transcoded meeting audio kept as `.m4a` files on disk. Nothing is held in memory until
+/// `makeAudioChunks()` is called right before the upload; `cleanup()` deletes the files afterwards.
+struct PreparedMeetingAudio: Sendable {
+    let directoryURL: URL
+    let chunks: [PreparedMeetingChunk]
+
+    /// Builds the chunks expected by `MeetingTranscriptionRequest`. The payload is memory-mapped
+    /// (`.alwaysMapped`): pages are faulted in from disk only while a chunk is actually being uploaded,
+    /// instead of keeping every chunk resident in RAM.
+    func makeAudioChunks() throws -> [MeetingAudioChunk] {
+        try chunks.enumerated().map { index, chunk in
+            let data: Data
+            do {
+                data = try Data(contentsOf: chunk.fileURL, options: .alwaysMapped)
+            } catch {
+                throw IOSMeetingAudioPreparerError.readerFailed(error.localizedDescription)
+            }
+            return MeetingAudioChunk(
+                data: data,
+                audioFormat: "m4a",
+                offsetSeconds: chunk.offsetSeconds,
+                durationSeconds: chunk.durationSeconds,
+                chunkIndex: index,
+                totalChunks: chunks.count
+            )
+        }
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: directoryURL)
+    }
+}
+
 struct IOSMeetingAudioPreparer: Sendable {
     private static let managedInboxDirectoryName = "TalkFlowMeetingsInbox"
+    private static let chunkDirectoryName = "TalkFlowMeetingChunks"
 
     static func copyToManagedTempFile(from sourceURL: URL) throws -> URL {
         let didAccess = sourceURL.startAccessingSecurityScopedResource()
@@ -152,66 +193,98 @@ struct IOSMeetingAudioPreparer: Sendable {
         )
     }
 
+    /// Transcodes the audio into 15-minute M4A (AAC mono 16 kHz / 32 kbps) chunks **on disk**.
+    ///
+    /// The AVAssetReader/Writer pipeline runs on a dedicated serial `DispatchQueue` (it blocks while the writer
+    /// finalises), never on the Swift concurrency pool. Chunks are not loaded in memory: the caller reads them
+    /// with `PreparedMeetingAudio.makeAudioChunks()` right before sending and calls `cleanup()` afterwards.
     func prepareChunks(
         from url: URL,
         chunkDurationSeconds: Double = MeetingCostEstimate.defaultChunkDurationSeconds,
         onProgress: @Sendable @escaping (Double) -> Void
-    ) async throws -> [MeetingAudioChunk] {
+    ) async throws -> PreparedMeetingAudio {
         try Task.checkCancellation()
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         let safeChunkDuration = max(60, chunkDurationSeconds)
 
         return try await withTaskCancellationHandler {
-            try await Task.detached(priority: .userInitiated) {
-                let didAccess = url.startAccessingSecurityScopedResource()
-                defer {
-                    if didAccess {
-                        url.stopAccessingSecurityScopedResource()
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let asset = AVURLAsset(url: url)
+            let duration = try await asset.load(.duration)
+            let totalDuration = CMTimeGetSeconds(duration)
+            guard totalDuration.isFinite && totalDuration > 0 else {
+                throw IOSMeetingAudioPreparerError.invalidDuration
+            }
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            guard !audioTracks.isEmpty else {
+                throw IOSMeetingAudioPreparerError.noAudioTrack
+            }
+            try Task.checkCancellation()
+            onProgress(0)
+
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PreparedMeetingAudio, Error>) in
+                Self.transcodeQueue.async {
+                    do {
+                        let prepared = try Self.encodeChunksSync(
+                            url: url,
+                            asset: asset,
+                            audioTracks: audioTracks,
+                            totalDuration: totalDuration,
+                            chunkDurationSeconds: safeChunkDuration,
+                            isCancelled: { cancelled.withLock { $0 } },
+                            onProgress: onProgress
+                        )
+                        continuation.resume(returning: prepared)
+                    } catch {
+                        continuation.resume(throwing: error)
                     }
                 }
-
-                if cancelled.withLock({ $0 }) || Task.isCancelled {
-                    throw CancellationError()
-                }
-
-                let asset = AVURLAsset(url: url)
-                let duration = try await asset.load(.duration)
-                let totalDuration = CMTimeGetSeconds(duration)
-                guard totalDuration.isFinite && totalDuration > 0 else {
-                    throw IOSMeetingAudioPreparerError.invalidDuration
-                }
-                let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-                guard !audioTracks.isEmpty else {
-                    throw IOSMeetingAudioPreparerError.noAudioTrack
-                }
-
-                if cancelled.withLock({ $0 }) || Task.isCancelled {
-                    throw CancellationError()
-                }
-                onProgress(0)
-
-                return try Self.encodeChunksSync(
-                    url: url,
-                    asset: asset,
-                    audioTracks: audioTracks,
-                    totalDuration: totalDuration,
-                    chunkDurationSeconds: safeChunkDuration,
-                    isCancelled: { cancelled.withLock { $0 } || Task.isCancelled },
-                    onProgress: onProgress
-                )
-            }.value
+            }
         } onCancel: {
             cancelled.withLock { $0 = true }
         }
     }
 
+    // MARK: - Temp file hygiene
+
+    /// Removes stale transcoding leftovers (inbox copies, orphaned chunk folders) older than `maxAge`.
+    /// Intended to run once at launch on a low-priority task.
+    static func purgeStaleTempFiles(maxAge: TimeInterval = 24 * 3_600) {
+        let root = FileManager.default.temporaryDirectory
+        for name in [managedInboxDirectoryName, chunkDirectoryName] {
+            purgeEntries(in: root.appendingPathComponent(name, isDirectory: true), olderThan: maxAge)
+        }
+    }
+
+    static func purgeEntries(in directory: URL, olderThan maxAge: TimeInterval) {
+        let fileManager = FileManager.default
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let threshold = Date().addingTimeInterval(-maxAge)
+        for entry in entries {
+            let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            if modified < threshold {
+                try? fileManager.removeItem(at: entry)
+            }
+        }
+    }
+
     // MARK: - Synchronous AVFoundation Transcoding Worker
 
-    private struct RawEncodedChunk {
-        let data: Data
-        let offsetSeconds: Double
-        let durationSeconds: Double
-    }
+    private static let transcodeQueue = DispatchQueue(
+        label: "com.talkflow.meeting-transcode",
+        qos: .userInitiated
+    )
 
     private struct ActiveWriter {
         let writer: AVAssetWriter
@@ -230,7 +303,7 @@ struct IOSMeetingAudioPreparer: Sendable {
         chunkDurationSeconds: Double,
         isCancelled: @Sendable () -> Bool,
         onProgress: @Sendable (Double) -> Void
-    ) throws -> [MeetingAudioChunk] {
+    ) throws -> PreparedMeetingAudio {
         let didAccess = url.startAccessingSecurityScopedResource()
         defer {
             if didAccess {
@@ -246,10 +319,19 @@ struct IOSMeetingAudioPreparer: Sendable {
             throw IOSMeetingAudioPreparerError.fileNotFound
         }
 
-        var tempURLs: [URL] = []
+        let chunksDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(chunkDirectoryName, isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: chunksDirectory, withIntermediateDirectories: true)
+        } catch {
+            throw IOSMeetingAudioPreparerError.writerFailed(error.localizedDescription)
+        }
+
+        var succeeded = false
         defer {
-            for tempURL in tempURLs {
-                try? FileManager.default.removeItem(at: tempURL)
+            if !succeeded {
+                try? FileManager.default.removeItem(at: chunksDirectory)
             }
         }
 
@@ -283,17 +365,15 @@ struct IOSMeetingAudioPreparer: Sendable {
         }
 
         var activeWriter: ActiveWriter?
-        var rawChunks: [RawEncodedChunk] = []
+        var closedChunks: [PreparedMeetingChunk] = []
         var lastReportedProgress = 0.0
 
         func openWriter(originPTS: CMTime, startSeconds: Double) throws -> ActiveWriter {
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("talkflow-meeting-\(UUID().uuidString).m4a")
-            tempURLs.append(tempURL)
+            let chunkURL = chunksDirectory.appendingPathComponent("chunk-\(closedChunks.count).m4a")
 
             let writer: AVAssetWriter
             do {
-                writer = try AVAssetWriter(outputURL: tempURL, fileType: .m4a)
+                writer = try AVAssetWriter(outputURL: chunkURL, fileType: .m4a)
             } catch {
                 throw IOSMeetingAudioPreparerError.writerFailed(error.localizedDescription)
             }
@@ -321,27 +401,27 @@ struct IOSMeetingAudioPreparer: Sendable {
             return ActiveWriter(
                 writer: writer,
                 input: input,
-                fileURL: tempURL,
+                fileURL: chunkURL,
                 originPTS: originPTS,
                 startSeconds: startSeconds,
                 endSeconds: startSeconds
             )
         }
 
-        func finalize(_ active: ActiveWriter) throws -> RawEncodedChunk {
+        func finalize(_ active: ActiveWriter) throws -> PreparedMeetingChunk {
             if isCancelled() {
                 active.writer.cancelWriting()
                 throw CancellationError()
             }
             active.input.markAsFinished()
-            let semaphore = DispatchSemaphore(value: 0)
+            // Blocks only the dedicated transcode queue, never a Swift concurrency thread.
+            let finished = DispatchSemaphore(value: 0)
             active.writer.finishWriting {
-                semaphore.signal()
+                finished.signal()
             }
-            semaphore.wait()
+            finished.wait()
 
             if isCancelled() {
-                try? FileManager.default.removeItem(at: active.fileURL)
                 throw CancellationError()
             }
 
@@ -350,11 +430,9 @@ struct IOSMeetingAudioPreparer: Sendable {
                 throw IOSMeetingAudioPreparerError.writerFailed(reason)
             }
 
-            let data = try Data(contentsOf: active.fileURL)
-            try? FileManager.default.removeItem(at: active.fileURL)
             let chunkDuration = max(0.1, active.endSeconds - active.startSeconds)
-            return RawEncodedChunk(
-                data: data,
+            return PreparedMeetingChunk(
+                fileURL: active.fileURL,
                 offsetSeconds: active.startSeconds,
                 durationSeconds: chunkDuration
             )
@@ -378,8 +456,7 @@ struct IOSMeetingAudioPreparer: Sendable {
                 activeWriter = try openWriter(originPTS: pts, startSeconds: ptsSeconds)
             } else if let current = activeWriter,
                       (ptsSeconds - current.startSeconds) >= chunkDurationSeconds {
-                let closed = try finalize(current)
-                rawChunks.append(closed)
+                closedChunks.append(try finalize(current))
                 activeWriter = try openWriter(originPTS: pts, startSeconds: ptsSeconds)
             }
 
@@ -425,28 +502,17 @@ struct IOSMeetingAudioPreparer: Sendable {
         }
 
         if let remaining = activeWriter {
-            let closed = try finalize(remaining)
-            rawChunks.append(closed)
+            closedChunks.append(try finalize(remaining))
             activeWriter = nil
         }
 
-        guard !rawChunks.isEmpty else {
+        guard !closedChunks.isEmpty else {
             throw IOSMeetingAudioPreparerError.noAudioTrack
         }
 
         onProgress(1.0)
-
-        let totalChunks = rawChunks.count
-        return rawChunks.enumerated().map { index, raw in
-            MeetingAudioChunk(
-                data: raw.data,
-                audioFormat: "m4a",
-                offsetSeconds: raw.offsetSeconds,
-                durationSeconds: raw.durationSeconds,
-                chunkIndex: index,
-                totalChunks: totalChunks
-            )
-        }
+        succeeded = true
+        return PreparedMeetingAudio(directoryURL: chunksDirectory, chunks: closedChunks)
     }
 
     private static func rebasingSampleBuffer(_ sampleBuffer: CMSampleBuffer, subtracting origin: CMTime) -> CMSampleBuffer? {

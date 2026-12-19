@@ -6,7 +6,6 @@ import UniformTypeIdentifiers
 struct MeetingsView: View {
     @Bindable var viewModel: IOSMeetingViewModel
     @Bindable var dictationViewModel: DictationViewModel
-    @Environment(\.dismiss) private var dismiss
 
     @State private var isShowingFileImporter = false
     @State private var pendingDeleteID: UUID?
@@ -17,18 +16,11 @@ struct MeetingsView: View {
                 .navigationTitle("Réunions")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Fermer") {
-                            dismiss()
-                        }
-                        .disabled(viewModel.isProcessing || viewModel.isReconciling)
-                    }
-
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         if viewModel.isServerLoggedIn {
                             Button {
                                 Task {
-                                    await viewModel.syncWithServer()
+                                    await viewModel.syncWithServer(force: true)
                                 }
                             } label: {
                                 if viewModel.isSyncingCloud {
@@ -75,7 +67,6 @@ struct MeetingsView: View {
                     }
                 }
         }
-        .interactiveDismissDisabled(viewModel.isProcessing || viewModel.isReconciling)
         .fileImporter(
             isPresented: $isShowingFileImporter,
             allowedContentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .movie],
@@ -251,7 +242,7 @@ struct MeetingsView: View {
             }
         }
         .refreshable {
-            await viewModel.syncWithServer()
+            await viewModel.syncWithServer(force: true)
         }
     }
 }
@@ -261,6 +252,12 @@ struct MeetingsView: View {
 private struct NewMeetingView: View {
     @Bindable var viewModel: IOSMeetingViewModel
     let onPickFile: () -> Void
+    @FocusState private var focusedParticipantField: ParticipantField?
+
+    private enum ParticipantField: Hashable {
+        case name
+        case role
+    }
 
     var body: some View {
         ScrollView {
@@ -489,13 +486,20 @@ private struct NewMeetingView: View {
             TextField("Nom (ex. Aymen)", text: $viewModel.newParticipantName)
                 .textFieldStyle(.roundedBorder)
                 .disabled(viewModel.isProcessing)
-                .onSubmit { viewModel.addParticipant() }
+                .submitLabel(.next)
+                .focused($focusedParticipantField, equals: .name)
+                .onSubmit { focusedParticipantField = .role }
 
             HStack(spacing: 8) {
                 TextField("Rôle ou indices (ex. de Kabylie, arrive plus tard…)", text: $viewModel.newParticipantRole)
                     .textFieldStyle(.roundedBorder)
                     .disabled(viewModel.isProcessing)
-                    .onSubmit { viewModel.addParticipant() }
+                    .submitLabel(.done)
+                    .focused($focusedParticipantField, equals: .role)
+                    .onSubmit {
+                        viewModel.addParticipant()
+                        focusedParticipantField = .name
+                    }
 
                 Button("Ajouter") {
                     viewModel.addParticipant()
@@ -702,6 +706,13 @@ private struct MeetingDetailView: View {
         }
         .navigationTitle(record.exportTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchQuery, prompt: "Rechercher dans la transcription ou par intervenant")
+        .onChange(of: searchQuery) { _, newValue in
+            // Searching always targets the diarised transcript.
+            if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, resultSubtab != .transcript {
+                resultSubtab = .transcript
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(role: .destructive) {
@@ -976,24 +987,6 @@ private struct MeetingDetailView: View {
             }
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Rechercher dans la transcription ou par intervenant…", text: $searchQuery)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                if !searchQuery.isEmpty {
-                    Button {
-                        searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .padding(10)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
             if filteredSegments.isEmpty {
                 ContentUnavailableView(
                     "Aucun passage trouvé",
