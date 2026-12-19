@@ -570,4 +570,69 @@ struct BilingualCorrectionTests {
         guard kr == KERN_SUCCESS else { return 0 }
         return info.phys_footprint
     }
+
+    // MARK: - Hot-path caches
+
+    @Test("LanguageContextModel reuses its result while the completed context words and prior are unchanged")
+    func languageContextCacheSkipsRedundantEvaluation() {
+        let model = LanguageContextModel()
+        var lexicalCalls = 0
+        let evidence: (String) -> LexicalLanguageEvidence = { token in
+            lexicalCalls += 1
+            return ["je", "pense", "que"].contains(token.lowercased()) ? .frenchOnly : .neither
+        }
+
+        let first = model.evaluate(contextBeforeInput: "je pense que bon", lexicalEvidence: evidence)
+        let callsAfterFirst = lexicalCalls
+        #expect(callsAfterFirst == 3)
+        let second = model.evaluate(contextBeforeInput: "je pense que bonj", lexicalEvidence: evidence)
+        #expect(second == first)
+        #expect(lexicalCalls == callsAfterFirst)
+        #expect(model.contextEvaluationCount == 1)
+
+        model.updateSessionPrior(observedFrenchProbability: 0.95)
+        _ = model.evaluate(contextBeforeInput: "je pense que bonjo", lexicalEvidence: evidence)
+        #expect(model.contextEvaluationCount == 2)
+
+        model.invalidateContextCache()
+        _ = model.evaluate(contextBeforeInput: "je pense que bonjou", lexicalEvidence: evidence)
+        #expect(model.contextEvaluationCount == 3)
+
+        _ = model.evaluate(contextBeforeInput: "je pense que bonjour et", lexicalEvidence: evidence)
+        #expect(model.contextEvaluationCount == 4)
+    }
+
+    @Test("Engine evaluates context once per word, scores spelling once per keystroke, and keeps identical results")
+    func engineHotPathCachesKeepResults() {
+        final class CountingBacking: SpellCheckerBacking {
+            private let valid: Set<String> = ["we", "need", "to", "check", "chef", "cheek", "chick", "the", "next"]
+            var validityQueries: [String] = []
+            func isValidWord(_ word: String, language: BilingualLanguage) -> Bool {
+                validityQueries.append("\(language.rawValue)|\(word.lowercased())")
+                return language == .english && valid.contains(word.lowercased())
+            }
+            func guesses(for word: String, language: BilingualLanguage) -> [String] { [] }
+            func completions(for prefix: String, language: BilingualLanguage) -> [String] { [] }
+            func hasLearnedWord(_ word: String) -> Bool { false }
+        }
+
+        let engine = makeEngine()
+        let backing = CountingBacking()
+        let keystrokes = ["we need to c", "we need to ch", "we need to che", "we need to chek", "we need to chekc"]
+        var cachedResults: [CorrectionResult] = []
+        for context in keystrokes {
+            backing.validityQueries.removeAll()
+            let scoringBefore = engine.spellingScoringCount
+            cachedResults.append(engine.computeSuggestionBar(contextBeforeInput: context, layoutMode: .azerty, backing: backing))
+            #expect(Set(backing.validityQueries).count == backing.validityQueries.count, "Duplicate UITextChecker lookups for \(context)")
+            #expect(engine.spellingScoringCount - scoringBefore <= 1)
+        }
+        #expect(engine.languageModel.contextEvaluationCount == 1)
+        #expect(cachedResults.last?.autoCorrection == "check")
+
+        for (index, context) in keystrokes.enumerated() {
+            let fresh = makeEngine().computeSuggestionBar(contextBeforeInput: context, layoutMode: .azerty, backing: CountingBacking())
+            #expect(fresh == cachedResults[index], "Cached engine diverged from a fresh engine for \(context)")
+        }
+    }
 }

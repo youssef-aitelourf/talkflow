@@ -437,4 +437,163 @@ struct TalkFlowServerClientTests {
         #expect(created.temporaryPassword == "TempPass-12345678")
         #expect(created.user.email == "t@t.c")
     }
+
+    @Test("Transcribe uses audioFormat for the multipart filename and Content-Type")
+    func transcribeAudioFormat() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let recorder = RequestRecorder()
+        ServerMockURLProtocol.setHandler { request in
+            recorder.record(request, body: requestBodyData(from: request))
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"text":"Salut"}"#.utf8))
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        _ = try await client.transcribe(
+            baseURL: base,
+            token: "tok",
+            audioData: Data([0x00, 0x01]),
+            model: "gemini-3.8-flash",
+            style: .natural,
+            systemPrompt: "P",
+            device: "iphone",
+            durationSeconds: 1,
+            audioFormat: "M4A"
+        )
+        _ = try await client.transcribe(
+            baseURL: base,
+            token: "tok",
+            audioData: Data([0x00, 0x01]),
+            model: "gemini-3.8-flash",
+            style: .natural,
+            systemPrompt: "P",
+            device: "iphone",
+            durationSeconds: 1
+        )
+
+        let bodies = recorder.bodies.map { String(decoding: $0, as: UTF8.self) }
+        try #require(bodies.count == 2)
+        #expect(bodies[0].contains("filename=\"dictation.m4a\""))
+        #expect(bodies[0].contains("Content-Type: audio/mp4"))
+        #expect(!bodies[0].contains("audio/wav"))
+        #expect(bodies[1].contains("filename=\"dictation.wav\""))
+        #expect(bodies[1].contains("Content-Type: audio/wav"))
+    }
+
+    @Test("TranscriptionClient forwards audioFormat to the TalkFlow server")
+    func transcriptionClientForwardsAudioFormat() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let recorder = RequestRecorder()
+        ServerMockURLProtocol.setHandler { request in
+            recorder.record(request, body: requestBodyData(from: request))
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"text":"Salut"}"#.utf8))
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        _ = try await client.transcribe(
+            audioData: Data([0x00, 0x01]),
+            audioFormat: "m4a",
+            provider: .talkflowServer,
+            model: "gemini-3.8-flash",
+            apiKey: "tok",
+            systemPrompt: "P",
+            baseURL: base
+        )
+        let body = String(decoding: try #require(recorder.bodies.first), as: UTF8.self)
+        #expect(body.contains("filename=\"dictation.m4a\""))
+        #expect(body.contains("Content-Type: audio/mp4"))
+    }
+
+    @Test("listMeetings sends updated_since only when provided")
+    func listMeetingsUpdatedSince() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let recorder = RequestRecorder()
+        ServerMockURLProtocol.setHandler { request in
+            recorder.record(request, body: nil)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"items":[],"total":0}"#.utf8))
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        let since = Date(timeIntervalSince1970: 1_797_000_000.25)
+        _ = try await client.listMeetings(baseURL: base, token: "tok", updatedSince: since)
+        _ = try await client.listMeetings(baseURL: base, token: "tok")
+
+        let urls = recorder.urls
+        try #require(urls.count == 2)
+        let items = URLComponents(url: urls[0], resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let value = try #require(items.first(where: { $0.name == "updated_since" })?.value)
+        #expect(value == "2026-12-11T14:40:00.250Z")
+        #expect(ServerHistoryMapper.parseCreatedAt(value) == since)
+        #expect(urls[1].query?.contains("updated_since") == false)
+    }
+
+    @Test("listHistory sends since only when provided")
+    func listHistorySince() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let recorder = RequestRecorder()
+        ServerMockURLProtocol.setHandler { request in
+            recorder.record(request, body: nil)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"items":[],"total":0,"limit":200,"offset":0}"#.utf8))
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        _ = try await client.listHistory(baseURL: base, token: "tok", since: "2026-12-18T10:00:00Z")
+        _ = try await client.listHistory(baseURL: base, token: "tok", since: "  ")
+
+        let urls = recorder.urls
+        try #require(urls.count == 2)
+        let items = URLComponents(url: urls[0], resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(items.first(where: { $0.name == "since" })?.value == "2026-12-18T10:00:00Z")
+        #expect(urls[1].query?.contains("since") == false)
+    }
+
+    @Test("warmUpConnection issues a short GET /health and swallows errors")
+    func warmUpConnection() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let recorder = RequestRecorder()
+        ServerMockURLProtocol.setHandler { request in
+            recorder.record(request, body: nil)
+            throw URLError(.cannotConnectToHost)
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        await client.warmUpConnection(baseURL: base)
+        await client.warmUpConnection(baseURL: "not a url")
+
+        let requests = recorder.requests
+        try #require(requests.count == 1)
+        #expect(requests[0].httpMethod == "GET")
+        #expect(requests[0].url?.path == "/health")
+        #expect(requests[0].timeoutInterval == 5)
+    }
+}
+
+private final class RequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedRequests: [URLRequest] = []
+    private var storedBodies: [Data] = []
+
+    func record(_ request: URLRequest, body: Data?) {
+        lock.lock()
+        defer { lock.unlock() }
+        storedRequests.append(request)
+        if let body { storedBodies.append(body) }
+    }
+
+    var requests: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedRequests
+    }
+
+    var urls: [URL] { requests.compactMap(\.url) }
+
+    var bodies: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedBodies
+    }
 }

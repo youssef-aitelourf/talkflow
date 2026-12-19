@@ -59,6 +59,10 @@ public final class LanguageContextModel {
     private(set) public var currentProbabilities: LanguageProbabilities = LanguageProbabilities(french: 0.5)
 
     private var lastContextWordsKey: String = ""
+    private var lastContextPriorFrench: Double = .nan
+
+    /// Number of evaluations that actually ran lexical evidence + `NLLanguageRecognizer` (cache misses).
+    private(set) public var contextEvaluationCount: Int = 0
 
     public init(initialSessionPriorFrench: Double = 0.5) {
         let rec = NLLanguageRecognizer()
@@ -92,6 +96,14 @@ public final class LanguageContextModel {
             lastContextWordsKey = ""
             return probs
         }
+
+        // The completed words before the cursor rarely change between keystrokes: skip the lexical
+        // (UITextChecker) and NLLanguageRecognizer passes when neither they nor the session prior moved.
+        let snippet = sentenceWords.joined(separator: " ")
+        if snippet == lastContextWordsKey && sessionPriorFrench == lastContextPriorFrench {
+            return currentProbabilities
+        }
+        contextEvaluationCount += 1
 
         // 1. Word-level lexical evidence over up to the last 8 completed words (recency-weighted)
         var lexicalLogOdds = 0.0
@@ -137,7 +149,6 @@ public final class LanguageContextModel {
 
         // 2. NLLanguageRecognizer over the last 8–12 words when we have enough text (>= 2 words and >= 8 chars)
         var nlLogOdds = 0.0
-        let snippet = sentenceWords.joined(separator: " ")
         if sentenceWords.count >= 2 && snippet.count >= 8 {
             recognizer.reset()
             recognizer.languageConstraints = [.french, .english]
@@ -162,7 +173,13 @@ public final class LanguageContextModel {
         let probs = LanguageProbabilities(french: Self.sigmoid(combinedLogOdds))
         currentProbabilities = probs
         lastContextWordsKey = snippet
+        lastContextPriorFrench = sessionPriorFrench
         return probs
+    }
+
+    /// Forces the next `evaluate` to recompute (e.g. after the user learned a word that changes lexical evidence).
+    public func invalidateContextCache() {
+        lastContextWordsKey = ""
     }
 
     /// Updates the smoothed session prior (e.g. when completing a word or crossing a sentence boundary).

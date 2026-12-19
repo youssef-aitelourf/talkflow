@@ -465,10 +465,104 @@ struct TranscriptionClientTests {
         #expect(proPrompt.contains("EXECUTIVE-READY WRITTEN PROSE"))
     }
 
+    @Test("thinkingConfig picks thinkingLevel minimal for lite/preview models and budget 0 elsewhere")
+    func thinkingConfigPerModel() throws {
+        let minimal = GeminiThinkingConfig(thinkingLevel: "minimal", includeThoughts: false)
+        let budgetZero = GeminiThinkingConfig(thinkingBudget: 0, includeThoughts: false)
+
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.5-flash-lite") == minimal)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.1-flash-lite") == minimal)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-3-flash-preview") == minimal)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.8-flash") == budgetZero)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.7-flash") == budgetZero)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.6-flash") == budgetZero)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-2.5-flash") == budgetZero)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-2.5-flash-lite") == budgetZero)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemma-3-27b") == nil)
+
+        let liteJSON = String(decoding: try JSONEncoder().encode(minimal), as: UTF8.self)
+        #expect(liteJSON.contains(#""thinkingLevel":"minimal""#))
+        #expect(!liteJSON.contains("thinkingBudget"))
+        let flashJSON = String(decoding: try JSONEncoder().encode(budgetZero), as: UTF8.self)
+        #expect(flashJSON.contains(#""thinkingBudget":0"#))
+        #expect(!flashJSON.contains("thinkingLevel"))
+    }
+
+    @Test("Google AI Studio sends the per-model thinkingConfig and retries once without it on HTTP 400")
+    func googleRetriesWithoutThinkingConfigOn400() async throws {
+        defer { MockURLProtocol.reset() }
+        let bodies = LockedBodies()
+        MockURLProtocol.setHandler { request in
+            let body = String(decoding: requestBodyData(from: request) ?? Data(), as: UTF8.self)
+            let attempt = bodies.append(body)
+            if attempt == 1 {
+                let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (response, Data(#"{"error":{"message":"Thinking level is not supported"}}"#.utf8))
+            }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let payload = #"{"candidates":[{"content":{"parts":[{"text":"{\"transcript\":\"Bonjour\"}"}]}}]}"#
+            return (response, Data(payload.utf8))
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        let text = try await client.transcribe(
+            audioData: Data([0x01, 0x02]),
+            provider: .googleAIStudio,
+            model: "gemini-3.5-flash-lite",
+            apiKey: "AIza-test",
+            systemPrompt: "Prompt"
+        )
+        #expect(text == "Bonjour")
+        let sent = bodies.values
+        try #require(sent.count == 2)
+        #expect(sent[0].contains(#""thinkingLevel":"minimal""#))
+        #expect(!sent[0].contains("thinkingBudget"))
+        #expect(!sent[1].contains("thinkingConfig"))
+    }
+
+    @Test("Natural prompt stays compact while keeping every rule")
+    func naturalPromptIsCompact() {
+        let prompt = DictationStyle.natural.buildSystemPrompt()
+        #expect(prompt.count < 2_500)
+        #expect(prompt.contains("SELF-CORRECTIONS"))
+        #expect(prompt.contains("retroactively"))
+        #expect(prompt.contains("NEVER translate"))
+        #expect(prompt.contains("Franglais"))
+        #expect(prompt.contains("NEVER use em-dashes (—) or en-dashes (–)"))
+        #expect(prompt.contains(#"{"transcript": ""}"#))
+        #expect(prompt.contains("euh"))
+    }
+
+    @Test("sanitizeOutput strips inline thought tags with precompiled regexes")
+    func sanitizeStripsThoughtTags() {
+        let raw = "<think>reasoning</think>Bonjour  le monde<thought>x\ny</thought>."
+        #expect(TranscriptionClient.sanitizeOutput(raw) == "Bonjour le monde.")
+        #expect(TranscriptionClient.stripInlineThoughtTags("Sans balise") == "Sans balise")
+    }
+
     @Test("sanitizeOutput keeps numeric en-dash ranges as ASCII ranges")
     func sanitizeNumericRanges() {
         #expect(TranscriptionClient.sanitizeOutput("Entre 10–15 minutes") == "Entre 10-15 minutes")
         #expect(TranscriptionClient.sanitizeOutput("Pages 3 – 7") == "Pages 3-7")
         #expect(TranscriptionClient.sanitizeOutput("Oui – bien sûr") == "Oui, bien sûr")
+    }
+}
+
+private final class LockedBodies: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+
+    /// Appends and returns the 1-based attempt number.
+    func append(_ body: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        stored.append(body)
+        return stored.count
+    }
+
+    var values: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
     }
 }

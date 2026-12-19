@@ -53,6 +53,11 @@ public final class BilingualCorrectionEngine {
 
     private var cache: [String: CorrectionResult] = [:]
     private var lastDominantLanguage: BilingualLanguage = .french
+    /// Spelling scores of the current keystroke, shared by auto-correction and the suggestion bar.
+    private var spellingMemo: SpellingMemo?
+    private var backingValidityMemo: [String: Bool]?
+    /// Number of full spelling-candidate passes (memo misses), exposed for tests.
+    private(set) var spellingScoringCount: Int = 0
 
     public init(
         frenchDictionary: CompactFrequencyDictionary? = CompactFrequencyDictionary.loadBundled(languageCode: "fr"),
@@ -66,6 +71,7 @@ public final class BilingualCorrectionEngine {
 
     public func clearCache() {
         cache.removeAll(keepingCapacity: false)
+        languageModel.invalidateContextCache()
     }
 
     public func dictionary(for language: BilingualLanguage) -> CompactFrequencyDictionary? {
@@ -218,6 +224,12 @@ public final class BilingualCorrectionEngine {
         touchPoints: [KeyboardTouchPoint?]? = nil,
         backing: (any SpellCheckerBacking)? = nil
     ) -> CorrectionResult {
+        spellingMemo = nil
+        backingValidityMemo = [:]
+        defer {
+            spellingMemo = nil
+            backingValidityMemo = nil
+        }
         if fieldTraits.shouldSuppressSuggestions {
             return CorrectionResult(
                 bar: [],
@@ -480,9 +492,29 @@ public final class BilingualCorrectionEngine {
         )
     }
 
+    /// `UITextChecker` lookups are the hot path's most expensive call: the same word is often checked by the
+    /// context pass, the validity gate and both SymSpell passes of a single keystroke, so answers are memoized
+    /// for the duration of `computeSuggestionBar` only (learned words may change between keystrokes).
+    private func backingIsValidWord(
+        _ word: String,
+        language: BilingualLanguage,
+        backing: any SpellCheckerBacking
+    ) -> Bool {
+        guard backingValidityMemo != nil else {
+            return backing.isValidWord(word, language: language)
+        }
+        let key = "\(language.rawValue)|\(word)"
+        if let known = backingValidityMemo?[key] {
+            return known
+        }
+        let valid = backing.isValidWord(word, language: language)
+        backingValidityMemo?[key] = valid
+        return valid
+    }
+
     private func isValidWord(_ word: String, in language: BilingualLanguage, backing: (any SpellCheckerBacking)?) -> Bool {
         if let backing {
-            return backing.isValidWord(word, language: language)
+            return backingIsValidWord(word, language: language, backing: backing)
         }
         guard let dict = dictionary(for: language) else { return false }
         let lower = word.lowercased()
@@ -958,6 +990,14 @@ public final class BilingualCorrectionEngine {
         let zipf: Float
     }
 
+    private struct SpellingMemo {
+        let word: String
+        let layoutMode: KeyboardLayoutMode
+        let probs: LanguageProbabilities
+        let touchPoints: [KeyboardTouchPoint?]?
+        let result: [ScoredCandidate]
+    }
+
     private func scoreSpellingCandidates(
         for word: String,
         layoutMode: KeyboardLayoutMode,
@@ -965,6 +1005,38 @@ public final class BilingualCorrectionEngine {
         touchPoints: [KeyboardTouchPoint?]?,
         backing: (any SpellCheckerBacking)?
     ) -> [ScoredCandidate] {
+        if let memo = spellingMemo,
+           memo.word == word,
+           memo.layoutMode == layoutMode,
+           memo.probs == probs,
+           memo.touchPoints == touchPoints {
+            return memo.result
+        }
+        let result = computeSpellingCandidates(
+            for: word,
+            layoutMode: layoutMode,
+            languageProbabilities: probs,
+            touchPoints: touchPoints,
+            backing: backing
+        )
+        spellingMemo = SpellingMemo(
+            word: word,
+            layoutMode: layoutMode,
+            probs: probs,
+            touchPoints: touchPoints,
+            result: result
+        )
+        return result
+    }
+
+    private func computeSpellingCandidates(
+        for word: String,
+        layoutMode: KeyboardLayoutMode,
+        languageProbabilities probs: LanguageProbabilities,
+        touchPoints: [KeyboardTouchPoint?]?,
+        backing: (any SpellCheckerBacking)?
+    ) -> [ScoredCandidate] {
+        spellingScoringCount += 1
         let lower = word.lowercased()
         let maxEditCap = word.count <= 4 ? 1 : 2
 
@@ -1020,7 +1092,7 @@ public final class BilingualCorrectionEngine {
                 let symCandidates = dict.symSpellCandidates(for: lower, maxDistance: maxEditCap, maxCandidates: 20)
                 for entry in symCandidates {
                     // When platform UITextChecker is available, ensure candidate is actually valid in that language
-                    if let backing, !backing.isValidWord(entry.word, language: lang) {
+                    if let backing, !backingIsValidWord(entry.word, language: lang, backing: backing) {
                         continue
                     }
                     consider(entry.word, language: lang, knownZipf: entry.zipf)
