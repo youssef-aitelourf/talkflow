@@ -105,6 +105,99 @@ private final class UITextCheckerBacking: SpellCheckerBacking {
     }
 }
 
+/// Capture buffer = 44-byte WAV header placeholder + raw 16 kHz PCM16, so Stop patches the header
+/// in place instead of copying the whole recording into a second buffer (halves the RAM peak).
+private enum InPlaceWAV {
+    static let headerSize = 44
+
+    static func emptyBuffer() -> Data {
+        Data(count: headerSize)
+    }
+
+    static func pcmByteCount(_ buffer: Data) -> Int {
+        max(0, buffer.count - headerSize)
+    }
+
+    /// Shares storage with `buffer` (no copy).
+    static func pcm(of buffer: Data) -> Data {
+        guard buffer.count > headerSize else { return Data() }
+        return buffer[(buffer.startIndex + headerSize)...]
+    }
+
+    static func finalize(_ buffer: inout Data, sampleRate: UInt32 = 16_000) {
+        guard buffer.count >= headerSize else { return }
+        var header = WAVEncoder.encodePCM16Mono(pcmData: Data(), sampleRate: sampleRate)
+        let dataSize = UInt32(buffer.count - headerSize)
+        header.replaceSubrange(4..<8, with: withUnsafeBytes(of: (36 + dataSize).littleEndian) { Data($0) })
+        header.replaceSubrange(40..<44, with: withUnsafeBytes(of: dataSize.littleEndian) { Data($0) })
+        let start = buffer.startIndex
+        buffer.replaceSubrange(start..<(start + headerSize), with: header)
+    }
+}
+
+/// Holds the WAV only as long as the upload needs it; keeps it afterwards only when no write-ahead copy exists.
+@MainActor
+private final class UploadAudioBox {
+    private var data: Data?
+    private let keepForFallback: Bool
+
+    init(_ data: Data, keepForFallback: Bool) {
+        self.data = data
+        self.keepForFallback = keepForFallback
+    }
+
+    func takeForUpload() -> Data {
+        let audio = data ?? Data()
+        if !keepForFallback {
+            data = nil
+        }
+        return audio
+    }
+
+    func takeFallback() -> Data? {
+        defer { data = nil }
+        return data
+    }
+}
+
+/// Remembers App Group `SecureBridge` file stamps (mtime + size) so unchanged shared files are not
+/// re-read / re-decrypted on every keyboard appearance.
+private struct SharedFileChangeTracker {
+    private let directory: URL?
+    private var stamps: [String: String] = [:]
+
+    init() {
+        if let groupID = SharedTranscriptionBridge.discoverAppGroupID() {
+            directory = FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: groupID)?
+                .appendingPathComponent("SecureBridge", isDirectory: true)
+        } else {
+            directory = nil
+        }
+    }
+
+    /// True on first check, when the file changed since the last check, or when the container is unavailable.
+    mutating func hasChanged(_ fileName: String) -> Bool {
+        guard let directory else { return true }
+        let path = directory.appendingPathComponent(fileName).path
+        let stamp: String
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: path) {
+            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            stamp = "\(mtime)|\(size)"
+        } else {
+            stamp = "missing"
+        }
+        guard stamps[fileName] != stamp else { return false }
+        stamps[fileName] = stamp
+        return true
+    }
+
+    func url(for fileName: String) -> URL? {
+        directory?.appendingPathComponent(fileName)
+    }
+}
+
 /// Process-scoped dictation state shared across `KeyboardViewController` lifecycles so
 /// iPhone screen rotation (which briefly calls `viewWillDisappear` or recreates the controller)
 /// NEVER interrupts an active voice recording or drops in-flight transcription results.
@@ -113,7 +206,8 @@ private final class KeyboardDictationSession {
     static let shared = KeyboardDictationSession()
 
     var webAudioCapture: WebAudioCapture?
-    var capturedPCM = Data()
+    /// `InPlaceWAV` layout: header placeholder followed by captured PCM.
+    var capturedAudio = InPlaceWAV.emptyBuffer()
     var usingWebAudioCapture = false
     var dictationMode: KeyboardDictationMode = .idle
     var recordingSeconds: Int = 0
@@ -224,8 +318,18 @@ final class KeyboardViewController: UIInputViewController {
     private var lastAutoCorrection: (original: String, corrected: String, suffix: String)?
     private var currentWordTouchPoints: [KeyboardTouchPoint?] = []
     private var ignoredWords = Set<String>()
+    /// `fieldTraits` stays valid until the host reports a text/selection/field change.
+    private var isFieldTraitsCacheValid = false
+    private var sharedFiles = SharedFileChangeTracker()
+    private var lastPersistedConfig: SharedKeyboardTranscriptionConfig?
+    /// Vocabulary learning queued off the Space/punctuation hot path, drained after a typing pause.
+    private var pendingVocabularyLearning: [() -> Void] = []
+    private var vocabularyFlushTask: Task<Void, Never>?
+    private var topBarTopConstraint: NSLayoutConstraint?
 
     private static let fixedKeyboardHeight: CGFloat = 273
+    private static let compactKeyboardHeight: CGFloat = 205
+    private static let vocabularyFlushDelay: Duration = .seconds(4)
     private static let showKeysStorageKey = "talkflow.keyboard.showLetterKeys.v1"
     private static let cachedConfigStorageKey = "talkflow.keyboard.cachedConfig.v1"
     private static let learnedWordsStorageKey = "talkflow.keyboard.learnedWords.v1"
@@ -259,6 +363,7 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.onRetryPendingAudio = { [weak self] in self?.retryLatestPendingAudio() }
         topBarView.onCycleOneHandedMode = { [weak self] in self?.cycleOneHandedMode() }
         topBarView.onTogglePrivateMode = { [weak self] in self?.togglePrivateMode() }
+        topBarView.onToggleLayout = { [weak self] in self?.toggleLayoutMode() }
         contentContainerView.addSubview(topBarView)
 
         // 2. Pure UIKit 120 Hz Edge-to-Edge Multi-Touch Voronoi Grid (zero dead zones in outer margins or gaps!)
@@ -267,11 +372,13 @@ final class KeyboardViewController: UIInputViewController {
         gridView.contentInsets = UIEdgeInsets(top: 10, left: 6.5, bottom: 4, right: 6.5)
         gridView.onCharacterTap = { [weak self] char in self?.handleCharacterTap(char, touchPoint: nil) }
         gridView.onCharacterTapWithPoint = { [weak self] char, point in self?.handleCharacterTap(char, touchPoint: point) }
-        gridView.onInsertString = { [weak self] text in self?.handleLiteralStringInsert(text) }
+        gridView.onInsertString = { [weak self] text in self?.handleLiteralStringInsert(text, playsHaptic: false) }
+        gridView.onKeyDownFeedback = { [weak self] in self?.triggerKeyHaptic(strong: false) }
+        gridView.onCalloutSelection = { [weak self] text in self?.handleCalloutSelection(text) }
         gridView.onAccentReplace = { [weak self] accent in self?.handleAccentReplaceTap(accent) }
         gridView.onShiftTap = { [weak self] in self?.handleShiftTap() }
         gridView.onShiftChordEnd = { [weak self] in self?.handleShiftChordEnd() }
-        gridView.onSpaceTap = { [weak self] in self?.handleSpaceTap() }
+        gridView.onSpaceTap = { [weak self] in self?.handleSpaceTap(playsHaptic: false) }
         gridView.onBackspaceTap = { [weak self] in self?.handleBackspace() }
         gridView.onBackspaceHoldStart = { [weak self] in self?.startBackspaceRepeat() }
         gridView.onBackspaceHoldEnd = { [weak self] in self?.stopBackspaceRepeat() }
@@ -284,9 +391,11 @@ final class KeyboardViewController: UIInputViewController {
         gridView.onTrackpadEnd = { [weak self] in self?.handleTrackpadEnd() }
         contentContainerView.addSubview(gridView)
 
-        let hc = view.heightAnchor.constraint(equalToConstant: Self.fixedKeyboardHeight)
+        let hc = view.heightAnchor.constraint(equalToConstant: targetKeyboardHeight)
         hc.priority = UILayoutPriority(999)
         self.heightConstraint = hc
+        let topBarTop = topBarView.topAnchor.constraint(equalTo: contentContainerView.topAnchor, constant: 8)
+        self.topBarTopConstraint = topBarTop
 
         let lead = contentContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
         let trail = contentContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
@@ -304,7 +413,7 @@ final class KeyboardViewController: UIInputViewController {
 
             topBarView.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor, constant: 6.5),
             topBarView.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor, constant: -6.5),
-            topBarView.topAnchor.constraint(equalTo: contentContainerView.topAnchor, constant: 8),
+            topBarTop,
             topBarView.heightAnchor.constraint(equalToConstant: 44),
 
             gridView.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor),
@@ -313,6 +422,10 @@ final class KeyboardViewController: UIInputViewController {
             gridView.bottomAnchor.constraint(equalTo: contentContainerView.bottomAnchor),
         ])
         applyOneHandedLayout()
+        applyHeightClass()
+        registerForTraitChanges([UITraitVerticalSizeClass.self]) { (self: KeyboardViewController, _) in
+            self.applyHeightClass()
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -333,7 +446,7 @@ final class KeyboardViewController: UIInputViewController {
         dictationSession.activeController = self
         dictationSession.isVisible = true
 
-        reassertKeyboardHeight()
+        applyHeightClass()
         reloadSharedPreferences()
         textCheckerBacking.refreshAvailableLanguages()
         syncUnlearnedWordsFromHostApp()
@@ -355,10 +468,11 @@ final class KeyboardViewController: UIInputViewController {
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = false
         lastSelectionContextBeforeInput = textDocumentProxy.documentContextBeforeInput
+        isFieldTraitsCacheValid = false
         refreshFieldTraitsAndSync(forceAutoCapReset: true)
 
         if hasFullAccess {
-            userProfile = bridge.readUserProfile()
+            reloadUserProfileIfChanged()
             loadCachedTranscriptionConfig()
             refreshPendingAudioRetryBanner()
             probeHostConfigAndSession()
@@ -374,6 +488,7 @@ final class KeyboardViewController: UIInputViewController {
         reassertKeyboardHeight()
         // Resync late-arriving host field traits & auto-cap before the user begins typing
         if !hasTypedInCurrentPresentation && !hasManualShiftOverride {
+            isFieldTraitsCacheValid = false
             refreshFieldTraitsAndSync(forceAutoCapReset: true)
         }
         if hasFullAccess && cachedConfig == nil {
@@ -385,23 +500,36 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func handleHostWillEnterForeground() {
         reassertKeyboardHeight()
         if hasFullAccess {
-            userProfile = bridge.readUserProfile()
+            reloadUserProfileIfChanged()
         }
-        hapticsEnabled = bridge.readKeyboardHapticsEnabled() ?? true
-        hapticsIntensity = bridge.readKeyboardHapticsIntensity()
-            ?? TranscriptionSettings.defaultKeyboardHapticsIntensity
+        reloadHapticsPreferencesIfChanged()
+        isFieldTraitsCacheValid = false
         refreshFieldTraitsAndSync(forceAutoCapReset: false)
     }
 
+    /// ~205 pt in iPhone landscape (`verticalSizeClass == .compact`), 273 pt otherwise.
+    private var targetKeyboardHeight: CGFloat {
+        traitCollection.verticalSizeClass == .compact ? Self.compactKeyboardHeight : Self.fixedKeyboardHeight
+    }
+
+    private func applyHeightClass() {
+        let compact = traitCollection.verticalSizeClass == .compact
+        topBarTopConstraint?.constant = compact ? 2 : 8
+        gridView.isCompactHeight = compact
+        gridView.contentInsets = UIEdgeInsets(top: compact ? 6 : 10, left: 6.5, bottom: compact ? 3 : 4, right: 6.5)
+        reassertKeyboardHeight()
+    }
+
     private func reassertKeyboardHeight() {
+        let height = targetKeyboardHeight
         if let hc = heightConstraint {
-            hc.constant = Self.fixedKeyboardHeight
+            hc.constant = height
             hc.priority = UILayoutPriority(999)
             if !hc.isActive {
                 hc.isActive = true
             }
         } else {
-            let hc = view.heightAnchor.constraint(equalToConstant: Self.fixedKeyboardHeight)
+            let hc = view.heightAnchor.constraint(equalToConstant: height)
             hc.priority = UILayoutPriority(999)
             hc.isActive = true
             heightConstraint = hc
@@ -411,6 +539,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        drainVocabularyLearning()
         vocabularyStore.flush()
         if dictationSession.activeController === self {
             dictationSession.activeController = nil
@@ -425,7 +554,8 @@ final class KeyboardViewController: UIInputViewController {
 
         // Grace period (1.2 s) so iPhone screen rotation (viewWillDisappear -> viewWillAppear)
         // keeps recording seamlessly without cutting the mic!
-        if dictationSession.usingWebAudioCapture && dictationSession.dictationMode == .recording {
+        let isLiveCapture = dictationSession.dictationMode == .recording || dictationSession.dictationMode == .starting
+        if dictationSession.usingWebAudioCapture && isLiveCapture {
             let bridge = self.bridge
             let pendingStore = self.pendingAudioStore
             let client = self.transcriptionClient
@@ -435,22 +565,22 @@ final class KeyboardViewController: UIInputViewController {
                 guard !Task.isCancelled else { return }
                 let session = KeyboardDictationSession.shared
                 guard !session.isVisible, session.usingWebAudioCapture else { return }
-                let pcm = session.capturedPCM
+                var wav = session.capturedAudio
+                session.capturedAudio = Data()
                 let hadSpeech = session.speechMonitor?.hasDetectedSpeech ?? false
                 let elapsed = max(1, session.recordingSeconds)
                 let config = session.activeConfig
                 let style = session.activeStyle
 
-                session.capturedPCM.removeAll(keepingCapacity: false)
                 session.usingWebAudioCapture = false
                 session.speechMonitor = nil
                 session.webAudioCapture?.tearDown()
                 session.webAudioCapture = nil
 
-                if hadSpeech, pcm.count >= 3200, let config, config.isUsable {
-                    let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
+                if hadSpeech, InPlaceWAV.pcmByteCount(wav) >= 3200, let config, config.isUsable {
+                    InPlaceWAV.finalize(&wav)
                     Self.runCrashProofSessionTranscription(
-                        wavData: wavData,
+                        wavData: wav,
                         durationSeconds: TimeInterval(elapsed),
                         config: config,
                         style: style,
@@ -477,6 +607,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func selectionDidChange(_ textInput: (any UITextInput)?) {
         super.selectionDidChange(textInput)
+        isFieldTraitsCacheValid = false
         let actualContext = textDocumentProxy.documentContextBeforeInput
         let contextMoved = actualContext != lastSelectionContextBeforeInput
         lastSelectionContextBeforeInput = actualContext
@@ -503,10 +634,12 @@ final class KeyboardViewController: UIInputViewController {
         // K4: Compare actual host context against our queued expected local edits (bridging IPC lag)
         let actualContext = textDocumentProxy.documentContextBeforeInput
         if contextSyncTracker.consumeIfExpectedEcho(actualContextBeforeInput: actualContext) {
+            // Echo of our own edit in the same field: cached traits stay valid.
             lastSelectionContextBeforeInput = actualContext
             refreshReturnKeyEnabledStateOnly()
             return
         }
+        isFieldTraitsCacheValid = false
         let contextChanged = actualContext != lastSelectionContextBeforeInput
         lastSelectionContextBeforeInput = actualContext
         if contextChanged {
@@ -578,6 +711,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func syncViewsState() {
         topBarView.setSelectedStyle(selectedStyle)
+        topBarView.setLayoutMode(layoutMode)
         topBarView.setOneHandedMode(oneHandedMode)
         topBarView.setPrivateMode(isPrivateMode)
         topBarView.setTypingMode(showLetterKeys: showLetterKeys, hasFullAccess: hasFullAccess)
@@ -587,16 +721,19 @@ final class KeyboardViewController: UIInputViewController {
         let isGrid = showLetterKeys && !isNumPad
 
         gridView.isHidden = !isGrid
-        gridView.updateConfiguration(
-            layoutMode: layoutMode,
-            page: page,
-            shift: shift,
-            needsInputModeSwitchKey: needsInputModeSwitchKey,
-            inputProfile: fieldTraits.inputProfile,
-            returnKeyStyle: fieldTraits.returnKeyStyle,
-            isReturnKeyEnabled: isReturnKeyEnabled,
-            appearance: fieldTraits.appearance
-        )
+        // A hidden grid (number pad or voice-only in front) is reconfigured when it comes back, not before.
+        if isGrid {
+            gridView.updateConfiguration(
+                layoutMode: layoutMode,
+                page: page,
+                shift: shift,
+                needsInputModeSwitchKey: needsInputModeSwitchKey,
+                inputProfile: fieldTraits.inputProfile,
+                returnKeyStyle: fieldTraits.returnKeyStyle,
+                isReturnKeyEnabled: isReturnKeyEnabled,
+                appearance: fieldTraits.appearance
+            )
+        }
 
         if isNumPad {
             let pad = ensureNumberPadView()
@@ -663,7 +800,8 @@ final class KeyboardViewController: UIInputViewController {
             pad.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor, constant: 6.5),
             pad.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor, constant: -6.5),
             pad.topAnchor.constraint(equalTo: topBarView.bottomAnchor, constant: 10),
-            pad.heightAnchor.constraint(equalToConstant: NativeKeyboardGridView.gridHeight),
+            // Bottom-anchored (not a fixed grid height) so the pad also fits the shorter landscape keyboard.
+            pad.bottomAnchor.constraint(equalTo: contentContainerView.bottomAnchor, constant: -4),
         ])
         voicePadView = pad
         return pad
@@ -828,16 +966,7 @@ final class KeyboardViewController: UIInputViewController {
                   let localLayout = KeyboardLayoutMode(rawValue: localRaw) {
             layoutMode = localLayout
         }
-        if let savedHaptics = bridge.readKeyboardHapticsEnabled() {
-            hapticsEnabled = savedHaptics
-        } else {
-            hapticsEnabled = true
-        }
-        if let savedIntensity = bridge.readKeyboardHapticsIntensity() {
-            hapticsIntensity = savedIntensity
-        } else {
-            hapticsIntensity = TranscriptionSettings.defaultKeyboardHapticsIntensity
-        }
+        reloadHapticsPreferencesIfChanged()
         frenchSpaceBeforePunctuation = bridge.readFrenchSpaceBeforePunctuation()
         oneHandedMode = bridge.readOneHandedMode()
         if UserDefaults.standard.object(forKey: Self.showKeysStorageKey) != nil {
@@ -845,6 +974,45 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             showLetterKeys = true
         }
+    }
+
+    private struct KeyboardHapticsFile: Decodable {
+        var enabled: Bool?
+        var intensity: Double?
+    }
+
+    /// Reads `kb_haptics.json` once, and only when its stamp changed since the last read.
+    private func reloadHapticsPreferencesIfChanged() {
+        let fileName = "kb_haptics.json"
+        guard sharedFiles.hasChanged(fileName) else { return }
+        if let url = sharedFiles.url(for: fileName),
+           let data = try? Data(contentsOf: url),
+           let file = try? JSONDecoder().decode(KeyboardHapticsFile.self, from: data) {
+            hapticsEnabled = file.enabled ?? bridge.readKeyboardHapticsEnabled() ?? true
+            hapticsIntensity = file.intensity.map(TranscriptionSettings.clampedKeyboardHapticsIntensity)
+                ?? bridge.readKeyboardHapticsIntensity()
+                ?? TranscriptionSettings.defaultKeyboardHapticsIntensity
+        } else {
+            hapticsEnabled = bridge.readKeyboardHapticsEnabled() ?? true
+            hapticsIntensity = bridge.readKeyboardHapticsIntensity()
+                ?? TranscriptionSettings.defaultKeyboardHapticsIntensity
+        }
+    }
+
+    /// Decrypts the AES-GCM AutoFill profile only when `kb_profile.enc` changed.
+    private func reloadUserProfileIfChanged() {
+        guard sharedFiles.hasChanged("kb_profile.enc") else { return }
+        userProfile = bridge.readUserProfile()
+    }
+
+    private func toggleLayoutMode() {
+        layoutMode = (layoutMode == .azerty) ? .qwerty : .azerty
+        bridge.savePreferredLayout(layoutMode)
+        UserDefaults.standard.set(layoutMode.rawValue, forKey: "talkflow.keyboard.layout")
+        syncViewsState()
+        triggerKeyHaptic(strong: false)
+        flashStatus("Clavier \(layoutMode == .azerty ? "AZERTY" : "QWERTY")")
+        scheduleSuggestionUpdate(delayMs: 30)
     }
 
     private func selectStyleFromKeyboard(_ style: DictationStyle) {
@@ -875,10 +1043,16 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// The host app only edits the shared vocabulary by deleting words (pending-unlearn queue) or resetting
+    /// (timestamp), so the store is re-decoded only when one of those signals is present.
     private func syncUnlearnedWordsFromHostApp() {
-        vocabularyStore.reload()
         let resetTimestamp = vocabularyStore.lastResetTimestamp
         let didFullReset = resetTimestamp > 0 && resetTimestamp > lastAppliedResetTimestamp
+        let unlearned = vocabularyStore.drainPendingUnlearnWords()
+        guard didFullReset || !unlearned.isEmpty else { return }
+        // Reload first so a queued flush can't resurrect words the host app just deleted.
+        vocabularyStore.reload()
+        drainVocabularyLearning()
         if didFullReset {
             lastAppliedResetTimestamp = resetTimestamp
             for word in learnedWordsList {
@@ -890,7 +1064,6 @@ final class KeyboardViewController: UIInputViewController {
             UserDefaults.standard.removeObject(forKey: Self.learnedWordsStorageKey)
         }
 
-        let unlearned = vocabularyStore.drainPendingUnlearnWords()
         if !unlearned.isEmpty {
             for word in unlearned {
                 UITextChecker.unlearnWord(word)
@@ -901,9 +1074,30 @@ final class KeyboardViewController: UIInputViewController {
             }
             UserDefaults.standard.set(learnedWordsList, forKey: Self.learnedWordsStorageKey)
         }
-        if didFullReset || !unlearned.isEmpty {
-            correctionEngine.clearCache()
+        correctionEngine.clearCache()
+    }
+
+    private func enqueueVocabularyLearning(_ operation: @escaping () -> Void) {
+        pendingVocabularyLearning.append(operation)
+        vocabularyFlushTask?.cancel()
+        vocabularyFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.vocabularyFlushDelay)
+            guard !Task.isCancelled else { return }
+            self?.drainVocabularyLearning()
         }
+    }
+
+    /// Applies queued learning and persists the store once (typing pause, disappearance or host reload).
+    private func drainVocabularyLearning() {
+        vocabularyFlushTask?.cancel()
+        vocabularyFlushTask = nil
+        guard !pendingVocabularyLearning.isEmpty else { return }
+        let operations = pendingVocabularyLearning
+        pendingVocabularyLearning.removeAll(keepingCapacity: true)
+        for operation in operations {
+            operation()
+        }
+        vocabularyStore.flush()
     }
 
     private func rememberUserWord(_ word: String) {
@@ -972,6 +1166,7 @@ final class KeyboardViewController: UIInputViewController {
     /// Drops the keyboard's own Keychain copy of the session (logout, 401, or host has no session).
     private func purgeCachedTranscriptionConfig() {
         cachedConfig = nil
+        lastPersistedConfig = nil
         dictationSession.activeConfig = nil
         try? secretStore.deleteSecret(for: Self.cachedConfigStorageKey)
         UserDefaults.standard.removeObject(forKey: Self.cachedConfigStorageKey)
@@ -989,15 +1184,21 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func loadCachedTranscriptionConfig() {
+        // The encrypted App Group config is only decrypted again when its file stamp changed.
+        // Without an App Group the only sources are our own Keychain copy and `/config`, both already in memory.
+        let configFileChanged = sharedFiles.hasChanged("kb_config.enc")
+        if cachedConfig != nil && (!configFileChanged || !bridge.isAppGroupAvailable) {
+            return
+        }
         if let appGroupConfig = bridge.readKeyboardConfig(), Self.isAcceptableConfig(appGroupConfig) {
             cachedConfig = appGroupConfig
             persistLocalConfig(appGroupConfig)
-            mergeCustomDictionary(appGroupConfig.customDictionary)
         } else if let raw = try? secretStore.readSecret(for: Self.cachedConfigStorageKey),
                   let data = raw.data(using: .utf8),
                   let local = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: data),
                   Self.isAcceptableConfig(local) {
             cachedConfig = local
+            lastPersistedConfig = local
             mergeCustomDictionary(local.customDictionary)
         } else if let legacyData = UserDefaults.standard.data(forKey: Self.cachedConfigStorageKey),
                   let local = try? JSONDecoder().decode(SharedKeyboardTranscriptionConfig.self, from: legacyData),
@@ -1013,12 +1214,15 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// Mirrors the config into the keyboard Keychain, skipping the write when nothing changed.
     private func persistLocalConfig(_ config: SharedKeyboardTranscriptionConfig) {
-        if let data = try? JSONEncoder().encode(config),
-           let json = String(data: data, encoding: .utf8) {
-            try? secretStore.saveSecret(json, for: Self.cachedConfigStorageKey)
-        }
         mergeCustomDictionary(config.customDictionary)
+        guard config != lastPersistedConfig else { return }
+        if let data = try? JSONEncoder().encode(config),
+           let json = String(data: data, encoding: .utf8),
+           (try? secretStore.saveSecret(json, for: Self.cachedConfigStorageKey)) != nil {
+            lastPersistedConfig = config
+        }
     }
 
     private func mergeCustomDictionary(_ words: [String]) {
@@ -1042,69 +1246,78 @@ final class KeyboardViewController: UIInputViewController {
         recordExpectedLocalEdit(contextBefore: before, inserted: token)
         textDocumentProxy.insertText(token)
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            guard let self else { return }
-            self.isPairingInProgress = false
-            self.probeHostConfigAndSession()
+            // The host app may still be registering the freshly typed token: a few short retries.
+            for delayMs in [250, 600, 1200] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self else { return }
+                if await self.performHostProbe() {
+                    break
+                }
+            }
+            self?.isPairingInProgress = false
         }
     }
 
     private func probeHostConfigAndSession() {
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            async let fetchedConfigResult = self.flowClient.fetchConfigResult(timeout: 0.5)
-            async let healthCheck = self.flowClient.checkHealth(timeout: 0.5)
-
-            let configResult = await fetchedConfigResult
-            let health = await healthCheck
-            switch configResult {
-            case .config(let fresh):
-                if Self.isAcceptableConfig(fresh) {
-                    let wasDisconnected = self.cachedConfig == nil || self.cachedConfig?.apiKey != fresh.apiKey
-                    self.cachedConfig = fresh
-                    self.persistLocalConfig(fresh)
-                    self.refreshPendingAudioRetryBanner()
-                    if wasDisconnected && self.dictationMode == .idle {
-                        self.flashStatus("✓ Clavier connecté")
-                    }
-                }
-            case .noSession:
-                // Host app explicitly returned 404 (no TalkFlow session): purge keyboard cache.
-                self.purgeCachedTranscriptionConfig()
-                self.refreshPendingAudioRetryBanner()
-            case .unauthorized, .unreachable:
-                // Never purge Keychain cache on simple timeout/network error or unauthenticated loopback.
-                break
-            }
-            if let health, health.active {
-                self.hasRemoteFlowSession = true
-                if !self.dictationSession.usingWebAudioCapture {
-                    let mapped: KeyboardDictationMode = switch health.status {
-                    case .idle: .idle
-                    case .recording: .recording
-                    case .transcribing: .transcribing
-                    }
-                    self.recordingSeconds = health.elapsedSeconds
-                    self.dictationSession.recordingSeconds = health.elapsedSeconds
-                    self.setDictationMode(mapped)
-                    if mapped == .recording {
-                        self.startRecordingTimer()
-                    } else if mapped == .transcribing,
-                              KeyboardDictationSession.shared.activeTranscriptionTask == nil {
-                        self.startRemoteTranscribingPoll()
-                    }
-                }
-            } else {
-                self.hasRemoteFlowSession = false
-            }
+            _ = await self?.performHostProbe()
         }
     }
 
-    private func refreshPendingAudioRetryBanner() {
-        guard !bridge.isAppGroupAvailable else {
-            topBarView.setPendingRetryTitle(nil)
-            return
+    /// Returns `true` when the host answered with an acceptable TalkFlow session config.
+    private func performHostProbe() async -> Bool {
+        let client = flowClient
+        async let fetchedConfigResult = client.fetchConfigResult(timeout: 0.5)
+        async let healthCheck = client.checkHealth(timeout: 0.5)
+
+        let configResult = await fetchedConfigResult
+        let health = await healthCheck
+        var receivedConfig = false
+        switch configResult {
+        case .config(let fresh):
+            if Self.isAcceptableConfig(fresh) {
+                receivedConfig = true
+                let wasDisconnected = cachedConfig == nil || cachedConfig?.apiKey != fresh.apiKey
+                cachedConfig = fresh
+                persistLocalConfig(fresh)
+                refreshPendingAudioRetryBanner()
+                if wasDisconnected && dictationMode == .idle {
+                    flashStatus("✓ Clavier connecté")
+                }
+            }
+        case .noSession:
+            // Host app explicitly returned 404 (no TalkFlow session): purge keyboard cache.
+            purgeCachedTranscriptionConfig()
+            refreshPendingAudioRetryBanner()
+        case .unauthorized, .unreachable:
+            // Never purge Keychain cache on simple timeout/network error or unauthenticated loopback.
+            break
         }
+        if let health, health.active {
+            hasRemoteFlowSession = true
+            if !dictationSession.usingWebAudioCapture {
+                let mapped: KeyboardDictationMode = switch health.status {
+                case .idle: .idle
+                case .recording: .recording
+                case .transcribing: .transcribing
+                }
+                recordingSeconds = health.elapsedSeconds
+                dictationSession.recordingSeconds = health.elapsedSeconds
+                setDictationMode(mapped)
+                if mapped == .recording {
+                    startRecordingTimer()
+                } else if mapped == .transcribing,
+                          KeyboardDictationSession.shared.activeTranscriptionTask == nil {
+                    startRemoteTranscribingPoll()
+                }
+            }
+        } else {
+            hasRemoteFlowSession = false
+        }
+        return receivedConfig
+    }
+
+    private func refreshPendingAudioRetryBanner() {
         let validRecords = pendingAudioStore.purgeExpired(maxAgeSeconds: Self.pendingAudioMaxAgeSeconds)
         if !validRecords.isEmpty, let config = cachedConfig, Self.isAcceptableConfig(config) {
             topBarView.setPendingRetryTitle("Réessayer la dictée")
@@ -1116,7 +1329,6 @@ final class KeyboardViewController: UIInputViewController {
     private func retryLatestPendingAudio() {
         guard dictationMode == .idle,
               hasFullAccess,
-              !bridge.isAppGroupAvailable,
               let config = cachedConfig,
               Self.isAcceptableConfig(config)
         else { return }
@@ -1161,16 +1373,18 @@ final class KeyboardViewController: UIInputViewController {
     private func bindWebAudioCaptureCallbacks(_ capture: WebAudioCapture) {
         capture.onStarted = { [weak self] in
             guard let self, self.dictationSession.usingWebAudioCapture else { return }
+            // getUserMedia is live: only now show the red dot, start the 0:00 timer and confirm with a haptic.
             let now = CACurrentMediaTime()
             self.dictationSession.speechMonitor = SpeechActivityMonitor(startedAt: now)
             self.recordingSeconds = 0
             self.dictationSession.recordingSeconds = 0
             self.setDictationMode(.recording)
+            self.triggerKeyHaptic(strong: true)
             self.startRecordingTimer()
         }
         capture.onAudioChunk = { [weak self] pcmChunk in
             guard let self, self.dictationSession.usingWebAudioCapture else { return }
-            self.dictationSession.capturedPCM.append(pcmChunk)
+            self.dictationSession.capturedAudio.append(pcmChunk)
 
             let rms = SpeechActivityMonitor.computePCM16RMS(pcmChunk)
             let db = 20.0 * log10(max(rms, 1e-5))
@@ -1189,13 +1403,13 @@ final class KeyboardViewController: UIInputViewController {
         capture.onInterrupted = { [weak self] _ in
             guard let self, self.dictationSession.usingWebAudioCapture else { return }
             self.stopRecordingTimer()
-            let pcm = self.dictationSession.capturedPCM
+            var wav = self.dictationSession.capturedAudio
+            self.dictationSession.capturedAudio = Data()
             let hadSpeech = self.dictationSession.speechMonitor?.hasDetectedSpeech ?? false
             let elapsed = max(1, self.recordingSeconds)
-            self.dictationSession.capturedPCM.removeAll(keepingCapacity: false)
             self.tearDownWebAudioCapture()
-            if hadSpeech && pcm.count >= 3200 {
-                self.transcribeCapturedPCM(pcm, durationSeconds: TimeInterval(elapsed))
+            if hadSpeech && InPlaceWAV.pcmByteCount(wav) >= 3200 {
+                self.transcribeCapturedAudio(&wav, durationSeconds: TimeInterval(elapsed))
             } else {
                 self.setDictationMode(.idle)
             }
@@ -1203,7 +1417,7 @@ final class KeyboardViewController: UIInputViewController {
         capture.onFailed = { [weak self] reason in
             guard let self else { return }
             self.stopRecordingTimer()
-            self.dictationSession.capturedPCM.removeAll(keepingCapacity: false)
+            self.dictationSession.capturedAudio = Data()
             self.tearDownWebAudioCapture()
             self.setDictationMode(.idle)
 
@@ -1258,15 +1472,15 @@ final class KeyboardViewController: UIInputViewController {
             // Release spellchecker memory before starting WebKit capture to stay far below Jetsam cap
             textCheckerBacking.releaseMemory()
             correctionEngine.clearCache()
-            dictationSession.capturedPCM.removeAll(keepingCapacity: true)
+            dictationSession.capturedAudio = InPlaceWAV.emptyBuffer()
             dictationSession.usingWebAudioCapture = true
             dictationSession.activeConfig = config
             dictationSession.activeStyle = selectedStyle
             dictationSession.speechMonitor = SpeechActivityMonitor(startedAt: CACurrentMediaTime())
             recordingSeconds = 0
             dictationSession.recordingSeconds = 0
-            setDictationMode(.recording)
-            startRecordingTimer()
+            // "Préparation…" until WebKit reports `started` (see `onStarted`), which flips to `.recording`.
+            setDictationMode(.starting)
             let capture = ensureWebAudioCapture()
             capture.start()
             return
@@ -1281,22 +1495,27 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func stopInPlaceDictation() {
+        if dictationMode == .starting {
+            // Nothing was recorded yet: Stop during warm-up simply cancels.
+            cancelInPlaceDictation()
+            return
+        }
         guard dictationMode == .recording else { return }
         let elapsed = max(1, recordingSeconds)
         stopRecordingTimer()
         triggerKeyHaptic(strong: true)
 
         if dictationSession.usingWebAudioCapture {
-            let pcm = dictationSession.capturedPCM
-            dictationSession.capturedPCM.removeAll(keepingCapacity: false)
+            var wav = dictationSession.capturedAudio
+            dictationSession.capturedAudio = Data()
             // Immediately stop WebKit mic tracks & free WKWebView -> Dynamic Island disappears & AirPods music resumes!
             tearDownWebAudioCapture()
-            guard SpeechActivityMonitor.containsSpeech(inPCM16: pcm) else {
+            guard SpeechActivityMonitor.containsSpeech(inPCM16: InPlaceWAV.pcm(of: wav)) else {
                 setDictationMode(.idle)
                 flashStatus("Aucune voix détectée")
                 return
             }
-            transcribeCapturedPCM(pcm, durationSeconds: TimeInterval(elapsed))
+            transcribeCapturedAudio(&wav, durationSeconds: TimeInterval(elapsed))
             return
         }
 
@@ -1310,7 +1529,7 @@ final class KeyboardViewController: UIInputViewController {
         triggerKeyHaptic(strong: false)
 
         if dictationSession.usingWebAudioCapture {
-            dictationSession.capturedPCM.removeAll(keepingCapacity: false)
+            dictationSession.capturedAudio = Data()
             tearDownWebAudioCapture()
             if let statusMessage {
                 flashStatus(statusMessage)
@@ -1326,8 +1545,9 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func transcribeCapturedPCM(_ pcm: Data, durationSeconds: TimeInterval) {
-        guard pcm.count >= 1600 else {
+    /// `wav` is an `InPlaceWAV` buffer; its header is patched in place, then ownership moves to the upload.
+    private func transcribeCapturedAudio(_ wav: inout Data, durationSeconds: TimeInterval) {
+        guard InPlaceWAV.pcmByteCount(wav) >= 1600 else {
             setDictationMode(.idle)
             flashStatus("Audio trop court")
             return
@@ -1339,7 +1559,9 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         setDictationMode(.transcribing)
-        let wavData = WAVEncoder.encodePCM16Mono(pcmData: pcm, sampleRate: 16_000)
+        InPlaceWAV.finalize(&wav)
+        let wavData = wav
+        wav = Data()
         Self.runCrashProofSessionTranscription(
             wavData: wavData,
             durationSeconds: durationSeconds,
@@ -1401,6 +1623,8 @@ final class KeyboardViewController: UIInputViewController {
             )
         }
         let effectivePrompt = config.effectiveSystemPrompt(for: style)
+        // Once the WAV is on disk, the in-memory copy only lives for the upload call itself.
+        let audioBox = UploadAudioBox(wavData, keepForFallback: writeAheadRecord == nil)
 
         session.activeTranscriptionTask = Task { @MainActor in
             defer {
@@ -1408,7 +1632,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             do {
                 let output = try await client.transcribeDetailed(
-                    audioData: wavData,
+                    audioData: audioBox.takeForUpload(),
                     audioFormat: "wav",
                     provider: config.provider,
                     model: config.model,
@@ -1453,9 +1677,9 @@ final class KeyboardViewController: UIInputViewController {
                 // Keep the write-ahead WAV on disk and record the exact failure reason for 1-tap retry
                 if let savedID = writeAheadRecord?.id {
                     pendingStore.updateError(id: savedID, message: error.localizedDescription)
-                } else {
+                } else if let fallbackAudio = audioBox.takeFallback() {
                     pendingStore.save(
-                        audioData: wavData,
+                        audioData: fallbackAudio,
                         durationSeconds: durationSeconds,
                         style: style,
                         audioFormat: "wav",
@@ -1475,12 +1699,10 @@ final class KeyboardViewController: UIInputViewController {
                     if loginRequired {
                         controller.topBarView.setPendingRetryTitle(nil)
                         controller.flashStatus("Connecte-toi dans l'app TalkFlow")
-                    } else if !bridge.isAppGroupAvailable {
+                    } else {
                         controller.statusTask?.cancel()
                         controller.topBarView.setStatusMessage(nil)
                         controller.topBarView.setPendingRetryTitle("Échec réseau — Réessayer")
-                    } else {
-                        controller.flashStatus("Audio sauvé (Réessayer dans TalkFlow)")
                     }
                 }
             }
@@ -1628,7 +1850,18 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Debounced Cached Bilingual FR/EN Auto-Correction
 
+    /// Host field traits, read from the proxy at most once per text/selection/field change.
     private func currentFieldTraits() -> KeyboardFieldTraits {
+        if isFieldTraitsCacheValid {
+            return fieldTraits
+        }
+        let traits = readFieldTraitsFromProxy()
+        fieldTraits = traits
+        isFieldTraitsCacheValid = true
+        return traits
+    }
+
+    private func readFieldTraitsFromProxy() -> KeyboardFieldTraits {
         let proxy = textDocumentProxy
         let kbType = proxy.keyboardType ?? .default
         let isNonProse: Bool
@@ -1822,7 +2055,8 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 self.cachedAutoCorrectCheck = nil
             }
-            self.topBarView.setSuggestions(result.bar)
+            let isEmptyField = context?.allSatisfy(\.isWhitespace) ?? true
+            self.topBarView.setSuggestions(result.bar, isEmptyFieldPrediction: isEmptyField)
             self.updateHitTargetBias(contextOverride: context)
         }
     }
@@ -1897,16 +2131,18 @@ final class KeyboardViewController: UIInputViewController {
         guard let finalCorrection = corrected else {
             // P6 safe learning: only learn passively after >= 3 uses AND never if near a frequent word / private / blocked
             if isLearningAllowed {
-                let isNearFrequent = correctionEngine.isNearFrequentWord(currentWord)
-                if vocabularyStore.recordTypedWord(
-                    currentWord,
-                    language: inferredLang,
-                    isNearFrequentWord: isNearFrequent
-                ) {
-                    UITextChecker.learnWord(currentWord)
-                }
-                if let prevWord {
-                    vocabularyStore.recordBigram(previousWord: prevWord, nextWord: currentWord)
+                enqueueVocabularyLearning { [correctionEngine, vocabularyStore] in
+                    let isNearFrequent = correctionEngine.isNearFrequentWord(currentWord)
+                    if vocabularyStore.recordTypedWord(
+                        currentWord,
+                        language: inferredLang,
+                        isNearFrequentWord: isNearFrequent
+                    ) {
+                        UITextChecker.learnWord(currentWord)
+                    }
+                    if let prevWord {
+                        vocabularyStore.recordBigram(previousWord: prevWord, nextWord: currentWord)
+                    }
                 }
             }
             correctionEngine.recordCommittedContext(
@@ -1933,9 +2169,11 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(finalCorrection)
 
         if isLearningAllowed {
-            vocabularyStore.recordTypedWord(finalCorrection, language: inferredLang, isNearFrequentWord: false)
-            if let prevWord, replaceCount == nil {
-                vocabularyStore.recordBigram(previousWord: prevWord, nextWord: finalCorrection)
+            enqueueVocabularyLearning { [vocabularyStore] in
+                vocabularyStore.recordTypedWord(finalCorrection, language: inferredLang, isNearFrequentWord: false)
+                if let prevWord, replaceCount == nil {
+                    vocabularyStore.recordBigram(previousWord: prevWord, nextWord: finalCorrection)
+                }
             }
         }
         correctionEngine.recordCommittedContext(
@@ -1990,10 +2228,13 @@ final class KeyboardViewController: UIInputViewController {
             if isLearningAllowed && !suggestion.isAutofill {
                 let probs = correctionEngine.languageModel.currentProbabilities
                 let inferredLang: BilingualLanguage? = probs.french >= 0.60 ? .french : (probs.english >= 0.60 ? .english : nil)
-                vocabularyStore.recordTypedWord(suggestion.replacementText, language: inferredLang, isNearFrequentWord: false)
-                if explicitCount == 0,
-                   let prev = LanguageContextModel.previousWord(from: context, currentWord: nil) {
-                    vocabularyStore.recordBigram(previousWord: prev, nextWord: suggestion.replacementText)
+                let prev = explicitCount == 0 ? LanguageContextModel.previousWord(from: context, currentWord: nil) : nil
+                let word = suggestion.replacementText
+                enqueueVocabularyLearning { [vocabularyStore] in
+                    vocabularyStore.recordTypedWord(word, language: inferredLang, isNearFrequentWord: false)
+                    if let prev {
+                        vocabularyStore.recordBigram(previousWord: prev, nextWord: word)
+                    }
                 }
             }
         } else {
@@ -2019,9 +2260,12 @@ final class KeyboardViewController: UIInputViewController {
             if isLearningAllowed && !suggestion.isAutofill {
                 let probs = correctionEngine.languageModel.currentProbabilities
                 let inferredLang: BilingualLanguage? = probs.french >= 0.60 ? .french : (probs.english >= 0.60 ? .english : nil)
-                vocabularyStore.recordTypedWord(suggestion.replacementText, language: inferredLang, isNearFrequentWord: false)
-                if let prevWord {
-                    vocabularyStore.recordBigram(previousWord: prevWord, nextWord: suggestion.replacementText)
+                let word = suggestion.replacementText
+                enqueueVocabularyLearning { [vocabularyStore] in
+                    vocabularyStore.recordTypedWord(word, language: inferredLang, isNearFrequentWord: false)
+                    if let prevWord {
+                        vocabularyStore.recordBigram(previousWord: prevWord, nextWord: word)
+                    }
                 }
             }
         }
@@ -2031,7 +2275,6 @@ final class KeyboardViewController: UIInputViewController {
         currentWordTouchPoints.removeAll(keepingCapacity: true)
         cachedAutoCorrectCheck = nil
         lastAutoCorrection = nil
-        topBarView.setSuggestions([])
         refreshReturnKeyEnabledStateOnly()
         syncAutoCapitalization(allowDeactivate: true, respectManualOverride: false)
         scheduleSuggestionUpdate(delayMs: 30)
@@ -2041,7 +2284,7 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Zero-Latency 120 Hz Typing Hot Path
 
     /// Inserts a literal string (TLD `.com`, `@`, `#`, `/`, or numeric digit) without smart typography rewriting (K6.1).
-    private func handleLiteralStringInsert(_ text: String) {
+    private func handleLiteralStringInsert(_ text: String, playsHaptic: Bool = true) {
         topBarView.closeStyleMenuIfOpen()
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = true
@@ -2055,14 +2298,26 @@ final class KeyboardViewController: UIInputViewController {
         let before = contextSyncTracker.effectiveContextBeforeInput(proxyContext: textDocumentProxy.documentContextBeforeInput)
         recordExpectedLocalEdit(contextBefore: before, inserted: text)
         textDocumentProxy.insertText(text)
-        triggerKeyHaptic(strong: false)
+        if playsHaptic {
+            triggerKeyHaptic(strong: false)
+        }
         refreshReturnKeyEnabledStateOnly()
         if !fieldTraits.inputProfile.isNumericPad {
             scheduleSuggestionUpdate(delayMs: 75)
         }
     }
 
-    private func handleCharacterTap(_ char: String, touchPoint: KeyboardTouchPoint? = nil) {
+    /// Accent / symbol callout picks are inserted exactly as shown (a chosen `'` or `"` is never curled).
+    private func handleCalloutSelection(_ text: String) {
+        if text.count > 1 {
+            handleLiteralStringInsert(text, playsHaptic: false)
+        } else {
+            handleCharacterTap(text, touchPoint: nil, literal: true)
+        }
+    }
+
+    /// Haptic feedback for grid keys fires on touch-down (`onKeyDownFeedback`), not here.
+    private func handleCharacterTap(_ char: String, touchPoint: KeyboardTouchPoint? = nil, literal: Bool = false) {
         topBarView.closeStyleMenuIfOpen()
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = true
@@ -2085,14 +2340,16 @@ final class KeyboardViewController: UIInputViewController {
         let contextBeforeInsert = contextSyncTracker.effectiveContextBeforeInput(
             proxyContext: textDocumentProxy.documentContextBeforeInput
         )
-        let transformed = SmartPunctuationEngine.transformTypedCharacter(
-            char,
-            contextBeforeInput: contextBeforeInsert,
-            traits: fieldTraits,
-            languageProbabilities: correctionEngine.languageModel.currentProbabilities,
-            frenchSpaceBeforePunctuation: frenchSpaceBeforePunctuation,
-            justInsertedTrailingSpace: lastSmartInsertedSuggestionSpace
-        )
+        let transformed = literal
+            ? SmartPunctuationEngine.Transformation(insertText: char)
+            : SmartPunctuationEngine.transformTypedCharacter(
+                char,
+                contextBeforeInput: contextBeforeInsert,
+                traits: fieldTraits,
+                languageProbabilities: correctionEngine.languageModel.currentProbabilities,
+                frenchSpaceBeforePunctuation: frenchSpaceBeforePunctuation,
+                justInsertedTrailingSpace: lastSmartInsertedSuggestionSpace
+            )
         lastSmartInsertedSuggestionSpace = false
 
         if transformed.deleteCount > 0 {
@@ -2106,7 +2363,6 @@ final class KeyboardViewController: UIInputViewController {
             inserted: transformed.insertText
         )
         textDocumentProxy.insertText(transformed.insertText)
-        triggerKeyHaptic(strong: false)
 
         // K5: Typing apostrophe on numbers/symbols page returns automatically to letters (like iOS)
         if KeyboardLayoutEngine.shouldReturnToLettersAfterTyping(char, currentPage: page) {
@@ -2178,7 +2434,27 @@ final class KeyboardViewController: UIInputViewController {
         gridView.setShift(.off)
     }
 
-    private func handleSpaceTap() {
+    /// Double-space → ". " is a prose shortcut: never in passwords, URLs or email addresses.
+    private var allowsDoubleSpacePeriod: Bool {
+        let traits = fieldTraits
+        return !traits.isSecureTextEntry
+            && traits.inputProfile != .url
+            && traits.inputProfile != .email
+            && traits.textContentType != .emailAddress
+            && traits.textContentType != .sensitive
+    }
+
+    private static func shouldInsertPeriodOnDoubleSpace(contextBeforeInput context: String?) -> Bool {
+        if KeyboardLayoutEngine.shouldInsertPeriodOnDoubleSpace(contextBeforeInput: context) {
+            return true
+        }
+        // Closing French guillemet and curly double quote end a sentence like a straight `"`.
+        guard let context, context.count >= 2, context.hasSuffix(" ") else { return false }
+        let charBeforeSpace = context[context.index(context.endIndex, offsetBy: -2)]
+        return charBeforeSpace == "»" || charBeforeSpace == "\u{201D}"
+    }
+
+    private func handleSpaceTap(playsHaptic: Bool = true) {
         hasManualShiftOverride = false
         hasTypedInCurrentPresentation = true
         if !activeAccents.isEmpty {
@@ -2191,7 +2467,7 @@ final class KeyboardViewController: UIInputViewController {
         let context = contextSyncTracker.effectiveContextBeforeInput(
             proxyContext: textDocumentProxy.documentContextBeforeInput
         )
-        if isDoubleTap && KeyboardLayoutEngine.shouldInsertPeriodOnDoubleSpace(contextBeforeInput: context) {
+        if isDoubleTap && allowsDoubleSpacePeriod && Self.shouldInsertPeriodOnDoubleSpace(contextBeforeInput: context) {
             lastAutoCorrection = nil
             currentWordTouchPoints.removeAll(keepingCapacity: true)
             let predicted = (context.map { String($0.dropLast()) } ?? "") + ". "
@@ -2215,10 +2491,11 @@ final class KeyboardViewController: UIInputViewController {
             gridView.setPage(.letters)
         }
         cachedAutoCorrectCheck = nil
-        topBarView.setSuggestions([])
         refreshReturnKeyEnabledStateOnly()
         scheduleSuggestionUpdate(delayMs: 30)
-        triggerKeyHaptic(strong: false)
+        if playsHaptic {
+            triggerKeyHaptic(strong: false)
+        }
     }
 
     // MARK: - Spacebar Trackpad Cursor Scrubbing
@@ -2230,7 +2507,6 @@ final class KeyboardViewController: UIInputViewController {
         }
         suggestionTask?.cancel()
         currentWordTouchPoints.removeAll(keepingCapacity: true)
-        topBarView.setSuggestions([])
         cachedAutoCorrectCheck = nil
         lastAutoCorrection = nil
         if hapticsEnabled {
@@ -2380,9 +2656,9 @@ final class KeyboardViewController: UIInputViewController {
             page = .letters
             gridView.setPage(.letters)
         }
-        topBarView.setSuggestions([])
         refreshReturnKeyEnabledStateOnly()
         syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + "\n", respectManualOverride: false)
+        scheduleSuggestionUpdate(delayMs: 30)
         triggerKeyHaptic(strong: true)
     }
 
