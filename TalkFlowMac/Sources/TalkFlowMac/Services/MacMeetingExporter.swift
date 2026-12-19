@@ -66,24 +66,21 @@ enum MacMeetingExporterError: Error, LocalizedError {
     }
 }
 
-@MainActor
 enum MacMeetingExporter {
-    @MainActor
     private enum Palette {
-        static let primaryText = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 1.0)
-        static let secondaryText = NSColor(srgbRed: 0.42, green: 0.45, blue: 0.50, alpha: 1.0)
-        static let accent = NSColor(srgbRed: 0.28, green: 0.30, blue: 0.72, alpha: 1.0)
+        static var primaryText: NSColor { NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 1.0) }
+        static var secondaryText: NSColor { NSColor(srgbRed: 0.42, green: 0.45, blue: 0.50, alpha: 1.0) }
+        static var accent: NSColor { NSColor(srgbRed: 0.28, green: 0.30, blue: 0.72, alpha: 1.0) }
     }
 
-    @MainActor
     private enum Fonts {
-        static let title = NSFont.systemFont(ofSize: 20, weight: .bold)
-        static let section = NSFont.systemFont(ofSize: 14, weight: .bold)
-        static let body = NSFont.systemFont(ofSize: 11, weight: .regular)
-        static let bodyBold = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        static let metadata = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-        static let metadataBold = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        static let timestamp = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        static var title: NSFont { NSFont.systemFont(ofSize: 20, weight: .bold) }
+        static var section: NSFont { NSFont.systemFont(ofSize: 14, weight: .bold) }
+        static var body: NSFont { NSFont.systemFont(ofSize: 11, weight: .regular) }
+        static var bodyBold: NSFont { NSFont.systemFont(ofSize: 11, weight: .semibold) }
+        static var metadata: NSFont { NSFont.systemFont(ofSize: 10.5, weight: .regular) }
+        static var metadataBold: NSFont { NSFont.systemFont(ofSize: 10.5, weight: .semibold) }
+        static var timestamp: NSFont { NSFont.systemFont(ofSize: 10.5, weight: .regular) }
     }
 
     private static let a4PageSize = CGSize(width: 595, height: 842)

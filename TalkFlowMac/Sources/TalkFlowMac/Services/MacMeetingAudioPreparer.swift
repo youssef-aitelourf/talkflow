@@ -35,6 +35,11 @@ enum MacMeetingAudioPreparerError: Error, LocalizedError, Equatable {
 }
 
 struct MacMeetingAudioPreparer: Sendable {
+    private static let transcodingQueue = DispatchQueue(
+        label: "com.youssef.talkflow.mac.meeting-transcode",
+        qos: .userInitiated
+    )
+
     func inspect(url: URL) async throws -> MeetingAudioMetadata {
         let didAccess = url.startAccessingSecurityScopedResource()
         defer {
@@ -98,79 +103,8 @@ struct MacMeetingAudioPreparer: Sendable {
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> [MeetingAudioChunk] {
         try Task.checkCancellation()
-        let cancelled = OSAllocatedUnfairLock(initialState: false)
         let safeChunkDuration = max(60, chunkDurationSeconds)
 
-        return try await withTaskCancellationHandler {
-            try await Task.detached(priority: .userInitiated) {
-                let didAccess = url.startAccessingSecurityScopedResource()
-                defer {
-                    if didAccess {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                }
-
-                if cancelled.withLock({ $0 }) || Task.isCancelled {
-                    throw CancellationError()
-                }
-
-                let asset = AVURLAsset(url: url)
-                let duration = try await asset.load(.duration)
-                let totalDuration = CMTimeGetSeconds(duration)
-                guard totalDuration.isFinite && totalDuration > 0 else {
-                    throw MacMeetingAudioPreparerError.invalidDuration
-                }
-                let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-                guard !audioTracks.isEmpty else {
-                    throw MacMeetingAudioPreparerError.noAudioTrack
-                }
-
-                if cancelled.withLock({ $0 }) || Task.isCancelled {
-                    throw CancellationError()
-                }
-                onProgress(0)
-
-                return try Self.encodeChunksSync(
-                    url: url,
-                    asset: asset,
-                    audioTracks: audioTracks,
-                    totalDuration: totalDuration,
-                    chunkDurationSeconds: safeChunkDuration,
-                    isCancelled: { cancelled.withLock { $0 } || Task.isCancelled },
-                    onProgress: onProgress
-                )
-            }.value
-        } onCancel: {
-            cancelled.withLock { $0 = true }
-        }
-    }
-
-    // MARK: - Synchronous AVFoundation Transcoding Worker
-
-    private struct RawEncodedChunk {
-        let data: Data
-        let offsetSeconds: Double
-        let durationSeconds: Double
-    }
-
-    private struct ActiveWriter {
-        let writer: AVAssetWriter
-        let input: AVAssetWriterInput
-        let fileURL: URL
-        let originPTS: CMTime
-        let startSeconds: Double
-        var endSeconds: Double
-    }
-
-    private static func encodeChunksSync(
-        url: URL,
-        asset: AVURLAsset,
-        audioTracks: [AVAssetTrack],
-        totalDuration: Double,
-        chunkDurationSeconds: Double,
-        isCancelled: @Sendable () -> Bool,
-        onProgress: @Sendable (Double) -> Void
-    ) throws -> [MeetingAudioChunk] {
         let didAccess = url.startAccessingSecurityScopedResource()
         defer {
             if didAccess {
@@ -178,218 +112,46 @@ struct MacMeetingAudioPreparer: Sendable {
             }
         }
 
-        if isCancelled() {
-            throw CancellationError()
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration)
+        let totalDuration = CMTimeGetSeconds(duration)
+        guard totalDuration.isFinite && totalDuration > 0 else {
+            throw MacMeetingAudioPreparerError.invalidDuration
         }
-
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw MacMeetingAudioPreparerError.fileNotFound
-        }
-
-        var tempURLs: [URL] = []
-        defer {
-            for tempURL in tempURLs {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-
-        let reader: AVAssetReader
-        do {
-            reader = try AVAssetReader(asset: asset)
-        } catch {
-            throw MacMeetingAudioPreparerError.readerFailed(error.localizedDescription)
-        }
-
-        let pcmOutputSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 16_000,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false,
-        ]
-        let readerOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: pcmOutputSettings)
-        readerOutput.alwaysCopiesSampleData = false
-
-        guard reader.canAdd(readerOutput) else {
-            throw MacMeetingAudioPreparerError.readerFailed("Impossible d'ajouter la sortie audio PCM.")
-        }
-        reader.add(readerOutput)
-
-        guard reader.startReading() else {
-            let reason = reader.error?.localizedDescription ?? "démarrage impossible"
-            throw MacMeetingAudioPreparerError.readerFailed(reason)
-        }
-
-        var activeWriter: ActiveWriter?
-        var rawChunks: [RawEncodedChunk] = []
-        var lastReportedProgress = 0.0
-
-        func openWriter(originPTS: CMTime, startSeconds: Double) throws -> ActiveWriter {
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("talkflow-meeting-\(UUID().uuidString).m4a")
-            tempURLs.append(tempURL)
-
-            let writer: AVAssetWriter
-            do {
-                writer = try AVAssetWriter(outputURL: tempURL, fileType: .m4a)
-            } catch {
-                throw MacMeetingAudioPreparerError.writerFailed(error.localizedDescription)
-            }
-
-            let aacSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 16_000,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderBitRateKey: 32_000,
-            ]
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: aacSettings)
-            input.expectsMediaDataInRealTime = false
-
-            guard writer.canAdd(input) else {
-                throw MacMeetingAudioPreparerError.writerFailed("Configuration AAC non supportée.")
-            }
-            writer.add(input)
-
-            guard writer.startWriting() else {
-                let reason = writer.error?.localizedDescription ?? "écriture impossible"
-                throw MacMeetingAudioPreparerError.writerFailed(reason)
-            }
-            writer.startSession(atSourceTime: .zero)
-
-            return ActiveWriter(
-                writer: writer,
-                input: input,
-                fileURL: tempURL,
-                originPTS: originPTS,
-                startSeconds: startSeconds,
-                endSeconds: startSeconds
-            )
-        }
-
-        func finalize(_ active: ActiveWriter) throws -> RawEncodedChunk {
-            if isCancelled() {
-                active.writer.cancelWriting()
-                throw CancellationError()
-            }
-            active.input.markAsFinished()
-            let semaphore = DispatchSemaphore(value: 0)
-            active.writer.finishWriting {
-                semaphore.signal()
-            }
-            semaphore.wait()
-
-            if isCancelled() {
-                try? FileManager.default.removeItem(at: active.fileURL)
-                throw CancellationError()
-            }
-
-            guard active.writer.status == .completed else {
-                let reason = active.writer.error?.localizedDescription ?? "finalisation échouée"
-                throw MacMeetingAudioPreparerError.writerFailed(reason)
-            }
-
-            let data = try Data(contentsOf: active.fileURL)
-            try? FileManager.default.removeItem(at: active.fileURL)
-            let chunkDuration = max(0.1, active.endSeconds - active.startSeconds)
-            return RawEncodedChunk(
-                data: data,
-                offsetSeconds: active.startSeconds,
-                durationSeconds: chunkDuration
-            )
-        }
-
-        while let sampleBuffer = readerOutput.copyNextSampleBuffer() {
-            if isCancelled() {
-                reader.cancelReading()
-                activeWriter?.writer.cancelWriting()
-                throw CancellationError()
-            }
-
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            let ptsSeconds = pts.isValid && pts.isNumeric ? max(0, CMTimeGetSeconds(pts)) : 0
-            let sampleDuration = CMSampleBufferGetDuration(sampleBuffer)
-            let sampleDurationSeconds = (sampleDuration.isValid && sampleDuration.isNumeric)
-                ? max(0, CMTimeGetSeconds(sampleDuration))
-                : 0
-
-            if activeWriter == nil {
-                activeWriter = try openWriter(originPTS: pts, startSeconds: ptsSeconds)
-            } else if let current = activeWriter,
-                      (ptsSeconds - current.startSeconds) >= chunkDurationSeconds {
-                let closed = try finalize(current)
-                rawChunks.append(closed)
-                activeWriter = try openWriter(originPTS: pts, startSeconds: ptsSeconds)
-            }
-
-            guard var current = activeWriter else { continue }
-
-            while !current.input.isReadyForMoreMediaData {
-                if isCancelled() {
-                    reader.cancelReading()
-                    current.writer.cancelWriting()
-                    throw CancellationError()
-                }
-                Thread.sleep(forTimeInterval: 0.005)
-            }
-
-            let bufferToAppend = rebasingSampleBuffer(sampleBuffer, subtracting: current.originPTS) ?? sampleBuffer
-            if !current.input.append(bufferToAppend) {
-                let reason = current.writer.error?.localizedDescription ?? "échec append audio"
-                reader.cancelReading()
-                current.writer.cancelWriting()
-                throw MacMeetingAudioPreparerError.writerFailed(reason)
-            }
-
-            current.endSeconds = max(current.endSeconds, ptsSeconds + sampleDurationSeconds)
-            activeWriter = current
-
-            let fraction = min(0.99, max(0, ptsSeconds / totalDuration))
-            if fraction - lastReportedProgress >= 0.02 {
-                lastReportedProgress = fraction
-                onProgress(fraction)
-            }
-        }
-
-        if isCancelled() {
-            reader.cancelReading()
-            activeWriter?.writer.cancelWriting()
-            throw CancellationError()
-        }
-
-        if reader.status == .failed {
-            let reason = reader.error?.localizedDescription ?? "lecture interrompue"
-            activeWriter?.writer.cancelWriting()
-            throw MacMeetingAudioPreparerError.readerFailed(reason)
-        }
-
-        if let remaining = activeWriter {
-            let closed = try finalize(remaining)
-            rawChunks.append(closed)
-            activeWriter = nil
-        }
-
-        guard !rawChunks.isEmpty else {
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        guard !audioTracks.isEmpty else {
             throw MacMeetingAudioPreparerError.noAudioTrack
         }
 
-        onProgress(1.0)
+        try Task.checkCancellation()
+        onProgress(0)
 
-        let totalChunks = rawChunks.count
-        return rawChunks.enumerated().map { index, raw in
-            MeetingAudioChunk(
-                data: raw.data,
-                audioFormat: "m4a",
-                offsetSeconds: raw.offsetSeconds,
-                durationSeconds: raw.durationSeconds,
-                chunkIndex: index,
-                totalChunks: totalChunks
-            )
+        let transcoder = MeetingChunkTranscoder(
+            queue: Self.transcodingQueue,
+            asset: asset,
+            audioTracks: audioTracks,
+            url: url,
+            totalDuration: totalDuration,
+            chunkDurationSeconds: safeChunkDuration,
+            onProgress: onProgress
+        )
+
+        // AVAssetReader/Writer run callback-driven on the dedicated serial queue:
+        // no blocked thread (no semaphore / sleep) while waiting for the encoder.
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                transcoder.start { result in
+                    continuation.resume(with: result)
+                }
+            }
+        } onCancel: {
+            transcoder.cancel()
         }
     }
 
-    private static func rebasingSampleBuffer(_ sampleBuffer: CMSampleBuffer, subtracting origin: CMTime) -> CMSampleBuffer? {
+    // MARK: - Sample buffer helpers
+
+    fileprivate static func rebasingSampleBuffer(_ sampleBuffer: CMSampleBuffer, subtracting origin: CMTime) -> CMSampleBuffer? {
         var timingCount: CMItemCount = 0
         let countStatus = CMSampleBufferGetSampleTimingInfoArray(
             sampleBuffer,
@@ -433,5 +195,331 @@ struct MacMeetingAudioPreparer: Sendable {
             return nil
         }
         return rebasedBuffer
+    }
+}
+
+// MARK: - Callback-driven AAC chunk transcoder
+
+/// Reads the source audio as 16 kHz mono PCM and re-encodes it into AAC `.m4a` chunks (32 kbps).
+/// All state is confined to the dedicated serial `queue`; the writers pull data through
+/// `requestMediaDataWhenReady(on:)` so no thread is ever parked waiting for the encoder.
+private final class MeetingChunkTranscoder: @unchecked Sendable {
+    private struct ActiveWriter: @unchecked Sendable {
+        let writer: AVAssetWriter
+        let input: AVAssetWriterInput
+        let fileURL: URL
+        let originPTS: CMTime
+        let startSeconds: Double
+        var endSeconds: Double
+    }
+
+    private struct RawEncodedChunk {
+        let data: Data
+        let offsetSeconds: Double
+        let durationSeconds: Double
+    }
+
+    private let queue: DispatchQueue
+    private let asset: AVURLAsset
+    private let audioTracks: [AVAssetTrack]
+    private let url: URL
+    private let totalDuration: Double
+    private let chunkDurationSeconds: Double
+    private let onProgress: @Sendable (Double) -> Void
+
+    private var completion: (@Sendable (Result<[MeetingAudioChunk], Error>) -> Void)?
+    private var reader: AVAssetReader?
+    private var readerOutput: AVAssetReaderAudioMixOutput?
+    private var activeWriter: ActiveWriter?
+    private var pendingSample: CMSampleBuffer?
+    private var rawChunks: [RawEncodedChunk] = []
+    private var tempURLs: [URL] = []
+    private var lastReportedProgress = 0.0
+    private var isFinished = false
+    private var isCancelRequested = false
+
+    init(
+        queue: DispatchQueue,
+        asset: AVURLAsset,
+        audioTracks: [AVAssetTrack],
+        url: URL,
+        totalDuration: Double,
+        chunkDurationSeconds: Double,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) {
+        self.queue = queue
+        self.asset = asset
+        self.audioTracks = audioTracks
+        self.url = url
+        self.totalDuration = totalDuration
+        self.chunkDurationSeconds = chunkDurationSeconds
+        self.onProgress = onProgress
+    }
+
+    func start(completion: @escaping @Sendable (Result<[MeetingAudioChunk], Error>) -> Void) {
+        queue.async {
+            self.completion = completion
+            if self.isCancelRequested {
+                self.fail(CancellationError())
+                return
+            }
+            do {
+                try self.setUp()
+            } catch {
+                self.fail(error)
+            }
+        }
+    }
+
+    func cancel() {
+        queue.async {
+            self.isCancelRequested = true
+            self.fail(CancellationError())
+        }
+    }
+
+    // MARK: Setup
+
+    private func setUp() throws {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw MacMeetingAudioPreparerError.fileNotFound
+        }
+
+        let reader: AVAssetReader
+        do {
+            reader = try AVAssetReader(asset: asset)
+        } catch {
+            throw MacMeetingAudioPreparerError.readerFailed(error.localizedDescription)
+        }
+
+        let pcmOutputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let output = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: pcmOutputSettings)
+        output.alwaysCopiesSampleData = false
+
+        guard reader.canAdd(output) else {
+            throw MacMeetingAudioPreparerError.readerFailed("Impossible d'ajouter la sortie audio PCM.")
+        }
+        reader.add(output)
+
+        guard reader.startReading() else {
+            let reason = reader.error?.localizedDescription ?? "démarrage impossible"
+            throw MacMeetingAudioPreparerError.readerFailed(reason)
+        }
+        self.reader = reader
+        self.readerOutput = output
+
+        guard let first = output.copyNextSampleBuffer() else {
+            if reader.status == .failed {
+                throw MacMeetingAudioPreparerError.readerFailed(reader.error?.localizedDescription ?? "lecture interrompue")
+            }
+            throw MacMeetingAudioPreparerError.noAudioTrack
+        }
+        pendingSample = first
+        let pts = CMSampleBufferGetPresentationTimeStamp(first)
+        try openWriter(originPTS: pts, startSeconds: Self.seconds(of: pts))
+        onProgress(0)
+    }
+
+    private func openWriter(originPTS: CMTime, startSeconds: Double) throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("talkflow-meeting-\(UUID().uuidString).m4a")
+        tempURLs.append(tempURL)
+
+        let writer: AVAssetWriter
+        do {
+            writer = try AVAssetWriter(outputURL: tempURL, fileType: .m4a)
+        } catch {
+            throw MacMeetingAudioPreparerError.writerFailed(error.localizedDescription)
+        }
+
+        let aacSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 32_000,
+        ]
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: aacSettings)
+        input.expectsMediaDataInRealTime = false
+
+        guard writer.canAdd(input) else {
+            throw MacMeetingAudioPreparerError.writerFailed("Configuration AAC non supportée.")
+        }
+        writer.add(input)
+
+        guard writer.startWriting() else {
+            let reason = writer.error?.localizedDescription ?? "écriture impossible"
+            throw MacMeetingAudioPreparerError.writerFailed(reason)
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        activeWriter = ActiveWriter(
+            writer: writer,
+            input: input,
+            fileURL: tempURL,
+            originPTS: originPTS,
+            startSeconds: startSeconds,
+            endSeconds: startSeconds
+        )
+        input.requestMediaDataWhenReady(on: queue) { [weak self] in
+            self?.drain()
+        }
+    }
+
+    // MARK: Pump
+
+    private func drain() {
+        guard !isFinished, let output = readerOutput, let reader else { return }
+        guard var current = activeWriter else { return }
+
+        while current.input.isReadyForMoreMediaData {
+            let sample: CMSampleBuffer
+            if let pending = pendingSample {
+                sample = pending
+                pendingSample = nil
+            } else if let next = output.copyNextSampleBuffer() {
+                sample = next
+            } else {
+                if reader.status == .failed {
+                    let reason = reader.error?.localizedDescription ?? "lecture interrompue"
+                    fail(MacMeetingAudioPreparerError.readerFailed(reason))
+                    return
+                }
+                activeWriter = current
+                finalizeActiveWriter(openNext: false)
+                return
+            }
+
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+            let ptsSeconds = Self.seconds(of: pts)
+            let sampleDuration = CMSampleBufferGetDuration(sample)
+            let sampleDurationSeconds = (sampleDuration.isValid && sampleDuration.isNumeric)
+                ? max(0, CMTimeGetSeconds(sampleDuration))
+                : 0
+
+            if (ptsSeconds - current.startSeconds) >= chunkDurationSeconds {
+                pendingSample = sample
+                activeWriter = current
+                finalizeActiveWriter(openNext: true)
+                return
+            }
+
+            let bufferToAppend = MacMeetingAudioPreparer.rebasingSampleBuffer(sample, subtracting: current.originPTS) ?? sample
+            if !current.input.append(bufferToAppend) {
+                let reason = current.writer.error?.localizedDescription ?? "échec append audio"
+                fail(MacMeetingAudioPreparerError.writerFailed(reason))
+                return
+            }
+
+            current.endSeconds = max(current.endSeconds, ptsSeconds + sampleDurationSeconds)
+            activeWriter = current
+
+            let fraction = min(0.99, max(0, ptsSeconds / totalDuration))
+            if fraction - lastReportedProgress >= 0.02 {
+                lastReportedProgress = fraction
+                onProgress(fraction)
+            }
+        }
+    }
+
+    private func finalizeActiveWriter(openNext: Bool) {
+        guard let active = activeWriter else { return }
+        activeWriter = nil
+        active.input.markAsFinished()
+        active.writer.finishWriting { [self] in
+            queue.async {
+                self.writerDidFinish(active, openNext: openNext)
+            }
+        }
+    }
+
+    private func writerDidFinish(_ active: ActiveWriter, openNext: Bool) {
+        guard !isFinished else {
+            try? FileManager.default.removeItem(at: active.fileURL)
+            return
+        }
+        guard active.writer.status == .completed else {
+            let reason = active.writer.error?.localizedDescription ?? "finalisation échouée"
+            fail(MacMeetingAudioPreparerError.writerFailed(reason))
+            return
+        }
+
+        do {
+            let data = try Data(contentsOf: active.fileURL)
+            try? FileManager.default.removeItem(at: active.fileURL)
+            rawChunks.append(
+                RawEncodedChunk(
+                    data: data,
+                    offsetSeconds: active.startSeconds,
+                    durationSeconds: max(0.1, active.endSeconds - active.startSeconds)
+                )
+            )
+
+            if openNext, let sample = pendingSample {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                try openWriter(originPTS: pts, startSeconds: Self.seconds(of: pts))
+            } else {
+                complete()
+            }
+        } catch {
+            fail(error)
+        }
+    }
+
+    // MARK: Completion
+
+    private func complete() {
+        guard !isFinished else { return }
+        guard !rawChunks.isEmpty else {
+            fail(MacMeetingAudioPreparerError.noAudioTrack)
+            return
+        }
+        isFinished = true
+        onProgress(1.0)
+
+        let totalChunks = rawChunks.count
+        let chunks = rawChunks.enumerated().map { index, raw in
+            MeetingAudioChunk(
+                data: raw.data,
+                audioFormat: "m4a",
+                offsetSeconds: raw.offsetSeconds,
+                durationSeconds: raw.durationSeconds,
+                chunkIndex: index,
+                totalChunks: totalChunks
+            )
+        }
+        let handler = completion
+        completion = nil
+        reader = nil
+        readerOutput = nil
+        handler?(.success(chunks))
+    }
+
+    private func fail(_ error: Error) {
+        guard !isFinished else { return }
+        isFinished = true
+        reader?.cancelReading()
+        activeWriter?.writer.cancelWriting()
+        activeWriter = nil
+        pendingSample = nil
+        reader = nil
+        readerOutput = nil
+        for tempURL in tempURLs {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+        let handler = completion
+        completion = nil
+        handler?(.failure(error))
+    }
+
+    private static func seconds(of time: CMTime) -> Double {
+        time.isValid && time.isNumeric ? max(0, CMTimeGetSeconds(time)) : 0
     }
 }

@@ -12,6 +12,7 @@ import TalkFlowCore
 /// and falls back to `NSEvent.addGlobalMonitorForEvents` if Accessibility permission isn't granted yet.
 @MainActor
 final class GlobalHotkeyMonitor {
+    var onArming: (() -> Void)?
     var onStartRecording: ((_ handsFree: Bool) -> Void)?
     var onPromoteToHandsFree: (() -> Void)?
     var onStopAndTranscribe: (() -> Void)?
@@ -301,6 +302,9 @@ final class GlobalHotkeyMonitor {
     private func updateHoldTimerIfNeeded() {
         if case .arming = stateMachine.state {
             guard holdTimer == nil else { return }
+            Task { @MainActor [weak self] in
+                self?.onArming?()
+            }
             let timer = Timer(timeInterval: stateMachine.holdThresholdSeconds, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }

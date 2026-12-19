@@ -4,6 +4,13 @@ import Observation
 import TalkFlowCore
 import UniformTypeIdentifiers
 
+/// Values derived from a record's segments, cached so list rows / transcript renders don't re-scan segments.
+struct MeetingDerivedStats: Sendable {
+    let speakers: [String]
+    let segmentCountBySpeaker: [String: Int]
+    let totalWordCount: Int
+}
+
 @MainActor
 @Observable
 final class MacMeetingViewModel {
@@ -55,12 +62,22 @@ final class MacMeetingViewModel {
     var errorMessage: String?
     var statusMessage: String?
 
-    private(set) var records: [MeetingRecord]
+    private(set) var records: [MeetingRecord] {
+        didSet {
+            derivedStatsCache.removeAll(keepingCapacity: true)
+        }
+    }
     var selectedRecordID: UUID?
     var includeTableOfContents: Bool = true
 
+    private(set) var isExporting: Bool = false
+
     private var activeTask: Task<Void, Never>?
+    private var reconcileTask: Task<Void, Never>?
     private var statusClearTask: Task<Void, Never>?
+    private var lastCloudSync: Date?
+    private static let syncTTL: TimeInterval = 45
+    @ObservationIgnored private var derivedStatsCache: [UUID: MeetingDerivedStats] = [:]
 
     init(
         dictationViewModel: MacDictationViewModel,
@@ -106,6 +123,10 @@ final class MacMeetingViewModel {
     func clearForLogout() {
         activeTask?.cancel()
         activeTask = nil
+        reconcileTask?.cancel()
+        reconcileTask = nil
+        lastCloudSync = nil
+        isExporting = false
         statusClearTask?.cancel()
         statusClearTask = nil
         isProcessing = false
@@ -224,12 +245,16 @@ final class MacMeetingViewModel {
         await loadServerCatalogIfNeeded()
     }
 
-    func syncWithServer() async {
-        await syncWithServer(allowConflictRefresh: true)
+    /// Syncs with the cloud. Tab changes are throttled by a 45 s TTL; pass `force` for explicit refreshes.
+    func syncWithServer(force: Bool = false) async {
+        await syncWithServer(allowConflictRefresh: true, force: force)
     }
 
-    private func syncWithServer(allowConflictRefresh: Bool) async {
+    private func syncWithServer(allowConflictRefresh: Bool, force: Bool = true) async {
         guard dictationViewModel.isServerLoggedIn, !isSyncingCloud else { return }
+        if !force, let lastCloudSync, Date().timeIntervalSince(lastCloudSync) < Self.syncTTL {
+            return
+        }
         let token = dictationViewModel.credential(for: .talkflowServer)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
@@ -272,6 +297,7 @@ final class MacMeetingViewModel {
             )
             records = merged
             recordStore.save(merged)
+            lastCloudSync = Date()
             if let selectedRecordID, !merged.contains(where: { $0.id == selectedRecordID }) {
                 self.selectedRecordID = nil
             }
@@ -454,7 +480,7 @@ final class MacMeetingViewModel {
                 self.activeTask = nil
                 self.showStatus("Réunion transcrite et enregistrée")
                 self.pushMeetingInBackground(record)
-            } catch is CancellationError {
+            } catch where Self.isCancellation(error) {
                 self.isProcessing = false
                 self.progress = nil
                 self.preparationProgress = 0
@@ -470,62 +496,104 @@ final class MacMeetingViewModel {
         }
     }
 
-    @discardableResult
-    func reconcileSpeakers(
+    /// Starts the speaker reconciliation in a stored, cancellable task and returns immediately
+    /// (the UI stays usable; progress is shown in the non-blocking banner).
+    func startReconcileSpeakers(
         for record: MeetingRecord,
         participants: [MeetingParticipant],
         meetingContext: String,
         regenerateSummary: Bool
-    ) async -> Bool {
-        guard !isProcessing && !isReconciling else { return false }
+    ) {
+        guard !isProcessing && !isReconciling else { return }
 
         errorMessage = nil
         statusMessage = nil
 
-        guard let config = resolveExecutionConfiguration() else { return false }
+        guard let config = resolveExecutionConfiguration() else { return }
 
         isReconciling = true
         progress = .reconcilingSpeakers
 
-        do {
-            let updated = try await meetingService.reconcileAndResummarize(
-                record: record,
-                participants: participants,
-                meetingContext: meetingContext,
-                provider: config.provider,
-                model: config.model,
-                apiKeyOrToken: config.credential,
-                serverBaseURL: config.baseURL,
-                regenerateSummary: regenerateSummary
-            ) { [weak self] step in
-                Task { @MainActor [weak self] in
-                    self?.progress = step
+        reconcileTask?.cancel()
+        reconcileTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let updated = try await self.meetingService.reconcileAndResummarize(
+                    record: record,
+                    participants: participants,
+                    meetingContext: meetingContext,
+                    provider: config.provider,
+                    model: config.model,
+                    apiKeyOrToken: config.credential,
+                    serverBaseURL: config.baseURL,
+                    regenerateSummary: regenerateSummary
+                ) { [weak self] step in
+                    Task { @MainActor [weak self] in
+                        guard self?.isReconciling == true else { return }
+                        self?.progress = step
+                    }
                 }
-            }
 
-            try Task.checkCancellation()
-            records = recordStore.upsert(updated)
-            selectedRecordID = updated.id
-            isReconciling = false
-            progress = .completed
-            showStatus(
-                regenerateSummary
-                    ? "Intervenants recoupés et résumé mis à jour"
-                    : "Intervenants recoupés"
-            )
-            pushMeetingInBackground(updated)
-            return true
-        } catch is CancellationError {
-            isReconciling = false
-            progress = nil
-            return false
-        } catch {
-            dictationViewModel.handleAuxiliaryServerError(error)
-            isReconciling = false
-            progress = nil
-            errorMessage = error.localizedDescription
-            return false
+                try Task.checkCancellation()
+                self.records = self.recordStore.upsert(updated)
+                self.selectedRecordID = updated.id
+                self.isReconciling = false
+                self.progress = .completed
+                self.reconcileTask = nil
+                self.showStatus(
+                    regenerateSummary
+                        ? "Intervenants recoupés et résumé mis à jour"
+                        : "Intervenants recoupés"
+                )
+                self.pushMeetingInBackground(updated)
+            } catch where Self.isCancellation(error) {
+                self.isReconciling = false
+                self.progress = nil
+                self.reconcileTask = nil
+                self.showStatus("Recoupement annulé")
+            } catch {
+                self.dictationViewModel.handleAuxiliaryServerError(error)
+                self.isReconciling = false
+                self.progress = nil
+                self.reconcileTask = nil
+                self.errorMessage = error.localizedDescription
+            }
         }
+    }
+
+    func cancelReconciliation() {
+        guard isReconciling else { return }
+        reconcileTask?.cancel()
+        reconcileTask = nil
+        isReconciling = false
+        progress = nil
+        showStatus("Recoupement annulé")
+    }
+
+    nonisolated private static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    // MARK: - Cached derived values
+
+    func derivedStats(for record: MeetingRecord) -> MeetingDerivedStats {
+        if let cached = derivedStatsCache[record.id] {
+            return cached
+        }
+        var seen: Set<String> = []
+        var speakers: [String] = []
+        var counts: [String: Int] = [:]
+        var words = 0
+        for segment in record.segments {
+            if seen.insert(segment.speaker).inserted {
+                speakers.append(segment.speaker)
+            }
+            counts[segment.speaker, default: 0] += 1
+            words += segment.text.split(whereSeparator: \.isWhitespace).count
+        }
+        let stats = MeetingDerivedStats(speakers: speakers, segmentCountBySpeaker: counts, totalWordCount: words)
+        derivedStatsCache[record.id] = stats
+        return stats
     }
 
     func cancelTranscription() {
@@ -627,18 +695,38 @@ final class MacMeetingViewModel {
             .replacingOccurrences(of: ":", with: "-")
         panel.nameFieldStringValue = "\(sanitizedFileName).\(format.fileExtension)"
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let includeTOC = includeTableOfContents
+        // Non-blocking: sheet on the Hub window, then DOCX/PDF generation off the MainActor.
+        let handler: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak panel] response in
+            guard response == .OK, let url = panel?.url, let self else { return }
+            self.isExporting = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        let data = try MacMeetingExporter.export(
+                            record: record,
+                            format: format,
+                            includeTableOfContents: includeTOC
+                        )
+                        try data.write(to: url, options: .atomic)
+                    }.value
+                    self.showStatus("Export \(format.displayName) enregistré")
+                } catch {
+                    self.errorMessage = error.localizedDescription
+                }
+                self.isExporting = false
+            }
+        }
 
-        do {
-            let data = try MacMeetingExporter.export(
-                record: record,
-                format: format,
-                includeTableOfContents: includeTableOfContents
-            )
-            try data.write(to: url, options: .atomic)
-            showStatus("Export \(format.displayName) enregistré")
-        } catch {
-            errorMessage = error.localizedDescription
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow, !(window is NSPanel) {
+            panel.beginSheetModal(for: window) { response in
+                Task { @MainActor in handler(response) }
+            }
+        } else {
+            panel.begin { response in
+                Task { @MainActor in handler(response) }
+            }
         }
     }
 
