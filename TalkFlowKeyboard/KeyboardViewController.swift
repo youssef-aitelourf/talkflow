@@ -256,9 +256,6 @@ final class KeyboardViewController: UIInputViewController {
         .medium: UIImpactFeedbackGenerator(style: .medium),
         .heavy: UIImpactFeedbackGenerator(style: .heavy),
     ]
-    private var impactGenerator: UIImpactFeedbackGenerator {
-        impactGenerators[KeyboardHapticFeedback(sliderValue: hapticsIntensity).weight]!
-    }
     private let selectionGenerator = UISelectionFeedbackGenerator()
     private var lastTrackpadHapticTime: CFTimeInterval = 0
 
@@ -364,6 +361,7 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.onCycleOneHandedMode = { [weak self] in self?.cycleOneHandedMode() }
         topBarView.onTogglePrivateMode = { [weak self] in self?.togglePrivateMode() }
         topBarView.onToggleLayout = { [weak self] in self?.toggleLayoutMode() }
+        topBarView.onKeyDownFeedback = { [weak self] in self?.triggerKeyHaptic(strong: false) }
         contentContainerView.addSubview(topBarView)
 
         // 2. Pure UIKit 120 Hz Edge-to-Edge Multi-Touch Voronoi Grid (zero dead zones in outer margins or gaps!)
@@ -451,7 +449,9 @@ final class KeyboardViewController: UIInputViewController {
         textCheckerBacking.refreshAvailableLanguages()
         syncUnlearnedWordsFromHostApp()
         loadSupplementaryLexiconIfNeeded()
-        impactGenerator.prepare()
+        for generator in impactGenerators.values {
+            generator.prepare()
+        }
 
         // Restore live dictation / in-flight transcribing state seamlessly after screen rotation!
         dictationMode = dictationSession.dictationMode
@@ -767,7 +767,8 @@ final class KeyboardViewController: UIInputViewController {
         let pad = NativeNumberPadView()
         pad.translatesAutoresizingMaskIntoConstraints = false
         pad.timings = timings
-        pad.onDigitTap = { [weak self] digit in self?.handleLiteralStringInsert(digit) }
+        pad.onKeyDownFeedback = { [weak self] in self?.triggerKeyHaptic(strong: false) }
+        pad.onDigitTap = { [weak self] digit in self?.handleLiteralStringInsert(digit, playsHaptic: false) }
         pad.onBackspaceTap = { [weak self] in self?.handleBackspace() }
         pad.onBackspaceHoldStart = { [weak self] in self?.startBackspaceRepeat() }
         pad.onBackspaceHoldEnd = { [weak self] in self?.stopBackspaceRepeat() }
@@ -791,7 +792,8 @@ final class KeyboardViewController: UIInputViewController {
         pad.onMicTap = { [weak self] in self?.startInPlaceDictation() }
         pad.onStopDictation = { [weak self] in self?.stopInPlaceDictation() }
         pad.onToggleTypingMode = { [weak self] in self?.toggleTypingMode() }
-        pad.onSpaceTap = { [weak self] in self?.handleSpaceTap() }
+        pad.onKeyDownFeedback = { [weak self] in self?.triggerKeyHaptic(strong: false) }
+        pad.onSpaceTap = { [weak self] in self?.handleSpaceTap(playsHaptic: false) }
         pad.onBackspaceTap = { [weak self] in self?.handleBackspace() }
         pad.onReturnTap = { [weak self] in self?.handleReturnTap() }
         pad.onNextKeyboard = { [weak self] in self?.advanceToNextInputMode() }
@@ -2278,7 +2280,6 @@ final class KeyboardViewController: UIInputViewController {
         refreshReturnKeyEnabledStateOnly()
         syncAutoCapitalization(allowDeactivate: true, respectManualOverride: false)
         scheduleSuggestionUpdate(delayMs: 30)
-        triggerKeyHaptic(strong: false)
     }
 
     // MARK: - Zero-Latency 120 Hz Typing Hot Path
@@ -2398,7 +2399,6 @@ final class KeyboardViewController: UIInputViewController {
         recordExpectedLocalEdit(contextBefore: contextBefore, deletedCount: 1, inserted: accent)
         textDocumentProxy.deleteBackward()
         textDocumentProxy.insertText(accent)
-        triggerKeyHaptic(strong: false)
         if shift == .once && !gridView.isShiftKeyHeld && fieldTraits.autocapitalization != .allCharacters {
             shift = .off
             gridView.setShift(.off)
@@ -2424,7 +2424,6 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         gridView.setShift(shift)
-        triggerKeyHaptic(strong: true)
     }
 
     private func handleShiftChordEnd() {
@@ -2560,7 +2559,6 @@ final class KeyboardViewController: UIInputViewController {
             let revertedContext = String(before.dropLast(min(before.count, deleteCount))) + pendingRevert.original
             syncAutoCapitalization(allowDeactivate: true, contextOverride: revertedContext, respectManualOverride: false)
             scheduleSuggestionUpdate(delayMs: 40)
-            triggerKeyHaptic(strong: true)
             return
         }
 
@@ -2588,7 +2586,6 @@ final class KeyboardViewController: UIInputViewController {
         let postDeleteContext = before.map { String($0.dropLast(min($0.count, deleteCount))) }
         syncAutoCapitalization(allowDeactivate: true, contextOverride: postDeleteContext, respectManualOverride: false)
         scheduleSuggestionUpdate(delayMs: 75)
-        triggerKeyHaptic(strong: true)
     }
 
     private func startBackspaceRepeat() {
@@ -2659,7 +2656,6 @@ final class KeyboardViewController: UIInputViewController {
         refreshReturnKeyEnabledStateOnly()
         syncAutoCapitalization(allowDeactivate: true, contextOverride: (before ?? "") + "\n", respectManualOverride: false)
         scheduleSuggestionUpdate(delayMs: 30)
-        triggerKeyHaptic(strong: true)
     }
 
     private func syncAutoCapitalization(
@@ -2748,7 +2744,7 @@ final class KeyboardViewController: UIInputViewController {
         let feedback = KeyboardHapticFeedback(sliderValue: hapticsIntensity, strong: strong)
         guard let generator = impactGenerators[feedback.weight] else { return }
         generator.impactOccurred(intensity: feedback.intensity)
-        Task { @MainActor in
+        for generator in impactGenerators.values {
             generator.prepare()
         }
     }

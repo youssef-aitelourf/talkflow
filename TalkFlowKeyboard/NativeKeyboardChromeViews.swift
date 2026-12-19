@@ -30,6 +30,8 @@ final class NativeKeyboardTopBarView: UIView {
     var onCycleOneHandedMode: (() -> Void)?
     var onTogglePrivateMode: (() -> Void)?
     var onToggleLayout: (() -> Void)?
+    /// Fired on touch-down of suggestion / accent replacement buttons so the haptic lands with the finger.
+    var onKeyDownFeedback: (() -> Void)?
 
     // Idle bar container
     private let idleStack = UIStackView()
@@ -599,6 +601,7 @@ final class NativeKeyboardTopBarView: UIView {
             btn.titleLabel?.minimumScaleFactor = 0.75
             btn.translatesAutoresizingMaskIntoConstraints = false
             btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            btn.addTarget(self, action: #selector(handleSuggestionTouchDown(_:)), for: .touchDown)
             btn.addTarget(self, action: #selector(handleSuggestionButtonTap(_:)), for: .touchUpInside)
             suggestionsStack.addArrangedSubview(btn)
         }
@@ -691,6 +694,7 @@ final class NativeKeyboardTopBarView: UIView {
             btn.layer.cornerCurve = .continuous
             btn.translatesAutoresizingMaskIntoConstraints = false
             btn.heightAnchor.constraint(equalToConstant: 38).isActive = true
+            btn.addTarget(self, action: #selector(handleAccentTouchDown(_:)), for: .touchDown)
             btn.addTarget(self, action: #selector(handleAccentButtonTap(_:)), for: .touchUpInside)
             accentStack.addArrangedSubview(btn)
             accentButtons.append(btn)
@@ -951,6 +955,12 @@ final class NativeKeyboardTopBarView: UIView {
         onRetryPendingAudio?()
     }
 
+    @objc private func handleSuggestionTouchDown(_ sender: UIButton) {
+        guard !currentSuggestionsConsumed,
+              sender.tag >= 0 && sender.tag < currentSuggestions.count else { return }
+        onKeyDownFeedback?()
+    }
+
     @objc private func handleSuggestionButtonTap(_ sender: UIButton) {
         guard !currentSuggestionsConsumed,
               sender.tag >= 0 && sender.tag < currentSuggestions.count else { return }
@@ -959,6 +969,11 @@ final class NativeKeyboardTopBarView: UIView {
             self?.currentSuggestionsConsumed = false
         }
         onSuggestionTap?(currentSuggestions[sender.tag])
+    }
+
+    @objc private func handleAccentTouchDown(_ sender: UIButton) {
+        guard sender.tag >= 0 && sender.tag < currentAccents.count else { return }
+        onKeyDownFeedback?()
     }
 
     @objc private func handleAccentButtonTap(_ sender: UIButton) {
@@ -972,6 +987,7 @@ final class NativeVoicePadView: UIView {
     var onMicTap: (() -> Void)?
     var onStopDictation: (() -> Void)?
     var onToggleTypingMode: (() -> Void)?
+    var onKeyDownFeedback: (() -> Void)?
     var onSpaceTap: (() -> Void)?
     var onBackspaceTap: (() -> Void)?
     var onReturnTap: (() -> Void)?
@@ -1043,6 +1059,9 @@ final class NativeVoicePadView: UIView {
         spaceButton.addTarget(self, action: #selector(handleSpaceTap), for: .touchUpInside)
         backspaceButton.addTarget(self, action: #selector(handleBackspaceTap), for: .touchUpInside)
         returnButton.addTarget(self, action: #selector(handleReturnTap), for: .touchUpInside)
+        for btn in [spaceButton, backspaceButton, returnButton] {
+            btn.addTarget(self, action: #selector(handleBottomKeyDown), for: .touchDown)
+        }
 
         for btn in [abcButton, globeButton, spaceButton, backspaceButton, returnButton] {
             btn.layer.cornerRadius = 8.5
@@ -1170,6 +1189,7 @@ final class NativeVoicePadView: UIView {
 
     @objc private func handleABCTap() { onToggleTypingMode?() }
     @objc private func handleGlobeTap() { onNextKeyboard?() }
+    @objc private func handleBottomKeyDown() { onKeyDownFeedback?() }
     @objc private func handleSpaceTap() { onSpaceTap?() }
     @objc private func handleBackspaceTap() { onBackspaceTap?() }
     @objc private func handleReturnTap() { onReturnTap?() }

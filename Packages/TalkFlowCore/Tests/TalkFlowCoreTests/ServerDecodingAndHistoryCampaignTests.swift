@@ -97,9 +97,8 @@ struct ServerDecodingCampaignTests {
         #expect(ServerStatsDailyPoint(date: "2026-12-14T10:00:00Z", dictations: 0, words: 0, audioSeconds: 0).day(in: paris) == nil)
     }
 
-    // KNOWN BUG (mineur) — `day(in:)` splits on "-" with compactMap(Int), so garbage suffixes are
-    // silently ignored and out-of-range calendar components are normalized by Calendar instead of rejected.
-    @Test("KNOWN BUG (mineur): ServerStatsDailyPoint.day(in:) rejects malformed or out-of-range dates")
+    // `day(in:)` rejects garbage suffixes and out-of-range calendar components.
+    @Test("ServerStatsDailyPoint.day(in:) rejects malformed or out-of-range dates")
     func dailyPointKnownBugMalformedDatesAccepted() {
         let paris = TimeZone(identifier: "Europe/Paris")!
         let withSuffix = ServerStatsDailyPoint(date: "2026-12-14-extra", dictations: 0, words: 0, audioSeconds: 0)
@@ -108,8 +107,8 @@ struct ServerDecodingCampaignTests {
         #expect(outOfRange.day(in: paris) == nil, "Expected nil for '2026-13-45'")
     }
 
-    // KNOWN BUG (mineur) — `tokens(999_950)` formats the rounded thousands as "1000 k" instead of "1 M".
-    @Test("KNOWN BUG (mineur): StatsFormatting.tokens promotes rounded 1000 k to 1 M")
+    // `tokens(999_950)` promotes rounded 1000 k to 1 M.
+    @Test("StatsFormatting.tokens promotes rounded 1000 k to 1 M")
     func statsFormattingKnownBugTokensBoundary() {
         #expect(StatsFormatting.tokens(999_950) == "1 M")
     }

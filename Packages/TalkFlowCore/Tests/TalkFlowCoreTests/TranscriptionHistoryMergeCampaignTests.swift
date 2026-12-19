@@ -204,9 +204,8 @@ struct TranscriptionHistoryMergeCampaignTests {
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(fourth.fileName).path))
     }
 
-    // KNOWN BUG (moyen) — PendingAudioStore has no serialization/locking: concurrent save() calls each
-    // read the index, insert their own record and atomically overwrite the file, silently losing recordings.
-    @Test("KNOWN BUG (moyen): PendingAudioStore concurrent saves keep every pending recording")
+    // PendingAudioStore serializes index load+write so concurrent save() calls never lose recordings.
+    @Test("PendingAudioStore concurrent saves keep every pending recording")
     func pendingAudioStoreKnownBugConcurrentSaves() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("talkflow.campaign.pending.concurrent.\(UUID().uuidString)", isDirectory: true)

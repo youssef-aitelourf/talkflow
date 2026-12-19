@@ -155,9 +155,8 @@ struct KeyboardDictionaryCampaignTests {
         )
     }
 
-    // KNOWN BUG (moyen) — Common English software-engineering words missing from bundled `.tfd`
-    // dictionaries are auto-corrected in French/Franglais sentences (dictionary-only mode).
-    @Test("KNOWN BUG (moyen): modern Franglais tech words (refactor, debounce) are not rewritten")
+    // Common English software-engineering words used in Franglais sentences are protected from rewriting.
+    @Test("modern Franglais tech words (refactor, debounce) are not rewritten")
     func knownBugTechWordsRewritten() {
         let engine = BilingualCorrectionEngine()
         let failures = collectAutoCorrections(

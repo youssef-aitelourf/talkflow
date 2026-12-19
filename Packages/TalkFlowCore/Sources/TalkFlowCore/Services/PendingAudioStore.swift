@@ -39,6 +39,7 @@ public final class PendingAudioStore {
     private let indexURL: URL
     private let maxEntries: Int
     private let fileManager: FileManager
+    private let lock = NSRecursiveLock()
 
     public init(
         directoryURL: URL? = nil,
@@ -82,6 +83,12 @@ public final class PendingAudioStore {
     }
 
     public func load() -> [PendingAudioRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadUnlocked()
+    }
+
+    private func loadUnlocked() -> [PendingAudioRecord] {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? JSONDecoder().decode([PendingAudioRecord].self, from: data)
         else {
@@ -103,6 +110,8 @@ public final class PendingAudioStore {
         sourceWasKeyboard: Bool = false
     ) -> PendingAudioRecord? {
         guard !audioData.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
         try? fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
 
         let id = UUID()
@@ -127,7 +136,7 @@ public final class PendingAudioStore {
             sourceWasKeyboard: sourceWasKeyboard
         )
 
-        var records = load()
+        var records = loadUnlocked()
         records.insert(record, at: 0)
         while records.count > maxEntries {
             let evicted = records.removeLast()
@@ -138,13 +147,17 @@ public final class PendingAudioStore {
     }
 
     public func readAudioData(for id: UUID) -> Data? {
-        guard let record = load().first(where: { $0.id == id }) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let record = loadUnlocked().first(where: { $0.id == id }) else { return nil }
         return try? Data(contentsOf: audioURL(for: record))
     }
 
     @discardableResult
     public func updateError(id: UUID, message: String) -> [PendingAudioRecord] {
-        var records = load()
+        lock.lock()
+        defer { lock.unlock() }
+        var records = loadUnlocked()
         if let idx = records.firstIndex(where: { $0.id == id }) {
             records[idx].lastError = message
             writeIndex(records)
@@ -154,7 +167,9 @@ public final class PendingAudioStore {
 
     @discardableResult
     public func delete(id: UUID) -> [PendingAudioRecord] {
-        var records = load()
+        lock.lock()
+        defer { lock.unlock() }
+        var records = loadUnlocked()
         if let idx = records.firstIndex(where: { $0.id == id }) {
             let removed = records.remove(at: idx)
             try? fileManager.removeItem(at: audioURL(for: removed))
@@ -165,7 +180,9 @@ public final class PendingAudioStore {
 
     @discardableResult
     public func purgeExpired(maxAgeSeconds: TimeInterval = 86_400, now: Date = Date()) -> [PendingAudioRecord] {
-        let records = load()
+        lock.lock()
+        defer { lock.unlock() }
+        let records = loadUnlocked()
         let kept = records.filter { now.timeIntervalSince($0.createdAt) <= maxAgeSeconds }
         if kept.count != records.count {
             let keptIDs = Set(kept.map(\.id))
@@ -178,7 +195,9 @@ public final class PendingAudioStore {
     }
 
     public func clear() {
-        let records = load()
+        lock.lock()
+        defer { lock.unlock() }
+        let records = loadUnlocked()
         for record in records {
             try? fileManager.removeItem(at: audioURL(for: record))
         }
