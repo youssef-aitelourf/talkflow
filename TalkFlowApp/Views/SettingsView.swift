@@ -225,6 +225,7 @@ struct SettingsView: View {
                 Text("1. Ouvre Réglages iOS → Général → Clavier → Claviers → Ajouter un clavier → TalkFlow.")
                 Text("2. Appuie sur TalkFlow puis active « Autoriser l'accès complet » (indispensable pour lancer la dictée et insérer le texte).")
                 Text("3. Bonus iPhone 17 Pro : dans Réglages → Bouton Action → Raccourci, choisis « Dicter avec TalkFlow ».")
+                Text("Option : ajoute aussi « TalkFlow Voix », un clavier avec uniquement le bouton d’enregistrement (appaire-le aussi avec le champ ci-dessus si besoin).")
             }
             .font(.footnote)
             .foregroundStyle(.secondary)

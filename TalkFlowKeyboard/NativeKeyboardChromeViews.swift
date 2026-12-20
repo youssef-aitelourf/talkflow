@@ -32,6 +32,7 @@ final class NativeKeyboardTopBarView: UIView {
     var onToggleLayout: (() -> Void)?
     /// Fired on touch-down of suggestion / accent replacement buttons so the haptic lands with the finger.
     var onKeyDownFeedback: (() -> Void)?
+    var allowsTypingToggle: Bool = true
 
     // Idle bar container
     private let idleStack = UIStackView()
@@ -93,6 +94,10 @@ final class NativeKeyboardTopBarView: UIView {
     private var currentMode: KeyboardDictationMode = .idle
     private var currentStyle: DictationStyle = .natural
     private var isStyleMenuOpen = false
+
+    private var showsToneStyleBadge: Bool {
+        currentShowLetterKeys || !allowsTypingToggle
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -445,7 +450,7 @@ final class NativeKeyboardTopBarView: UIView {
 
     private func updateModeToggleButtonAppearance() {
         let iconName: String
-        if !currentShowLetterKeys {
+        if !showsToneStyleBadge {
             iconName = "keyboard"
         } else if currentPrivateMode {
             iconName = "eye.slash.fill"
@@ -454,14 +459,14 @@ final class NativeKeyboardTopBarView: UIView {
         }
         let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
         modeToggleButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
-        modeToggleButton.tintColor = (currentPrivateMode && currentShowLetterKeys) ? .systemIndigo : .secondaryLabel
-        modeToggleButton.accessibilityLabel = !currentShowLetterKeys
+        modeToggleButton.tintColor = (currentPrivateMode && showsToneStyleBadge) ? .systemIndigo : .secondaryLabel
+        modeToggleButton.accessibilityLabel = !showsToneStyleBadge
             ? "Afficher le clavier"
             : (currentPrivateMode
                 ? "Mode privé actif (apprentissage en pause)"
                 : "Ton et mode clavier, ton actif : \(currentStyle.displayName)")
         toneBadgeLabel.text = String(currentStyle.displayName.prefix(1)).uppercased()
-        toneBadgeLabel.isHidden = !currentShowLetterKeys
+        toneBadgeLabel.isHidden = !showsToneStyleBadge
     }
 
     func setStatusMessage(_ message: String?) {
@@ -737,25 +742,27 @@ final class NativeKeyboardTopBarView: UIView {
         let fg: UIColor = isDark ? .white : .black
 
         // Voice-only / typing toggle comes first, before the tones
-        let padBtn = UIButton(type: .system)
-        padBtn.setImage(
-            UIImage(
-                systemName: currentShowLetterKeys ? "waveform" : "keyboard",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-            ),
-            for: .normal
-        )
-        padBtn.tintColor = fg
-        padBtn.backgroundColor = bg
-        padBtn.layer.cornerRadius = 17
-        padBtn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            padBtn.widthAnchor.constraint(equalToConstant: 34),
-            padBtn.heightAnchor.constraint(equalToConstant: 34),
-        ])
-        padBtn.accessibilityLabel = currentShowLetterKeys ? "Mode dictée seule" : "Afficher les touches"
-        padBtn.addTarget(self, action: #selector(handlePadToggleFromMenu), for: .touchUpInside)
-        styleMenuStack.addArrangedSubview(padBtn)
+        if allowsTypingToggle {
+            let padBtn = UIButton(type: .system)
+            padBtn.setImage(
+                UIImage(
+                    systemName: currentShowLetterKeys ? "waveform" : "keyboard",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+                ),
+                for: .normal
+            )
+            padBtn.tintColor = fg
+            padBtn.backgroundColor = bg
+            padBtn.layer.cornerRadius = 17
+            padBtn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                padBtn.widthAnchor.constraint(equalToConstant: 34),
+                padBtn.heightAnchor.constraint(equalToConstant: 34),
+            ])
+            padBtn.accessibilityLabel = currentShowLetterKeys ? "Mode dictée seule" : "Afficher les touches"
+            padBtn.addTarget(self, action: #selector(handlePadToggleFromMenu), for: .touchUpInside)
+            styleMenuStack.addArrangedSubview(padBtn)
+        }
 
         let styles = DictationStyle.allCases
         for (idx, style) in styles.enumerated() {
@@ -861,7 +868,7 @@ final class NativeKeyboardTopBarView: UIView {
         let keyCapBg = isDark ? UIColor(white: 1.0, alpha: 0.175) : UIColor(white: 1.0, alpha: 0.96)
         let fg: UIColor = isDark ? .white : .black
 
-        modeToggleButton.tintColor = (currentPrivateMode && currentShowLetterKeys) ? .systemIndigo : .secondaryLabel
+        modeToggleButton.tintColor = (currentPrivateMode && showsToneStyleBadge) ? .systemIndigo : .secondaryLabel
         micButton.backgroundColor = isDark ? .white : .black
         micButton.tintColor = isDark ? .black : .white
         micButton.setImage(
@@ -889,7 +896,7 @@ final class NativeKeyboardTopBarView: UIView {
     // MARK: - Actions
 
     @objc private func handleToggleTap() {
-        if !currentShowLetterKeys {
+        if allowsTypingToggle && !currentShowLetterKeys {
             // In Voice-Only mode, tapping the top-left keyboard icon immediately brings back the keys
             onToggleTypingMode?()
             return
@@ -992,6 +999,9 @@ final class NativeVoicePadView: UIView {
     var onBackspaceTap: (() -> Void)?
     var onReturnTap: (() -> Void)?
     var onNextKeyboard: (() -> Void)?
+    var allowsTypingToggle: Bool = true {
+        didSet { abcButton.isHidden = !allowsTypingToggle }
+    }
 
     private let bigActionButton = UIButton(type: .system)
     private let liveWaveform = NativeWaveformBarsView(barCount: 11, barWidth: 4.5, barSpacing: 5.0, maxHeight: 54.0)

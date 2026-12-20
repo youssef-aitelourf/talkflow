@@ -340,7 +340,8 @@ final class DictationViewModel {
     private func restartFlowServer(authToken: String) {
         flowServer?.stop()
         let handler = FlowSessionBridgeHandler(viewModel: self)
-        let server = FlowSessionServer(authToken: authToken, handler: handler)
+        let additionalTokens = sharedBridge.readPairedBridgeTokens().filter { $0 != authToken }
+        let server = FlowSessionServer(authToken: authToken, additionalAuthTokens: additionalTokens, handler: handler)
         try? server.start()
         flowServer = server
         if settings.backgroundSessionDuration.keepsSessionWarm && audioRecorder.isEngineWarm {

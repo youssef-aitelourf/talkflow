@@ -128,6 +128,8 @@ public final class SharedTranscriptionBridge {
     private static let bridgeAuthTokenFileName = "flow_bridge.tok"
 
     private static let pairedBridgeTokenAccount = "paired_bridge_token"
+    private static let pairedBridgeTokensAccount = "paired_bridge_tokens"
+    private static let maxPairedBridgeTokens = 4
     public static let pairKeychainService = "com.youssef.talkflow.bridge.pair"
 
     public let appGroupID: String?
@@ -443,8 +445,17 @@ public final class SharedTranscriptionBridge {
     public func savePairedBridgeToken(_ token: String) -> Bool {
         let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard Self.isValidBridgeToken(normalized) else { return false }
+        let previousSingleToken = readPairedBridgeToken()
+        var tokens = storedPairedBridgeTokens()
+        if tokens.isEmpty, let previousSingleToken, previousSingleToken != normalized {
+            tokens.append(previousSingleToken)
+        }
+        tokens.removeAll { $0 == normalized }
+        tokens.insert(normalized, at: 0)
+        let ordered = Array(tokens.prefix(Self.maxPairedBridgeTokens))
         do {
             try pairSecretStore?.saveSecret(normalized, for: Self.pairedBridgeTokenAccount)
+            try pairSecretStore?.saveSecret(ordered.joined(separator: ","), for: Self.pairedBridgeTokensAccount)
             return true
         } catch {
             return false
@@ -459,8 +470,33 @@ public final class SharedTranscriptionBridge {
         return Self.isValidBridgeToken(normalized) ? normalized : nil
     }
 
+    public func readPairedBridgeTokens() -> [String] {
+        let stored = storedPairedBridgeTokens()
+        if !stored.isEmpty {
+            return stored
+        }
+        if let single = readPairedBridgeToken() {
+            return [single]
+        }
+        return []
+    }
+
+    private func storedPairedBridgeTokens() -> [String] {
+        guard let raw = try? pairSecretStore?.readSecret(for: Self.pairedBridgeTokensAccount) else {
+            return []
+        }
+        var result: [String] = []
+        for part in raw.split(separator: ",") {
+            let normalized = String(part).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard Self.isValidBridgeToken(normalized), !result.contains(normalized) else { continue }
+            result.append(normalized)
+        }
+        return Array(result.prefix(Self.maxPairedBridgeTokens))
+    }
+
     public func clearPairedBridgeToken() {
         try? pairSecretStore?.deleteSecret(for: Self.pairedBridgeTokenAccount)
+        try? pairSecretStore?.deleteSecret(for: Self.pairedBridgeTokensAccount)
     }
 
     /// Per-install random 256-bit secret shared strictly between TalkFlowApp and TalkFlowKeyboard

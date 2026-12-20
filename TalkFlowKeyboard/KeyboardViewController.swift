@@ -269,6 +269,11 @@ final class KeyboardViewController: UIInputViewController {
     private var isHostProbeInFlight = false
     private static let maxKeyboardRecordingSeconds = 240 // 4 min (~7.6 MB PCM, safely under 10 MB inline API cap)
     private static let pendingAudioMaxAgeSeconds: TimeInterval = 86_400 // 24 h
+    #if TALKFLOW_VOICE_ONLY
+    private static let isVoiceOnlyKeyboard: Bool = true
+    #else
+    private static let isVoiceOnlyKeyboard: Bool = false
+    #endif
 
     // Native iPhone UILexicon (Contacts + Text Replacements) + TalkFlow personal dictionary + learned words
     private var lexiconReplacements: [String: String] = [:]
@@ -349,6 +354,7 @@ final class KeyboardViewController: UIInputViewController {
 
         // 1. Pure UIKit 44 pt Top Bar
         topBarView.translatesAutoresizingMaskIntoConstraints = false
+        topBarView.allowsTypingToggle = !Self.isVoiceOnlyKeyboard
         topBarView.onToggleTypingMode = { [weak self] in self?.toggleTypingMode() }
         topBarView.onSelectStyle = { [weak self] style in self?.selectStyleFromKeyboard(style) }
         topBarView.onMicTap = { [weak self] in self?.startInPlaceDictation() }
@@ -790,6 +796,7 @@ final class KeyboardViewController: UIInputViewController {
         if let existing = voicePadView { return existing }
         let pad = NativeVoicePadView()
         pad.translatesAutoresizingMaskIntoConstraints = false
+        pad.allowsTypingToggle = !Self.isVoiceOnlyKeyboard
         pad.onMicTap = { [weak self] in self?.startInPlaceDictation() }
         pad.onStopDictation = { [weak self] in self?.stopInPlaceDictation() }
         pad.onToggleTypingMode = { [weak self] in self?.toggleTypingMode() }
@@ -972,7 +979,9 @@ final class KeyboardViewController: UIInputViewController {
         reloadHapticsPreferencesIfChanged()
         frenchSpaceBeforePunctuation = bridge.readFrenchSpaceBeforePunctuation()
         oneHandedMode = bridge.readOneHandedMode()
-        if UserDefaults.standard.object(forKey: Self.showKeysStorageKey) != nil {
+        if Self.isVoiceOnlyKeyboard {
+            showLetterKeys = false
+        } else if UserDefaults.standard.object(forKey: Self.showKeysStorageKey) != nil {
             showLetterKeys = UserDefaults.standard.bool(forKey: Self.showKeysStorageKey)
         } else {
             showLetterKeys = true
@@ -1027,6 +1036,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func toggleTypingMode() {
+        if Self.isVoiceOnlyKeyboard {
+            return
+        }
         showLetterKeys.toggle()
         UserDefaults.standard.set(showLetterKeys, forKey: Self.showKeysStorageKey)
         syncViewsState()
