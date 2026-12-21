@@ -81,6 +81,7 @@ public final class FlowSessionServer: @unchecked Sendable {
 
     private let port: UInt16
     private let authToken: String
+    private let additionalAuthTokens: [String]
     private let handler: any FlowSessionRequestHandling
     private let queue = DispatchQueue(label: "com.youssef.talkflow.flowserver")
     private let lock = NSLock()
@@ -90,10 +91,12 @@ public final class FlowSessionServer: @unchecked Sendable {
     public init(
         port: UInt16 = FlowSessionServer.defaultPort,
         authToken: String,
+        additionalAuthTokens: [String] = [],
         handler: any FlowSessionRequestHandling
     ) {
         self.port = port
         self.authToken = authToken
+        self.additionalAuthTokens = additionalAuthTokens
         self.handler = handler
     }
 
@@ -205,7 +208,9 @@ public final class FlowSessionServer: @unchecked Sendable {
 
         // Require per-install shared bridge token on every loopback request
         let provided = headers[Self.authHeaderName.lowercased()] ?? ""
-        guard !authToken.isEmpty, Self.constantTimeEqual(provided, authToken) else {
+        let matchesPrimary = !authToken.isEmpty && Self.constantTimeEqual(provided, authToken)
+        let matchesAdditional = additionalAuthTokens.contains { !$0.isEmpty && Self.constantTimeEqual(provided, $0) }
+        guard matchesPrimary || matchesAdditional else {
             let err = FlowActionResponse(ok: false, error: "Unauthorized")
             return (401, (try? encoder.encode(err)) ?? Data("{}".utf8))
         }

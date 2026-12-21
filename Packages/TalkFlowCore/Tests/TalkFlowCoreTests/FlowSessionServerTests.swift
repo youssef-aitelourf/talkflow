@@ -195,6 +195,61 @@ struct FlowSessionServerTests {
         #expect(kbBridge.loadOrCreateFlowBridgeToken() == pairedToken)
     }
 
+    @Test("SharedTranscriptionBridge keeps both paired keyboard tokens with newest first")
+    func pairedBridgeTokensKeepsBothKeyboards() {
+        let store = InMemorySecretStore()
+        let bridge = SharedTranscriptionBridge(appGroupID: nil, pairSecretStore: store)
+        let first = SharedTranscriptionBridge.generateRandomBridgeToken()
+        let second = SharedTranscriptionBridge.generateRandomBridgeToken()
+
+        #expect(bridge.savePairedBridgeToken(first))
+        #expect(bridge.savePairedBridgeToken(second))
+        #expect(bridge.readPairedBridgeToken() == second)
+        #expect(bridge.readPairedBridgeTokens() == [second, first])
+        #expect(bridge.savePairedBridgeToken(second))
+        #expect(bridge.readPairedBridgeTokens() == [second, first])
+
+        bridge.clearPairedBridgeToken()
+        #expect(bridge.readPairedBridgeTokens().isEmpty)
+        #expect(bridge.readPairedBridgeToken() == nil)
+    }
+
+    @Test("FlowSessionServer accepts additional paired tokens and rejects unknown tokens")
+    func serverAcceptsAdditionalAuthTokens() async throws {
+        let handler = MockFlowHandler()
+        let primary = SharedTranscriptionBridge.generateRandomBridgeToken()
+        let secondary = SharedTranscriptionBridge.generateRandomBridgeToken()
+        let server = FlowSessionServer(
+            port: 0,
+            authToken: primary,
+            additionalAuthTokens: [secondary],
+            handler: handler
+        )
+        try server.start()
+        defer { server.stop() }
+
+        var boundPort: UInt16?
+        for _ in 0..<40 {
+            if let p = server.activePort {
+                boundPort = p
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let port = try #require(boundPort)
+
+        let secondaryClient = FlowSessionClient(port: port, authToken: secondary)
+        let health = try #require(await secondaryClient.checkHealth(timeout: 2.0))
+        #expect(health.active)
+
+        let unknownClient = FlowSessionClient(
+            port: port,
+            authToken: SharedTranscriptionBridge.generateRandomBridgeToken()
+        )
+        #expect(await unknownClient.checkHealth(timeout: 1.0) == nil)
+        #expect(await unknownClient.fetchConfigResult(timeout: 1.0) == .unauthorized)
+    }
+
     @Test("SharedTranscriptionBridge.readPendingPayload only returns keyboard-originated payloads")
     func pendingPayloadFiltersKeyboardOrigin() {
         let suiteName = "talkflow.test.pendingfilter.\(UUID().uuidString)"
