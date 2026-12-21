@@ -1262,7 +1262,10 @@ final class KeyboardViewController: UIInputViewController {
         let token = SharedTranscriptionBridge.generateRandomBridgeToken()
         bridge.savePairedBridgeToken(token)
         flowClient = FlowSessionClient(authToken: token)
-        let pairingText = Self.isVoiceOnlyKeyboard ? "TFPAIR:\(token):voice" : "TFPAIR:\(token)"
+        let pairingText = SharedTranscriptionBridge.pairingInsertionPayload(
+            for: token,
+            role: Self.isVoiceOnlyKeyboard ? .voice : .full
+        )
         recordExpectedLocalEdit(contextBefore: before, inserted: pairingText)
         textDocumentProxy.insertText(pairingText)
         Task { @MainActor [weak self] in
