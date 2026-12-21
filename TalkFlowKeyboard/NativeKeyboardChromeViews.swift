@@ -790,75 +790,79 @@ final class NativeKeyboardTopBarView: UIView {
             styleMenuStack.addArrangedSubview(btn)
         }
 
-        // Quick AZERTY <-> QWERTY switch (shows the layout a tap will switch to)
-        let nextLayoutTitle = currentLayoutMode == .azerty ? "QWERTY" : "AZERTY"
-        let layoutBtn = UIButton(type: .system)
-        var layoutCfg = UIButton.Configuration.plain()
-        layoutCfg.title = nextLayoutTitle
-        layoutCfg.baseForegroundColor = fg
-        layoutCfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
-        layoutCfg.titleLineBreakMode = .byClipping
-        layoutCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
-            var attrs = attrs
-            attrs.font = .systemFont(ofSize: 13, weight: .semibold)
-            return attrs
-        }
-        layoutBtn.configuration = layoutCfg
-        layoutBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        layoutBtn.backgroundColor = bg
-        layoutBtn.layer.cornerRadius = 17
-        layoutBtn.layer.cornerCurve = .continuous
-        layoutBtn.translatesAutoresizingMaskIntoConstraints = false
-        layoutBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        layoutBtn.accessibilityIdentifier = "toggleLayoutButton"
-        layoutBtn.accessibilityLabel = "Passer en \(nextLayoutTitle)"
-        layoutBtn.addTarget(self, action: #selector(handleLayoutToggleFromMenu), for: .touchUpInside)
-        styleMenuStack.addArrangedSubview(layoutBtn)
+        // Layout, one-handed mode and incognito only make sense for the typing keyboard.
+        // TalkFlow Voix keeps just the style chips (Naturel / Message / Pro / Brut).
+        if allowsTypingToggle {
+            // Quick AZERTY <-> QWERTY switch (shows the layout a tap will switch to)
+            let nextLayoutTitle = currentLayoutMode == .azerty ? "QWERTY" : "AZERTY"
+            let layoutBtn = UIButton(type: .system)
+            var layoutCfg = UIButton.Configuration.plain()
+            layoutCfg.title = nextLayoutTitle
+            layoutCfg.baseForegroundColor = fg
+            layoutCfg.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
+            layoutCfg.titleLineBreakMode = .byClipping
+            layoutCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+                var attrs = attrs
+                attrs.font = .systemFont(ofSize: 13, weight: .semibold)
+                return attrs
+            }
+            layoutBtn.configuration = layoutCfg
+            layoutBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            layoutBtn.backgroundColor = bg
+            layoutBtn.layer.cornerRadius = 17
+            layoutBtn.layer.cornerCurve = .continuous
+            layoutBtn.translatesAutoresizingMaskIntoConstraints = false
+            layoutBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            layoutBtn.accessibilityIdentifier = "toggleLayoutButton"
+            layoutBtn.accessibilityLabel = "Passer en \(nextLayoutTitle)"
+            layoutBtn.addTarget(self, action: #selector(handleLayoutToggleFromMenu), for: .touchUpInside)
+            styleMenuStack.addArrangedSubview(layoutBtn)
 
-        // K6.8: One-handed mode cycle button (full -> right -> left -> full)
-        let oneHandIcon: String = switch currentOneHandedMode {
-        case .full: "rectangle.compress.vertical"
-        case .left: "arrow.right.to.line"
-        case .right: "arrow.left.to.line"
-        }
-        let oneHandBtn = UIButton(type: .system)
-        oneHandBtn.setImage(
-            UIImage(systemName: oneHandIcon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
-            for: .normal
-        )
-        oneHandBtn.tintColor = currentOneHandedMode == .full ? fg : selectedFg
-        oneHandBtn.backgroundColor = currentOneHandedMode == .full ? bg : selectedBg
-        oneHandBtn.layer.cornerRadius = 17
-        oneHandBtn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            oneHandBtn.widthAnchor.constraint(equalToConstant: 34),
-            oneHandBtn.heightAnchor.constraint(equalToConstant: 34),
-        ])
-        oneHandBtn.accessibilityLabel = "Mode une main"
-        oneHandBtn.addTarget(self, action: #selector(handleOneHandedFromMenu), for: .touchUpInside)
-        styleMenuStack.addArrangedSubview(oneHandBtn)
+            // K6.8: One-handed mode cycle button (full -> right -> left -> full)
+            let oneHandIcon: String = switch currentOneHandedMode {
+            case .full: "rectangle.compress.vertical"
+            case .left: "arrow.right.to.line"
+            case .right: "arrow.left.to.line"
+            }
+            let oneHandBtn = UIButton(type: .system)
+            oneHandBtn.setImage(
+                UIImage(systemName: oneHandIcon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
+                for: .normal
+            )
+            oneHandBtn.tintColor = currentOneHandedMode == .full ? fg : selectedFg
+            oneHandBtn.backgroundColor = currentOneHandedMode == .full ? bg : selectedBg
+            oneHandBtn.layer.cornerRadius = 17
+            oneHandBtn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                oneHandBtn.widthAnchor.constraint(equalToConstant: 34),
+                oneHandBtn.heightAnchor.constraint(equalToConstant: 34),
+            ])
+            oneHandBtn.accessibilityLabel = "Mode une main"
+            oneHandBtn.addTarget(self, action: #selector(handleOneHandedFromMenu), for: .touchUpInside)
+            styleMenuStack.addArrangedSubview(oneHandBtn)
 
-        // Private / Incognito learning pause button (covers Safari Private Browsing where iOS exposes no API)
-        let privateBtn = UIButton(type: .system)
-        privateBtn.setImage(
-            UIImage(
-                systemName: currentPrivateMode ? "eye.slash.fill" : "eye.slash",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-            ),
-            for: .normal
-        )
-        privateBtn.tintColor = currentPrivateMode ? .white : fg
-        privateBtn.backgroundColor = currentPrivateMode ? .systemIndigo : bg
-        privateBtn.layer.cornerRadius = 17
-        privateBtn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            privateBtn.widthAnchor.constraint(equalToConstant: 34),
-            privateBtn.heightAnchor.constraint(equalToConstant: 34),
-        ])
-        privateBtn.accessibilityIdentifier = "togglePrivateModeButton"
-        privateBtn.accessibilityLabel = currentPrivateMode ? "Désactiver le mode privé" : "Activer le mode privé (ne rien apprendre)"
-        privateBtn.addTarget(self, action: #selector(handlePrivateModeFromMenu), for: .touchUpInside)
-        styleMenuStack.addArrangedSubview(privateBtn)
+            // Private / Incognito learning pause button (covers Safari Private Browsing where iOS exposes no API)
+            let privateBtn = UIButton(type: .system)
+            privateBtn.setImage(
+                UIImage(
+                    systemName: currentPrivateMode ? "eye.slash.fill" : "eye.slash",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+                ),
+                for: .normal
+            )
+            privateBtn.tintColor = currentPrivateMode ? .white : fg
+            privateBtn.backgroundColor = currentPrivateMode ? .systemIndigo : bg
+            privateBtn.layer.cornerRadius = 17
+            privateBtn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                privateBtn.widthAnchor.constraint(equalToConstant: 34),
+                privateBtn.heightAnchor.constraint(equalToConstant: 34),
+            ])
+            privateBtn.accessibilityIdentifier = "togglePrivateModeButton"
+            privateBtn.accessibilityLabel = currentPrivateMode ? "Désactiver le mode privé" : "Activer le mode privé (ne rien apprendre)"
+            privateBtn.addTarget(self, action: #selector(handlePrivateModeFromMenu), for: .touchUpInside)
+            styleMenuStack.addArrangedSubview(privateBtn)
+        }
 
         styleMenuCloseButton.backgroundColor = bg
     }
@@ -1000,7 +1004,7 @@ final class NativeVoicePadView: UIView {
     var onReturnTap: (() -> Void)?
     var onNextKeyboard: (() -> Void)?
     var allowsTypingToggle: Bool = true {
-        didSet { abcButton.isHidden = !allowsTypingToggle }
+        didSet { applyTypingToggleVisibility() }
     }
 
     private let bigActionButton = UIButton(type: .system)
@@ -1010,11 +1014,13 @@ final class NativeVoicePadView: UIView {
     private let bottomRow = UIStackView()
     private let abcButton = UIButton(type: .system)
     private let globeButton = UIButton(type: .system)
+    private let soloGlobeButton = UIButton(type: .system)
     private let spaceButton = UIButton(type: .system)
     private let backspaceButton = UIButton(type: .system)
     private let returnButton = UIButton(type: .system)
 
     private var currentMode: KeyboardDictationMode = .idle
+    private var currentNeedsGlobe: Bool = true
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1073,12 +1079,17 @@ final class NativeVoicePadView: UIView {
             btn.addTarget(self, action: #selector(handleBottomKeyDown), for: .touchDown)
         }
 
-        for btn in [abcButton, globeButton, spaceButton, backspaceButton, returnButton] {
+        for btn in [abcButton, globeButton, soloGlobeButton, spaceButton, backspaceButton, returnButton] {
             btn.layer.cornerRadius = 8.5
             btn.layer.cornerCurve = .continuous
             btn.translatesAutoresizingMaskIntoConstraints = false
             btn.heightAnchor.constraint(equalToConstant: 43).isActive = true
         }
+
+        soloGlobeButton.isHidden = true
+        soloGlobeButton.accessibilityLabel = "Changer de clavier"
+        soloGlobeButton.addTarget(self, action: #selector(handleGlobeTap), for: .touchUpInside)
+        addSubview(soloGlobeButton)
 
         bottomRow.addArrangedSubview(abcButton)
         bottomRow.addArrangedSubview(globeButton)
@@ -1112,13 +1123,31 @@ final class NativeVoicePadView: UIView {
             globeButton.widthAnchor.constraint(equalToConstant: 42),
             backspaceButton.widthAnchor.constraint(equalToConstant: 46),
             returnButton.widthAnchor.constraint(equalToConstant: 70),
+
+            soloGlobeButton.centerXAnchor.constraint(equalTo: centerXAnchor),
+            soloGlobeButton.bottomAnchor.constraint(equalTo: bottomAnchor),
+            soloGlobeButton.widthAnchor.constraint(equalToConstant: 52),
         ])
+        applyTypingToggleVisibility()
+    }
+
+    /// Dedicated `TalkFlow Voix` shows only the record button and the globe key:
+    /// no space / backspace / return / ABC keys since there is no letter grid.
+    private func applyTypingToggleVisibility() {
+        abcButton.isHidden = !allowsTypingToggle
+        spaceButton.isHidden = !allowsTypingToggle
+        backspaceButton.isHidden = !allowsTypingToggle
+        returnButton.isHidden = !allowsTypingToggle
+        bottomRow.isHidden = !allowsTypingToggle
+        globeButton.isHidden = !allowsTypingToggle || !currentNeedsGlobe
+        soloGlobeButton.isHidden = allowsTypingToggle || !currentNeedsGlobe
     }
 
     func update(mode: KeyboardDictationMode, needsGlobe: Bool, hasFullAccess: Bool) {
         let enteringRecording = (mode == .recording && currentMode != .recording)
         currentMode = mode
-        globeButton.isHidden = !needsGlobe
+        currentNeedsGlobe = needsGlobe
+        applyTypingToggleVisibility()
         let showLiveWave = (mode == .recording) && hasFullAccess
         // `.starting` keeps the big button visible as a Stop/cancel target until the mic is live.
         bigActionButton.isHidden = (mode != .idle && mode != .starting) || !hasFullAccess
@@ -1175,6 +1204,9 @@ final class NativeVoicePadView: UIView {
         globeButton.backgroundColor = specialBg
         globeButton.tintColor = fg
         globeButton.setImage(UIImage(systemName: "globe", withConfiguration: symCfg), for: .normal)
+        soloGlobeButton.backgroundColor = specialBg
+        soloGlobeButton.tintColor = fg
+        soloGlobeButton.setImage(UIImage(systemName: "globe", withConfiguration: symCfg), for: .normal)
 
         spaceButton.backgroundColor = keyCapBg
         spaceButton.setTitleColor(fg.withAlphaComponent(0.85), for: .normal)

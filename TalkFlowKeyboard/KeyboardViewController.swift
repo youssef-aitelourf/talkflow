@@ -262,6 +262,7 @@ final class KeyboardViewController: UIInputViewController {
     // Process-scoped dictation session survives screen rotation without cutting the mic
     private var dictationSession: KeyboardDictationSession { KeyboardDictationSession.shared }
     private var cachedConfig: SharedKeyboardTranscriptionConfig?
+    private var lastHostConfigResult: FlowConfigFetchResult?
     private var hasRemoteFlowSession = false
     private var remoteTranscribingPollTask: Task<Void, Never>?
     private var remoteRecordingPollTask: Task<Void, Never>?
@@ -723,6 +724,9 @@ final class KeyboardViewController: UIInputViewController {
         topBarView.setPrivateMode(isPrivateMode)
         topBarView.setTypingMode(showLetterKeys: showLetterKeys, hasFullAccess: hasFullAccess)
         topBarView.setMode(dictationMode, recordingSeconds: recordingSeconds)
+        if Self.isVoiceOnlyKeyboard {
+            topBarView.setSuggestions([])
+        }
 
         let isNumPad = fieldTraits.inputProfile.isNumericPad && showLetterKeys
         let isGrid = showLetterKeys && !isNumPad
@@ -1258,8 +1262,9 @@ final class KeyboardViewController: UIInputViewController {
         let token = SharedTranscriptionBridge.generateRandomBridgeToken()
         bridge.savePairedBridgeToken(token)
         flowClient = FlowSessionClient(authToken: token)
-        recordExpectedLocalEdit(contextBefore: before, inserted: token)
-        textDocumentProxy.insertText(token)
+        let pairingText = Self.isVoiceOnlyKeyboard ? "TFPAIR:\(token):voice" : "TFPAIR:\(token)"
+        recordExpectedLocalEdit(contextBefore: before, inserted: pairingText)
+        textDocumentProxy.insertText(pairingText)
         Task { @MainActor [weak self] in
             // The host app may still be registering the freshly typed token: a few short retries.
             for delayMs in [250, 600, 1200] {
@@ -1294,6 +1299,7 @@ final class KeyboardViewController: UIInputViewController {
         switch configResult {
         case .config(let fresh):
             if Self.isAcceptableConfig(fresh) {
+                lastHostConfigResult = .config(fresh)
                 receivedConfig = true
                 let wasDisconnected = cachedConfig == nil || cachedConfig?.apiKey != fresh.apiKey
                 cachedConfig = fresh
@@ -1302,14 +1308,20 @@ final class KeyboardViewController: UIInputViewController {
                 if wasDisconnected && dictationMode == .idle {
                     flashStatus("✓ Clavier connecté")
                 }
+            } else {
+                lastHostConfigResult = .noSession
             }
         case .noSession:
+            lastHostConfigResult = .noSession
             // Host app explicitly returned 404 (no TalkFlow session): purge keyboard cache.
             purgeCachedTranscriptionConfig()
             refreshPendingAudioRetryBanner()
-        case .unauthorized, .unreachable:
-            // Never purge Keychain cache on simple timeout/network error or unauthenticated loopback.
-            break
+        case .unauthorized:
+            lastHostConfigResult = .unauthorized
+            // Never purge Keychain cache on unauthenticated loopback: a fresh keyboard just isn't paired yet.
+        case .unreachable:
+            lastHostConfigResult = .unreachable
+            // Never purge Keychain cache on a simple timeout/network error.
         }
         if let health, health.active {
             hasRemoteFlowSession = true
@@ -1508,7 +1520,12 @@ final class KeyboardViewController: UIInputViewController {
         if hasRemoteFlowSession {
             startRemoteHostDictation()
         } else {
-            flashStatus("Ouvre TalkFlow pour te connecter")
+            let prompt = KeyboardConnectionPrompt.resolve(
+                configResult: lastHostConfigResult,
+                hasUsableConfig: cachedConfig.map(Self.isAcceptableConfig) ?? false,
+                hasRemoteSession: hasRemoteFlowSession
+            )
+            flashStatus(prompt.message ?? "Ouvre TalkFlow pour te connecter")
         }
     }
 
@@ -2007,6 +2024,12 @@ final class KeyboardViewController: UIInputViewController {
 
     private func scheduleSuggestionUpdate(delayMs: Int = 75) {
         suggestionTask?.cancel()
+        suggestionTask = nil
+        // TalkFlow Voix has no typing keys: never run the corrector or prediction bar.
+        if Self.isVoiceOnlyKeyboard {
+            topBarView.setSuggestions([])
+            return
+        }
         let ignored = ignoredWords
         suggestionTask = Task { @MainActor [weak self] in
             if delayMs > 0 {

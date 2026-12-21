@@ -61,6 +61,49 @@ public enum FlowConfigFetchResult: Equatable, Sendable {
     case unreachable
 }
 
+/// User-facing guidance for the keyboard when it has no usable session yet.
+/// Distinguishes an unpaired keyboard (the app is running and logged in, but rejects this keyboard's token)
+/// from a logged-out account (HTTP 404) or a host app that isn't reachable.
+public enum KeyboardConnectionPrompt: Equatable, Sendable {
+    case connected
+    case pairKeyboard
+    case signIn
+    case openApp
+
+    public var message: String? {
+        switch self {
+        case .connected:
+            return nil
+        case .pairKeyboard:
+            return "Appaire ce clavier dans TalkFlow"
+        case .signIn:
+            return "Connecte-toi dans l'app TalkFlow"
+        case .openApp:
+            return "Ouvre TalkFlow pour te connecter"
+        }
+    }
+
+    public static func resolve(
+        configResult: FlowConfigFetchResult?,
+        hasUsableConfig: Bool,
+        hasRemoteSession: Bool
+    ) -> KeyboardConnectionPrompt {
+        if hasUsableConfig || hasRemoteSession {
+            return .connected
+        }
+        switch configResult {
+        case .config?:
+            return .connected
+        case .unauthorized?:
+            return .pairKeyboard
+        case .noSession?:
+            return .signIn
+        case .unreachable?, .none:
+            return .openApp
+        }
+    }
+}
+
 public protocol FlowSessionRequestHandling: Sendable {
     func handleHealth() async -> FlowHealthResponse
     func handleStart(style: DictationStyle?) async -> FlowActionResponse

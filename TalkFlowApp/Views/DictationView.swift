@@ -41,14 +41,19 @@ struct RootTabView: View {
         .fullScreenCover(isPresented: $viewModel.showOnboardingSheet) {
             OnboardingView(viewModel: viewModel)
         }
+        .sheet(isPresented: $viewModel.showKeyboardPairingSheet) {
+            KeyboardPairingSheet(viewModel: viewModel)
+        }
         .task {
             viewModel.activateBackgroundBridge()
+            viewModel.promptKeyboardPairingIfNeeded()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 viewModel.refreshSetupStatus()
                 // `FlowSessionServer` is only restarted when it is no longer running.
                 viewModel.activateBackgroundBridge()
+                viewModel.promptKeyboardPairingIfNeeded()
             }
         }
     }
@@ -73,6 +78,11 @@ struct DictationView: View {
 
                     if !viewModel.isServerLoggedIn {
                         loginCallToAction
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                    }
+
+                    if viewModel.needsKeyboardPairingPrompt {
+                        keyboardPairingCallToAction
                             .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                     }
 
@@ -328,6 +338,44 @@ struct DictationView: View {
         }
         .padding(14)
         .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var keyboardPairingCallToAction: some View {
+        let missing = viewModel.missingKeyboardPairingRoles
+        let title: String = {
+            if missing.contains(.voice) && missing.contains(.full) {
+                return "Appairer tes claviers TalkFlow"
+            }
+            if missing.contains(.voice) {
+                return "Appairer TalkFlow Voix"
+            }
+            return "Appairer le clavier TalkFlow"
+        }()
+        let subtitle = missing.contains(.voice)
+            ? "Ton clavier TalkFlow Voix n'a pas encore reçu ta session TalkFlow."
+            : "Ton clavier TalkFlow n'a pas encore reçu ta session TalkFlow."
+        return HStack(spacing: 12) {
+            Image(systemName: "link.badge.plus")
+                .font(.title2)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.headline)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Appairer") {
+                viewModel.openKeyboardPairingSheet()
+            }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var incompleteSetupBanner: some View {
