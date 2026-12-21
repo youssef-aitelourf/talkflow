@@ -7,6 +7,7 @@ import UIKit
 /// Shared by `SettingsView` and the onboarding pairing step.
 struct KeyboardPairingField: View {
     @Bindable var viewModel: DictationViewModel
+    var autoFocus: Bool = false
     var onPaired: (() -> Void)?
 
     @State private var probeText: String = ""
@@ -32,7 +33,8 @@ struct KeyboardPairingField: View {
                 }
                 .onChange(of: probeText) { _, newValue in
                     if let token = SharedTranscriptionBridge.extractPairingToken(from: newValue) {
-                        viewModel.completeKeyboardPairing(bridgeToken: token)
+                        let role = SharedTranscriptionBridge.extractPairingRole(from: newValue)
+                        viewModel.completeKeyboardPairing(bridgeToken: token, role: role)
                         probeText = ""
                         pairingSucceeded = true
                         isFocused = false
@@ -47,11 +49,18 @@ struct KeyboardPairingField: View {
                     .foregroundStyle(.green)
             }
 
-            Text("Sous SideStore sans App Group, touche ce champ avec le clavier TalkFlow pour lui transmettre ta session en 1 seconde.")
+            Text("Sous SideStore sans App Group, touche ce champ avec le clavier TalkFlow (ou TalkFlow Voix) pour lui transmettre ta session en 1 seconde.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
         .padding(.vertical, 2)
+        .onAppear {
+            guard autoFocus else { return }
+            prepareProbe()
+            DispatchQueue.main.async {
+                isFocused = true
+            }
+        }
     }
 
     private func prepareProbe() {
@@ -59,6 +68,60 @@ struct KeyboardPairingField: View {
         if !probeText.hasPrefix("TFPAIR:") {
             probeText = "TFPAIR:"
         }
+    }
+}
+
+/// Modal pairing step shown when a keyboard enabled in iOS Settings is not paired yet
+/// (for example right after updating to `TalkFlow Voix`).
+struct KeyboardPairingSheet: View {
+    @Bindable var viewModel: DictationViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    private var instructions: String {
+        let missing = viewModel.missingKeyboardPairingRoles
+        if missing.contains(.voice) && missing.contains(.full) {
+            return "Appaire chaque clavier TalkFlow que tu utilises (TalkFlow et TalkFlow Voix) : touche le champ ci-dessous avec chacun d'eux."
+        }
+        if missing.contains(.voice) {
+            return "Ton clavier TalkFlow Voix n'a pas encore reçu ta session. Touche le champ ci-dessous avec TalkFlow Voix : il se connecte en 1 seconde."
+        }
+        return "Ton clavier TalkFlow n'a pas encore reçu ta session. Touche le champ ci-dessous avec TalkFlow : il se connecte en 1 seconde."
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(instructions)
+                        .font(.subheadline)
+                    KeyboardPairingField(viewModel: viewModel, autoFocus: true) {
+                        if viewModel.missingKeyboardPairingRoles.isEmpty {
+                            dismiss()
+                        }
+                    }
+                } header: {
+                    Text("Appairage du clavier")
+                } footer: {
+                    Text("Ton compte est déjà connecté : cette étape transmet seulement la session au clavier.")
+                }
+
+                Section {
+                    Button("Fermer") {
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("Appairer le clavier")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Fermer") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -255,10 +318,24 @@ struct SettingsView: View {
             }
 
             if !viewModel.isAppGroupActive && viewModel.isServerLoggedIn {
+                if viewModel.setupStatus.isMainKeyboardEnabled || viewModel.isMainKeyboardPaired {
+                    LabeledContent("Clavier TalkFlow") {
+                        Text(viewModel.isMainKeyboardPaired ? "Appairé" : "À appairer")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(viewModel.isMainKeyboardPaired ? .green : .orange)
+                    }
+                }
+                if viewModel.setupStatus.isVoiceKeyboardEnabled || viewModel.isVoiceKeyboardPaired {
+                    LabeledContent("TalkFlow Voix") {
+                        Text(viewModel.isVoiceKeyboardPaired ? "Appairé" : "À appairer")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(viewModel.isVoiceKeyboardPaired ? .green : .orange)
+                    }
+                }
                 KeyboardPairingField(viewModel: viewModel)
             }
         } footer: {
-            Text("Sous SideStore, ce pont peut être indisponible : l'historique et les stats viennent alors uniquement de ton compte TalkFlow.")
+            Text("Sous SideStore, ce pont peut être indisponible : l'historique et les stats viennent alors uniquement de ton compte TalkFlow. Chaque clavier activé (TalkFlow et TalkFlow Voix) s'appaire une fois avec le champ ci-dessus, même si ton compte est déjà connecté.")
         }
     }
 

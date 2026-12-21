@@ -67,6 +67,10 @@ struct SetupStatus: Equatable {
     var microphonePermission: AVAudioApplication.recordPermission = .undetermined
     var hasAPIKey: Bool = false
     var isKeyboardEnabled: Bool = false
+    /// `TalkFlow` letter keyboard enabled in iOS Settings.
+    var isMainKeyboardEnabled: Bool = false
+    /// `TalkFlow Voix` record-only keyboard enabled in iOS Settings.
+    var isVoiceKeyboardEnabled: Bool = false
 
     var isMicrophoneGranted: Bool {
         microphonePermission == .granted
@@ -93,23 +97,37 @@ struct SetupStatus: Equatable {
         return steps
     }
 
+    struct EnabledKeyboards: Equatable {
+        var main: Bool = false
+        var voice: Bool = false
+    }
+
+    static func detectEnabledKeyboards(
+        defaults: UserDefaults = .standard
+    ) -> EnabledKeyboards {
+        guard let keyboards = defaults.object(forKey: "AppleKeyboards") as? [String],
+              !keyboards.isEmpty
+        else {
+            return EnabledKeyboards()
+        }
+        var result = EnabledKeyboards()
+        for entry in keyboards {
+            let lower = entry.lowercased()
+            guard lower.contains("talkflow") else { continue }
+            if lower.contains("voice") {
+                result.voice = true
+            } else {
+                result.main = true
+            }
+        }
+        return result
+    }
+
     static func detectKeyboardEnabled(
         bundle: Bundle = .main,
         defaults: UserDefaults = .standard
     ) -> Bool {
-        guard let keyboards = defaults.object(forKey: "AppleKeyboards") as? [String],
-              !keyboards.isEmpty
-        else {
-            return false
-        }
-
-        let mainBundleID = (bundle.bundleIdentifier ?? "com.youssef.talkflow").lowercased()
-        let keyboardPrefix = mainBundleID + "."
-
-        return keyboards.contains { entry in
-            let lower = entry.lowercased()
-            return lower.hasPrefix(keyboardPrefix)
-                || lower.contains("talkflow")
-        }
+        let keyboards = detectEnabledKeyboards(defaults: defaults)
+        return keyboards.main || keyboards.voice
     }
 }

@@ -214,6 +214,158 @@ struct FlowSessionServerTests {
         #expect(bridge.readPairedBridgeToken() == nil)
     }
 
+    @Test("Pairing payloads distinguish TalkFlow from TalkFlow Voix while staying TFPAIR:<64hex> compatible")
+    func pairingRoleParsing() {
+        let token = SharedTranscriptionBridge.generateRandomBridgeToken()
+        let legacy = "TFPAIR:\(token)"
+        let voice = "TFPAIR:\(token):voice"
+
+        #expect(SharedTranscriptionBridge.extractPairingToken(from: legacy) == token)
+        #expect(SharedTranscriptionBridge.extractPairingRole(from: legacy) == .full)
+        #expect(SharedTranscriptionBridge.extractPairingToken(from: voice) == token)
+        #expect(SharedTranscriptionBridge.extractPairingRole(from: voice) == .voice)
+        #expect(SharedTranscriptionBridge.extractPairingRole(from: "TFPAIR:short") == .full)
+    }
+
+    @Test("SharedTranscriptionBridge tracks separate paired tokens per keyboard and migrates legacy pairing")
+    func pairedBridgeTokensPerKeyboardRole() {
+        let legacyStore = InMemorySecretStore()
+        let legacyBridge = SharedTranscriptionBridge(appGroupID: nil, pairSecretStore: legacyStore)
+        let legacyToken = SharedTranscriptionBridge.generateRandomBridgeToken()
+        #expect(legacyBridge.savePairedBridgeToken(legacyToken))
+        #expect(legacyBridge.pairedKeyboardRoles() == [.full])
+        #expect(legacyBridge.pairedBridgeToken(for: .full) == legacyToken)
+        #expect(legacyBridge.pairedBridgeToken(for: .voice) == nil)
+
+        let store = InMemorySecretStore()
+        let bridge = SharedTranscriptionBridge(appGroupID: nil, pairSecretStore: store)
+        let mainToken = SharedTranscriptionBridge.generateRandomBridgeToken()
+        let voiceToken = SharedTranscriptionBridge.generateRandomBridgeToken()
+        #expect(bridge.savePairedBridgeToken(mainToken, role: .full))
+        #expect(bridge.savePairedBridgeToken(voiceToken, role: .voice))
+        #expect(bridge.pairedKeyboardRoles() == [.full, .voice])
+        #expect(bridge.pairedBridgeToken(for: .full) == mainToken)
+        #expect(bridge.pairedBridgeToken(for: .voice) == voiceToken)
+        #expect(Set(bridge.readPairedBridgeTokens()) == Set([mainToken, voiceToken]))
+
+        // Re-pairing TalkFlow Voix must replace only its own token and keep TalkFlow paired.
+        let repariedVoiceToken = SharedTranscriptionBridge.generateRandomBridgeToken()
+        #expect(bridge.savePairedBridgeToken(repariedVoiceToken, role: .voice))
+        #expect(bridge.pairedBridgeToken(for: .full) == mainToken)
+        #expect(bridge.pairedBridgeToken(for: .voice) == repariedVoiceToken)
+        #expect(bridge.readPairedBridgeTokens().contains(voiceToken) == false)
+        #expect(Set(bridge.readPairedBridgeTokens()) == Set([mainToken, repariedVoiceToken]))
+    }
+
+    @Test("TalkFlow Voix can fetch config with its own token while TalkFlow stays paired")
+    func voiceKeyboardFetchesConfigWithItsOwnToken() async throws {
+        let store = InMemorySecretStore()
+        let bridge = SharedTranscriptionBridge(appGroupID: nil, pairSecretStore: store)
+        let mainToken = SharedTranscriptionBridge.generateRandomBridgeToken()
+        let voiceToken = SharedTranscriptionBridge.generateRandomBridgeToken()
+        #expect(bridge.savePairedBridgeToken(mainToken, role: .full))
+        #expect(bridge.savePairedBridgeToken(voiceToken, role: .voice))
+        #expect(bridge.loadOrCreateFlowBridgeToken() == voiceToken)
+
+        let handler = MockFlowHandler()
+        let primary = bridge.loadOrCreateFlowBridgeToken()
+        let additional = bridge.readPairedBridgeTokens().filter { $0 != primary }
+        let server = FlowSessionServer(
+            port: 0,
+            authToken: primary,
+            additionalAuthTokens: additional,
+            handler: handler
+        )
+        try server.start()
+        defer { server.stop() }
+
+        var boundPort: UInt16?
+        for _ in 0..<40 {
+            if let port = server.activePort {
+                boundPort = port
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let port = try #require(boundPort)
+
+        for token in [mainToken, voiceToken] {
+            let client = FlowSessionClient(port: port, authToken: token)
+            if case .config(let config) = await client.fetchConfigResult(timeout: 2.0) {
+                #expect(config.apiKey == "test-key")
+            } else {
+                Issue.record("Expected config for paired keyboard token")
+            }
+        }
+        let unknown = FlowSessionClient(port: port, authToken: SharedTranscriptionBridge.generateRandomBridgeToken())
+        #expect(await unknown.fetchConfigResult(timeout: 1.0) == .unauthorized)
+    }
+
+    @Test("Keyboard connection prompt tells an unpaired keyboard to pair instead of asking to log in")
+    func keyboardConnectionPromptDistinguishesUnpairedFromLoggedOut() {
+        let config = SharedKeyboardTranscriptionConfig(
+            provider: .talkflowServer,
+            model: "m",
+            apiKey: "tok",
+            serverBaseURL: "https://example.com",
+            systemPrompt: "p"
+        )
+
+        #expect(
+            KeyboardConnectionPrompt.resolve(
+                configResult: .config(config),
+                hasUsableConfig: true,
+                hasRemoteSession: false
+            ) == .connected
+        )
+        // A cached session keeps working even if the loopback probe is unauthorized or unreachable.
+        #expect(
+            KeyboardConnectionPrompt.resolve(
+                configResult: .unauthorized,
+                hasUsableConfig: true,
+                hasRemoteSession: false
+            ) == .connected
+        )
+        #expect(
+            KeyboardConnectionPrompt.resolve(
+                configResult: .unreachable,
+                hasUsableConfig: true,
+                hasRemoteSession: false
+            ) == .connected
+        )
+        // No cache: 401 means the app is running and logged in, but this keyboard is not paired yet.
+        let unpaired = KeyboardConnectionPrompt.resolve(
+            configResult: .unauthorized,
+            hasUsableConfig: false,
+            hasRemoteSession: false
+        )
+        #expect(unpaired == .pairKeyboard)
+        #expect(unpaired.message?.contains("Appaire") == true)
+        // 404 means the app is reachable but logged out.
+        let signedOut = KeyboardConnectionPrompt.resolve(
+            configResult: .noSession,
+            hasUsableConfig: false,
+            hasRemoteSession: false
+        )
+        #expect(signedOut == .signIn)
+        #expect(signedOut.message == "Connecte-toi dans l'app TalkFlow")
+        // Unreachable app: open it once so it can serve the session (or prompt pairing when opened).
+        #expect(
+            KeyboardConnectionPrompt.resolve(
+                configResult: .unreachable,
+                hasUsableConfig: false,
+                hasRemoteSession: false
+            ) == .openApp
+        )
+        #expect(
+            KeyboardConnectionPrompt.resolve(
+                configResult: nil,
+                hasUsableConfig: false,
+                hasRemoteSession: false
+            ) == .openApp
+        )
+    }
+
     @Test("FlowSessionServer accepts additional paired tokens and rejects unknown tokens")
     func serverAcceptsAdditionalAuthTokens() async throws {
         let handler = MockFlowHandler()

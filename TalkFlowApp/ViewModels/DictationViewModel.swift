@@ -57,9 +57,12 @@ final class DictationViewModel {
     private(set) var historyErrorMessage: String?
     private(set) var isRefreshingHistory: Bool = false
     var showOnboardingSheet: Bool = false
+    var showKeyboardPairingSheet: Bool = false
     var connectionTestState: ConnectionTestState = .idle
     private(set) var setupStatus: SetupStatus = SetupStatus()
+    private(set) var pairedKeyboardRoles: Set<KeyboardPairingRole> = []
     private(set) var isBackgroundSessionActive: Bool = false
+    private var didAutoPromptKeyboardPairing = false
 
     private static let onboardingDismissedKey = "talkflow.onboardingDismissed.v1"
     private static let iosAPIKeysPurgedKey = "talkflow.ios.serverOnlyAPIKeysPurged.v1"
@@ -133,7 +136,8 @@ final class DictationViewModel {
         serverUser = serverAccountStore.loadUser()
         refreshAPIKeyStatuses()
         refreshSetupStatus()
-        isKeyboardPaired = sharedBridge.readPairedBridgeToken() != nil
+        pairedKeyboardRoles = sharedBridge.pairedKeyboardRoles()
+        isKeyboardPaired = !pairedKeyboardRoles.isEmpty
         evaluateInitialOnboarding()
         syncKeyboardTranscriptionConfig()
         syncKeyboardHistory()
@@ -305,11 +309,56 @@ final class DictationViewModel {
     /// Cached (the Keychain is read once at launch and on pairing, never from `body`).
     private(set) var isKeyboardPaired: Bool = false
 
-    func completeKeyboardPairing(bridgeToken: String) {
-        guard sharedBridge.savePairedBridgeToken(bridgeToken) else { return }
-        isKeyboardPaired = true
+    var isMainKeyboardPaired: Bool {
+        pairedKeyboardRoles.contains(.full)
+    }
+
+    var isVoiceKeyboardPaired: Bool {
+        pairedKeyboardRoles.contains(.voice)
+    }
+
+    /// Enabled keyboards that still need a 1-tap pairing because this install has no App Group.
+    var missingKeyboardPairingRoles: [KeyboardPairingRole] {
+        guard !isAppGroupActive else { return [] }
+        var missing: [KeyboardPairingRole] = []
+        if setupStatus.isMainKeyboardEnabled && !pairedKeyboardRoles.contains(.full) {
+            missing.append(.full)
+        }
+        if setupStatus.isVoiceKeyboardEnabled && !pairedKeyboardRoles.contains(.voice) {
+            missing.append(.voice)
+        }
+        return missing
+    }
+
+    var needsKeyboardPairingPrompt: Bool {
+        isServerLoggedIn && !missingKeyboardPairingRoles.isEmpty
+    }
+
+    func completeKeyboardPairing(bridgeToken: String, role: KeyboardPairingRole = .full) {
+        guard sharedBridge.savePairedBridgeToken(bridgeToken, role: role) else { return }
+        pairedKeyboardRoles = sharedBridge.pairedKeyboardRoles()
+        isKeyboardPaired = !pairedKeyboardRoles.isEmpty
         syncKeyboardTranscriptionConfig()
         restartFlowServer(authToken: bridgeToken)
+        if missingKeyboardPairingRoles.isEmpty {
+            showKeyboardPairingSheet = false
+        }
+    }
+
+    /// When the user opens TalkFlow because a keyboard asked them to, immediately offer the missing pairing step.
+    func promptKeyboardPairingIfNeeded() {
+        refreshSetupStatus()
+        guard !didAutoPromptKeyboardPairing,
+              !showOnboardingSheet,
+              needsKeyboardPairingPrompt
+        else { return }
+        didAutoPromptKeyboardPairing = true
+        showKeyboardPairingSheet = true
+    }
+
+    func openKeyboardPairingSheet() {
+        refreshSetupStatus()
+        showKeyboardPairingSheet = true
     }
 
     /// Warms the keyboard bridge. `FlowSessionServer` is only (re)started when it is not already running,
@@ -542,10 +591,13 @@ final class DictationViewModel {
 
     func refreshSetupStatus() {
         refreshAPIKeyStatuses()
+        let keyboards = SetupStatus.detectEnabledKeyboards()
         setupStatus = SetupStatus(
             microphonePermission: AVAudioApplication.shared.recordPermission,
             hasAPIKey: hasActiveAPIKey,
-            isKeyboardEnabled: SetupStatus.detectKeyboardEnabled()
+            isKeyboardEnabled: keyboards.main || keyboards.voice,
+            isMainKeyboardEnabled: keyboards.main,
+            isVoiceKeyboardEnabled: keyboards.voice
         )
     }
 

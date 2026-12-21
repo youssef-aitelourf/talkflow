@@ -77,6 +77,13 @@ public struct SharedKeyboardTranscriptionConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// Identifies which keyboard extension owns a paired loopback token.
+/// Both extensions live in separate Keychains without an App Group, so each one pairs separately.
+public enum KeyboardPairingRole: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case full
+    case voice
+}
+
 public struct SharedDictationPayload: Codable, Equatable, Sendable {
     public let id: UUID
     public let text: String
@@ -129,6 +136,7 @@ public final class SharedTranscriptionBridge {
 
     private static let pairedBridgeTokenAccount = "paired_bridge_token"
     private static let pairedBridgeTokensAccount = "paired_bridge_tokens"
+    private static let pairedBridgeRolesAccount = "paired_bridge_roles"
     private static let maxPairedBridgeTokens = 4
     public static let pairKeychainService = "com.youssef.talkflow.bridge.pair"
 
@@ -441,6 +449,17 @@ public final class SharedTranscriptionBridge {
         return isValidBridgeToken(candidate) ? candidate : nil
     }
 
+    /// `TalkFlow Voix` appends `:voice` after its 64-hex token so the app can track both keyboards separately.
+    public static func extractPairingRole(from text: String) -> KeyboardPairingRole {
+        let marker = "TFPAIR:"
+        guard let range = text.range(of: marker) else { return .full }
+        let suffix = text[range.upperBound...]
+        guard suffix.count > 64 else { return .full }
+        let trailing = suffix.dropFirst(64).lowercased()
+        return trailing.hasPrefix(":voice") ? .voice : .full
+    }
+
+    /// Legacy entry point: keeps every previously paired token (up to 4) without role tracking.
     @discardableResult
     public func savePairedBridgeToken(_ token: String) -> Bool {
         let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -462,6 +481,44 @@ public final class SharedTranscriptionBridge {
         }
     }
 
+    /// Tracks which keyboard extension (TalkFlow or TalkFlow Voix) owns each paired token.
+    @discardableResult
+    public func savePairedBridgeToken(_ token: String, role: KeyboardPairingRole) -> Bool {
+        let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard Self.isValidBridgeToken(normalized) else { return false }
+        let previousSingleToken = readPairedBridgeToken()
+        var roles = storedPairedBridgeRoles()
+        if roles.isEmpty, let previousSingleToken {
+            roles[.full] = previousSingleToken
+        }
+        let previousTokenForRole = roles[role]
+        roles[role] = normalized
+        var tokens = [normalized]
+        for stored in storedPairedBridgeTokens()
+        where stored != normalized && stored != previousTokenForRole && !tokens.contains(stored) {
+            tokens.append(stored)
+        }
+        for roleToken in roles.values.sorted()
+        where !tokens.contains(roleToken) {
+            tokens.append(roleToken)
+        }
+        if tokens.count == 1, let previousSingleToken,
+           previousSingleToken != normalized, previousTokenForRole == nil {
+            tokens.append(previousSingleToken)
+        }
+        let ordered = Array(tokens.prefix(Self.maxPairedBridgeTokens))
+        let encodedRoles = roles.reduce(into: [String: String]()) { $0[$1.key.rawValue] = $1.value }
+        let rolesJSON = (try? JSONEncoder().encode(encodedRoles)).flatMap { String(data: $0, encoding: .utf8) }
+        do {
+            try pairSecretStore?.saveSecret(normalized, for: Self.pairedBridgeTokenAccount)
+            try pairSecretStore?.saveSecret(ordered.joined(separator: ","), for: Self.pairedBridgeTokensAccount)
+            try pairSecretStore?.saveSecret(rolesJSON ?? "{}", for: Self.pairedBridgeRolesAccount)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public func readPairedBridgeToken() -> String? {
         guard let raw = try? pairSecretStore?.readSecret(for: Self.pairedBridgeTokenAccount) else {
             return nil
@@ -470,15 +527,33 @@ public final class SharedTranscriptionBridge {
         return Self.isValidBridgeToken(normalized) ? normalized : nil
     }
 
-    public func readPairedBridgeTokens() -> [String] {
-        let stored = storedPairedBridgeTokens()
-        if !stored.isEmpty {
-            return stored
+    /// Returns the token paired with a specific keyboard extension.
+    /// Installations paired before multi-keyboard support only have the single legacy token: it belongs to `TalkFlow`.
+    public func pairedBridgeToken(for role: KeyboardPairingRole) -> String? {
+        let roles = storedPairedBridgeRoles()
+        if !roles.isEmpty {
+            return roles[role]
         }
-        if let single = readPairedBridgeToken() {
+        return role == .full ? readPairedBridgeToken() : nil
+    }
+
+    public func pairedKeyboardRoles() -> Set<KeyboardPairingRole> {
+        let roles = storedPairedBridgeRoles()
+        if !roles.isEmpty {
+            return Set(roles.keys)
+        }
+        return readPairedBridgeToken() == nil ? [] : [.full]
+    }
+
+    public func readPairedBridgeTokens() -> [String] {
+        var result = storedPairedBridgeTokens()
+        for token in storedPairedBridgeRoles().values.sorted() where !result.contains(token) {
+            result.append(token)
+        }
+        if result.isEmpty, let single = readPairedBridgeToken() {
             return [single]
         }
-        return []
+        return Array(result.prefix(Self.maxPairedBridgeTokens))
     }
 
     private func storedPairedBridgeTokens() -> [String] {
@@ -494,9 +569,26 @@ public final class SharedTranscriptionBridge {
         return Array(result.prefix(Self.maxPairedBridgeTokens))
     }
 
+    private func storedPairedBridgeRoles() -> [KeyboardPairingRole: String] {
+        guard let raw = try? pairSecretStore?.readSecret(for: Self.pairedBridgeRolesAccount),
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data)
+        else {
+            return [:]
+        }
+        var result: [KeyboardPairingRole: String] = [:]
+        for (key, value) in decoded {
+            let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let role = KeyboardPairingRole(rawValue: key), Self.isValidBridgeToken(normalized) else { continue }
+            result[role] = normalized
+        }
+        return result
+    }
+
     public func clearPairedBridgeToken() {
         try? pairSecretStore?.deleteSecret(for: Self.pairedBridgeTokenAccount)
         try? pairSecretStore?.deleteSecret(for: Self.pairedBridgeTokensAccount)
+        try? pairSecretStore?.deleteSecret(for: Self.pairedBridgeRolesAccount)
     }
 
     /// Per-install random 256-bit secret shared strictly between TalkFlowApp and TalkFlowKeyboard
