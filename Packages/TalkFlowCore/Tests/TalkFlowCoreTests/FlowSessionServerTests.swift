@@ -225,6 +225,16 @@ struct FlowSessionServerTests {
         #expect(SharedTranscriptionBridge.extractPairingToken(from: voice) == token)
         #expect(SharedTranscriptionBridge.extractPairingRole(from: voice) == .voice)
         #expect(SharedTranscriptionBridge.extractPairingRole(from: "TFPAIR:short") == .full)
+
+        // The app field already contains "TFPAIR:"; the keyboard must append only the payload.
+        let voiceField = "TFPAIR:" + SharedTranscriptionBridge.pairingInsertionPayload(for: token, role: .voice)
+        #expect(voiceField == "TFPAIR:\(token):voice")
+        #expect(SharedTranscriptionBridge.extractPairingToken(from: voiceField) == token)
+        #expect(SharedTranscriptionBridge.extractPairingRole(from: voiceField) == .voice)
+        let fullField = "TFPAIR:" + SharedTranscriptionBridge.pairingInsertionPayload(for: token, role: .full)
+        #expect(fullField == "TFPAIR:\(token)")
+        #expect(SharedTranscriptionBridge.extractPairingToken(from: fullField) == token)
+        #expect(SharedTranscriptionBridge.extractPairingRole(from: fullField) == .full)
     }
 
     @Test("SharedTranscriptionBridge tracks separate paired tokens per keyboard and migrates legacy pairing")

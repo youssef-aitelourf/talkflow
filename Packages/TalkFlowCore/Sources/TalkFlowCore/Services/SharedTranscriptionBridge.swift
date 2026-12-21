@@ -449,6 +449,17 @@ public final class SharedTranscriptionBridge {
         return isValidBridgeToken(candidate) ? candidate : nil
     }
 
+    /// Text the keyboard must insert right after the `TFPAIR:` prefix already present in the app field.
+    /// Never include `TFPAIR:` here: the keyboard appends to the field, it does not replace it.
+    public static func pairingInsertionPayload(for token: String, role: KeyboardPairingRole) -> String {
+        switch role {
+        case .full:
+            return token
+        case .voice:
+            return "\(token):voice"
+        }
+    }
+
     /// `TalkFlow Voix` appends `:voice` after its 64-hex token so the app can track both keyboards separately.
     public static func extractPairingRole(from text: String) -> KeyboardPairingRole {
         let marker = "TFPAIR:"
