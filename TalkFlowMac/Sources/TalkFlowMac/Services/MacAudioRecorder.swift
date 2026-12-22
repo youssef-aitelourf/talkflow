@@ -421,13 +421,15 @@ final class MacAudioRecorder {
         if let configObserver {
             NotificationCenter.default.removeObserver(configObserver)
         }
+        // Capture only the identity: AVAudioEngine is not Sendable and Xcode 26 (CI) rejects sending it.
+        let targetID = ObjectIdentifier(targetEngine)
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: targetEngine,
             queue: .main
-        ) { [weak self, weak targetEngine] _ in
-            Task { @MainActor [weak self, weak targetEngine] in
-                guard let self, let targetEngine, self.engine === targetEngine else { return }
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let engine = self.engine, ObjectIdentifier(engine) == targetID else { return }
                 self.handleConfigurationChange()
             }
         }
