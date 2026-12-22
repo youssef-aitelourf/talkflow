@@ -104,18 +104,48 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
 </plist>
 EOF
 
-SIGN_IDENTITY="${TALKFLOW_CODESIGN_IDENTITY:-TalkFlow Local Dev}"
 # CI signs from a temporary keychain and must never publish an ad-hoc build (TALKFLOW_REQUIRE_SIGNING=1).
 SIGN_KEYCHAIN="${TALKFLOW_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
-if security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null | grep -q "\"$SIGN_IDENTITY\""; then
-  echo "→ Signing TalkFlow.app with Keychain identity \"$SIGN_IDENTITY\" (persists Accessibility/Microphone permissions across rebuilds)..."
-  codesign --force --deep --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
+BUNDLE_ID="com.youssef.talkflow.mac"
+LOCAL_IDENTITY="TalkFlow Local Dev"
+
+# An Apple Development certificate comes first: macOS then ties Keychain access to the Apple team, so
+# "Always Allow" survives rebuilds. A self-signed certificate ties it to each build, which prompts every time.
+# The certificate name contains the Apple ID email, so only its hash and team are used, never its name.
+SIGN_IDENTITY="${TALKFLOW_CODESIGN_IDENTITY:-}"
+SIGN_LABEL="$SIGN_IDENTITY"
+SIGN_REQUIREMENT=()
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  APPLE_HASH="$(security find-identity -v -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null \
+    | awk '/"Apple Development: / { print $2; exit }')"
+  if [[ -n "$APPLE_HASH" ]]; then
+    TEAM_ID="$(security find-certificate -a -Z -p -c "Apple Development" "$SIGN_KEYCHAIN" \
+      | awk -v hash="$APPLE_HASH" '/^SHA-1 hash:/ { keep = ($3 == hash) } keep && /^-----BEGIN/, /^-----END/' \
+      | openssl x509 -noout -subject -nameopt multiline | awk -F' = ' '/organizationalUnitName/ { print $2; exit }')"
+    if [[ ! "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+      echo "ERROR: could not read the Apple team of the signing certificate" >&2
+      exit 1
+    fi
+    SIGN_IDENTITY="$APPLE_HASH"
+    SIGN_LABEL="Apple Development (team $TEAM_ID)"
+    # Pinned to the team, not to one certificate: permissions and updates survive its yearly renewal.
+    SIGN_REQUIREMENT=("-r=designated => identifier \"$BUNDLE_ID\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"")
+  else
+    SIGN_IDENTITY="$LOCAL_IDENTITY"
+    SIGN_LABEL="$LOCAL_IDENTITY"
+  fi
+fi
+
+if security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null | grep -qF -e "\"$SIGN_IDENTITY\"" -e " $SIGN_IDENTITY "; then
+  echo "→ Signing TalkFlow.app with $SIGN_LABEL..."
+  codesign --force --deep --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --identifier "$BUNDLE_ID" \
+    ${SIGN_REQUIREMENT[@]+"${SIGN_REQUIREMENT[@]}"} "$APP_BUNDLE"
 elif [[ "${TALKFLOW_REQUIRE_SIGNING:-0}" == "1" ]]; then
-  echo "ERROR: signing identity \"$SIGN_IDENTITY\" not found in $SIGN_KEYCHAIN" >&2
+  echo "ERROR: signing identity \"$SIGN_LABEL\" not found in $SIGN_KEYCHAIN" >&2
   exit 1
 else
-  echo "→ Ad-hoc signing TalkFlow.app (tip: create a '$SIGN_IDENTITY' Code Signing cert in Keychain to persist Accessibility across rebuilds)..."
-  codesign --force --deep --sign - --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
+  echo "→ Ad-hoc signing TalkFlow.app (tip: create an Apple Development certificate in Xcode to keep permissions across rebuilds)..."
+  codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 fi
 
 echo "✓ Built $APP_BUNDLE"
