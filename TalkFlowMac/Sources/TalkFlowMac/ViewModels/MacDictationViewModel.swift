@@ -748,6 +748,8 @@ final class MacDictationViewModel {
             syncHUDVisibility()
         case .copiedToClipboardOnly:
             showToast("Copié — fais ⌘V (active Accessibilité pour coller auto)", isError: false)
+        case .copiedAppChanged:
+            showToast("Copié — app changée", isError: false)
         case .blockedSecureField:
             showToast("Copié — champ sécurisé, collage bloqué", isError: false)
         }

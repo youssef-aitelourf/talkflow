@@ -17,6 +17,7 @@ final class TextInjector {
         case pastedDirectly
         case copiedToClipboardOnly
         case blockedSecureField
+        case copiedAppChanged
     }
 
     private enum PasteboardRepresentation {
@@ -31,6 +32,7 @@ final class TextInjector {
 
     private static let logger = Logger(subsystem: "com.youssef.talkflow.mac", category: "TextInjector")
     private static let maxAncestorDepth = 40
+    private static let ancestorWalkBudget: Duration = .milliseconds(300)
     private static let axMessagingTimeout: Float = 0.25
     /// Longer than the read timeout: a write that times out may still land, and pasting on top would duplicate it.
     private static let axWriteTimeout: Float = 3
@@ -64,6 +66,7 @@ final class TextInjector {
 
     func inject(_ text: String) -> InjectionResult {
         let pasteboard = NSPasteboard.general
+        let initialFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
         guard Self.isAccessibilityTrusted else {
             pasteboard.clearContents()
@@ -91,6 +94,19 @@ final class TextInjector {
             Self.logger.notice("path=ax-unconfirmed-paste bundle=\(bundleID, privacy: .public)")
         case .unavailable:
             Self.logger.notice("path=paste bundle=\(bundleID, privacy: .public) reason=ax-unavailable")
+        }
+
+        // The Accessibility work above can take a while on a slow app: re-validate right before pasting,
+        // since the synthetic Cmd+V goes to whatever is focused at that moment.
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == initialFrontPID else {
+            copyToClipboardOnly(text)
+            Self.logger.notice("path=copied-front-app-changed")
+            return .copiedAppChanged
+        }
+        if isFocusedElementSecureTextField() {
+            copyToClipboardOnly(text)
+            Self.logger.notice("path=secure")
+            return .blockedSecureField
         }
 
         // Tier 2: Automatic Cmd+V with bounded clipboard snapshot & cancellable restore
@@ -222,7 +238,8 @@ final class TextInjector {
     private func ancestorRoles(of element: AXUIElement) -> [String] {
         var roles: [String] = []
         var current = element
-        for _ in 0..<Self.maxAncestorDepth {
+        let deadline = ContinuousClock.now + Self.ancestorWalkBudget
+        for _ in 0..<Self.maxAncestorDepth where ContinuousClock.now < deadline {
             var roleRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &roleRef) == .success,
                let role = roleRef as? String
