@@ -33,7 +33,7 @@ Procédure pour livrer un changement de `feat/<nom>` (ou `fix/<nom>`) jusqu’à
 3. **Committer, pousser et ouvrir la PR**
    - Pousser sur `origin <branche>`.
    - Ouvrir la PR vers `main` avec un résumé des changements et résultats locaux.
-   - Attendre que les 3 checks GitHub Actions parallèles (`core-tests`, `ui-tests` : `TalkFlowUITests` simulateur, `build-ipa`) soient verts et sans conflit.
+   - Attendre que les 4 checks GitHub Actions parallèles (`core-tests`, `ui-tests` : `TalkFlowUITests` simulateur, `build-ipa`, `build-mac`) soient verts et sans conflit.
 
 4. **Merger dans `main` (déclenche SideStore)**
    - Une fois la CI verte et `mergeability == mergeable`, merger la PR dans `main`.
@@ -43,4 +43,4 @@ Procédure pour livrer un changement de `feat/<nom>` (ou `fix/<nom>`) jusqu’à
    ```bash
    git checkout main && git pull --ff-only origin main && git branch -d <branche>
    ```
-   Si `TalkFlowCore` ou `TalkFlowMac` a changé, enchaîner avec `.agents/skills/build-install-mac.md`.
+   Si `TalkFlowCore` ou `TalkFlowMac` a changé, la CI publie la nouvelle version Mac, à installer depuis le menu de TalkFlow ; en local, suivre `.agents/skills/build-install-mac.md`.

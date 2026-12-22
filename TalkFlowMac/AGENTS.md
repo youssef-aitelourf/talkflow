@@ -1,6 +1,6 @@
 # `TalkFlowMac` — règles de zone (macOS)
 
-App macOS 14+ (barre des menus, pilule flottante, fenêtre Hub) construite en **SwiftPM en local uniquement** (non compilée par la CI iOS `.github/workflows/build-ipa.yml`).
+App macOS 14+ (barre des menus, pilule flottante, fenêtre Hub) construite en **SwiftPM**, en local ou par le job `build-mac` de `.github/workflows/build-ipa.yml`.
 
 ## Règles spécifiques
 - **Pilule flottante (`FloatingHUDController.swift`)** :
@@ -16,6 +16,9 @@ App macOS 14+ (barre des menus, pilule flottante, fenêtre Hub) construite en **
   - `MacMeetingAudioPreparer` : transcodage AAC mono 16 kHz / 32 kbps par tranches de 15 min avec annulation via `withTaskCancellationHandler` + flag atomique.
   - `MacMeetingExporter` : exports natifs Word (`.docx` via `NSAttributedString.DocumentType.officeOpenXML`), PDF A4 (CoreText), Markdown (`.md`) et Texte brut sans marqueurs (`.txt`), tous pilotés par `includeTableOfContents`.
   - À la déconnexion (`clearServerSession()`), purger `MeetingRecordStore` (`clearForLogout()`).
+- **Mises à jour (`MacUpdater.swift`, `MacUpdatePolicy` dans le Core)** :
+  - Lit `mac.json` puis `TalkFlow-mac.zip` sur la release `latest` ; URL codées en dur, installation uniquement sur clic, refusée pendant une dictée ou une réunion.
+  - Ne jamais affaiblir ni contourner les contrôles : taille + SHA-256, signature conforme à l’exigence de l’app en cours, bundle ID, version strictement supérieure.
 - **Signature locale** : `./scripts/build-mac-app.sh --install` signe automatiquement avec l’identité Trousseau `TalkFlow Local Dev` afin de conserver les permissions Micro et Accessibilité entre les rebuilds.
 
 ## Vérification & installation

@@ -5,8 +5,25 @@ import TalkFlowCore
 @MainActor
 final class TalkFlowMacAppDelegate: NSObject, NSApplicationDelegate {
     let viewModel = MacDictationViewModel()
-    lazy var meetingViewModel = MacMeetingViewModel(dictationViewModel: viewModel)
+    /// Backing store so the update guard can inspect the meeting model without creating it.
+    private var createdMeetingViewModel: MacMeetingViewModel?
+    var meetingViewModel: MacMeetingViewModel {
+        if let createdMeetingViewModel { return createdMeetingViewModel }
+        let created = MacMeetingViewModel(dictationViewModel: viewModel)
+        createdMeetingViewModel = created
+        return created
+    }
+    let updater = MacUpdater()
     private var hudController: FloatingHUDController?
+
+    /// An update must never interrupt a dictation or a meeting being processed.
+    private var isIdleForUpdate: Bool {
+        guard viewModel.state == .idle, viewModel.retryingPendingID == nil else { return false }
+        if let meeting = createdMeetingViewModel, meeting.isProcessing || meeting.isReconciling {
+            return false
+        }
+        return true
+    }
 
     /// The real Hub `NSWindow`, resolved from the SwiftUI view hierarchy (see `HubWindowAccessor`).
     private weak var hubWindow: NSWindow?
@@ -26,6 +43,9 @@ final class TalkFlowMacAppDelegate: NSObject, NSApplicationDelegate {
         hudController = hud
         viewModel.attachHUD(hud)
         viewModel.startServices()
+
+        updater.canInstall = { [weak self] in self?.isIdleForUpdate ?? false }
+        updater.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -149,6 +169,7 @@ struct TalkFlowMacApp: App {
             MainWindowView(
                 viewModel: appDelegate.viewModel,
                 meetingViewModel: appDelegate.meetingViewModel,
+                updater: appDelegate.updater,
                 onWindowResolved: { window in
                     appDelegate.registerHubWindow(window)
                 }
@@ -309,10 +330,43 @@ struct TalkFlowMacApp: App {
 
         Divider()
 
+        updateMenuItems
+
         Button("Quitter TalkFlow") {
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q", modifiers: .command)
+    }
+}
+
+extension TalkFlowMacApp {
+    @ViewBuilder
+    fileprivate var updateMenuItems: some View {
+        let updater = appDelegate.updater
+        if updater.isSupported {
+            switch updater.state {
+            case .downloading, .installing, .checking:
+                Button(updater.statusDescription) {}
+                    .disabled(true)
+            case .available(let manifest):
+                Button("Mettre à jour vers \(manifest.version)…") {
+                    Task { await updater.installUpdate() }
+                }
+            case .failed(let message):
+                Button(message) {}
+                    .disabled(true)
+                checkForUpdateButton(updater)
+            case .idle, .upToDate:
+                checkForUpdateButton(updater)
+            }
+            Divider()
+        }
+    }
+
+    private func checkForUpdateButton(_ updater: MacUpdater) -> some View {
+        Button("Rechercher une mise à jour…") {
+            Task { await updater.check(userInitiated: true) }
+        }
     }
 }
 

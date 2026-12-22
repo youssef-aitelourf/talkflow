@@ -162,8 +162,98 @@ jobs:
             build/source.json
           retention-days: 30
 
+  # Compiles the Mac app on every run. It is signed and published only from main, once the signing secrets exist.
+  build-mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    outputs:
+      signed: ${{ steps.cert.outputs.signed }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using ${XCODE_APP}"
+          sudo xcode-select -s "${XCODE_APP}"
+          xcodebuild -version
+
+      - name: Import signing certificate
+        id: cert
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: |
+          if [ -z "${MAC_CERT_P12_BASE64}" ]; then
+            echo "::warning::MAC_CERT_P12_BASE64 is not set: the Mac app is built but not published."
+            exit 0
+          fi
+          KEYCHAIN="${RUNNER_TEMP}/talkflow-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          CERT="${RUNNER_TEMP}/talkflow-signing.p12"
+          trap 'rm -f "${CERT}"' EXIT
+          printf '%s' "${MAC_CERT_P12_BASE64}" | base64 --decode > "${CERT}"
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
+          security set-keychain-settings -lut 3600 "${KEYCHAIN}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
+          security import "${CERT}" -k "${KEYCHAIN}" -f pkcs12 -P "${MAC_CERT_PASSWORD}" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}" >/dev/null
+          security list-keychains -d user -s "${KEYCHAIN}" login.keychain-db
+          echo "TALKFLOW_KEYCHAIN=${KEYCHAIN}" >> "${GITHUB_ENV}"
+          echo "TALKFLOW_REQUIRE_SIGNING=1" >> "${GITHUB_ENV}"
+          echo "signed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Build TalkFlow.app
+        env:
+          APP_VERSION: "0.3.${{ github.run_number }}"
+          BUILD_NUMBER: "${{ github.run_number }}"
+        run: ./scripts/build-mac-app.sh
+
+      # Same requirement as the installed app: the updater rejects anything else, and macOS keeps the
+      # Microphone and Accessibility permissions only for this identity.
+      - name: Verify signature and package
+        if: steps.cert.outputs.signed == 'true'
+        env:
+          APP_VERSION: "0.3.${{ github.run_number }}"
+          BUILD_NUMBER: "${{ github.run_number }}"
+        run: |
+          codesign --verify --strict --deep \
+            -R='identifier "com.youssef.talkflow.mac" and certificate root = H"0647d4c74b364577f277102ad1061ea97142ca9d"' \
+            build/macos/TalkFlow.app
+          mkdir -p build/mac-release
+          ditto -c -k --keepParent build/macos/TalkFlow.app build/mac-release/TalkFlow-mac.zip
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          out = pathlib.Path("build/mac-release")
+          data = (out / "TalkFlow-mac.zip").read_bytes()
+          (out / "mac.json").write_text(json.dumps({
+              "version": os.environ["APP_VERSION"],
+              "build": os.environ["BUILD_NUMBER"],
+              "sha256": hashlib.sha256(data).hexdigest(),
+              "size": len(data),
+          }) + "\n")
+          PY
+          cat build/mac-release/mac.json
+
+      - name: Upload Mac app artifacts
+        if: steps.cert.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TalkFlow-Mac
+          path: build/mac-release
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Delete signing keychain
+        if: always() && steps.cert.outputs.signed == 'true'
+        run: security delete-keychain "${TALKFLOW_KEYCHAIN}" || true
+
   publish-release:
-    needs: [core-tests, ui-tests, build-ipa]
+    needs: [core-tests, ui-tests, build-ipa, build-mac]
+    # A Mac failure never blocks the iPhone release: the previous Mac assets simply stay in place.
     # `ui-tests` is skipped on a plain push to main; when it does run, it must pass before publishing.
     if: >-
       !cancelled()
@@ -188,6 +278,13 @@ jobs:
           name: TalkFlow-IPA
           path: build
 
+      - name: Download Mac app artifacts
+        if: needs.build-mac.result == 'success' && needs.build-mac.outputs.signed == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: TalkFlow-Mac
+          path: build/mac-release
+
       - name: Publish rolling latest release for SideStore auto-updates
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -197,6 +294,8 @@ jobs:
           files: |
             build/TalkFlow.ipa
             build/source.json
+            build/mac-release/TalkFlow-mac.zip
+            build/mac-release/mac.json
             TalkFlowApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
           body: |
             Dernière version vérifiée (`v0.3.${{ github.run_number }}`).

@@ -105,9 +105,14 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
 EOF
 
 SIGN_IDENTITY="${TALKFLOW_CODESIGN_IDENTITY:-TalkFlow Local Dev}"
-if security find-identity -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -q "\"$SIGN_IDENTITY\""; then
+# CI signs from a temporary keychain and must never publish an ad-hoc build (TALKFLOW_REQUIRE_SIGNING=1).
+SIGN_KEYCHAIN="${TALKFLOW_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
+if security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null | grep -q "\"$SIGN_IDENTITY\""; then
   echo "→ Signing TalkFlow.app with Keychain identity \"$SIGN_IDENTITY\" (persists Accessibility/Microphone permissions across rebuilds)..."
-  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
+  codesign --force --deep --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
+elif [[ "${TALKFLOW_REQUIRE_SIGNING:-0}" == "1" ]]; then
+  echo "ERROR: signing identity \"$SIGN_IDENTITY\" not found in $SIGN_KEYCHAIN" >&2
+  exit 1
 else
   echo "→ Ad-hoc signing TalkFlow.app (tip: create a '$SIGN_IDENTITY' Code Signing cert in Keychain to persist Accessibility across rebuilds)..."
   codesign --force --deep --sign - --identifier "com.youssef.talkflow.mac" "$APP_BUNDLE"
