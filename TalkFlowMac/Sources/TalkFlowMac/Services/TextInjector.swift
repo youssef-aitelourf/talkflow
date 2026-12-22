@@ -66,7 +66,7 @@ final class TextInjector {
 
     func inject(_ text: String) -> InjectionResult {
         let pasteboard = NSPasteboard.general
-        let initialFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let initialFocusPID = Self.liveFocusedPID()
 
         guard Self.isAccessibilityTrusted else {
             pasteboard.clearContents()
@@ -96,19 +96,6 @@ final class TextInjector {
             Self.logger.notice("path=paste bundle=\(bundleID, privacy: .public) reason=ax-unavailable")
         }
 
-        // The Accessibility work above can take a while on a slow app: re-validate right before pasting,
-        // since the synthetic Cmd+V goes to whatever is focused at that moment.
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == initialFrontPID else {
-            copyToClipboardOnly(text)
-            Self.logger.notice("path=copied-front-app-changed")
-            return .copiedAppChanged
-        }
-        if isFocusedElementSecureTextField() {
-            copyToClipboardOnly(text)
-            Self.logger.notice("path=secure")
-            return .blockedSecureField
-        }
-
         // Tier 2: Automatic Cmd+V with bounded clipboard snapshot & cancellable restore
         let savedItems: [[(NSPasteboard.PasteboardType, PasteboardRepresentation)]]
         if restoreTask != nil,
@@ -120,6 +107,20 @@ final class TextInjector {
         } else {
             savedItems = snapshotPasteboard(pasteboard)
         }
+
+        // Last check before pasting: the Accessibility calls and the clipboard snapshot above can block, and the
+        // synthetic Cmd+V goes to whatever is focused now. Keep slow work out of the lines below.
+        guard Self.liveFocusedPID() == initialFocusPID else {
+            copyToClipboardOnly(text)
+            Self.logger.notice("path=copied-front-app-changed")
+            return .copiedAppChanged
+        }
+        if isFocusedElementSecureTextField() {
+            copyToClipboardOnly(text)
+            Self.logger.notice("path=secure")
+            return .blockedSecureField
+        }
+
         restoreTask?.cancel()
         restoreTask = nil
 
@@ -267,6 +268,22 @@ final class TextInjector {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: frameworksURL.path)) ?? []
         Self.frameworkNamesCache[key] = names
         return names
+    }
+
+    /// PID owning the keyboard focus, read live from Accessibility. `NSWorkspace.frontmostApplication` only refreshes
+    /// when the main run loop turns, so it stays stale during `inject`; it is used only when AX gives no answer.
+    private static func liveFocusedPID() -> pid_t? {
+        let systemWide = AXUIElementCreateSystemWide()
+        var appRef: CFTypeRef?
+        var pid: pid_t = 0
+        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
+           let appRef,
+           CFGetTypeID(appRef) == AXUIElementGetTypeID(),
+           AXUIElementGetPid(unsafeDowncast(appRef, to: AXUIElement.self), &pid) == .success
+        {
+            return pid
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier
     }
 
     private func isFocusedElementSecureTextField() -> Bool {
