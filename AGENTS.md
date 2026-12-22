@@ -46,7 +46,7 @@ Lire **uniquement** les fichiers concernés par ta tâche avant de modifier quoi
 - Touche à `scripts/` ou aux dictionnaires → lire [`scripts/AGENTS.md`](scripts/AGENTS.md)
 
 ### Règles transverses (`.agents/rules/`)
-- Rôles Orchestrateur / Implémenteur : [`.agents/rules/agents-roles.md`](.agents/rules/agents-roles.md)
+- Rôles Orchestrateur / Implémenteur : [`.agents/rules/agents-roles.md`](.agents/rules/agents-roles.md) (orchestrateur : Claude Opus ou Gemini 4 Neon, au choix de l’utilisateur ; implémenteur : Claude Sonnet 5.5, `claude-sonnet-5-5`)
 - Cycle Git, PR, CI et SideStore : [`.agents/rules/git-ci-sidestore.md`](.agents/rules/git-ci-sidestore.md)
 - Sécurité, secrets, pont SideStore & vie privée : [`.agents/rules/security-privacy.md`](.agents/rules/security-privacy.md)
 - Logs obligatoires pour commandes longues (`tee`) : [`.agents/rules/logging.md`](.agents/rules/logging.md)

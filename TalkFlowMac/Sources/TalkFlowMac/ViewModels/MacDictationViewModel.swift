@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Foundation
 import Observation
+import os
 import ServiceManagement
 import TalkFlowCore
 import UniformTypeIdentifiers
@@ -736,6 +737,8 @@ final class MacDictationViewModel {
            frontPID != targetPID
         {
             textInjector.copyToClipboardOnly(text)
+            Logger(subsystem: "com.youssef.talkflow.mac", category: "TextInjector")
+                .notice("path=copied-front-app-changed")
             showToast("Copié — app changée", isError: false)
             return
         }
@@ -745,6 +748,8 @@ final class MacDictationViewModel {
             syncHUDVisibility()
         case .copiedToClipboardOnly:
             showToast("Copié — fais ⌘V (active Accessibilité pour coller auto)", isError: false)
+        case .copiedAppChanged:
+            showToast("Copié — app changée", isError: false)
         case .blockedSecureField:
             showToast("Copié — champ sécurisé, collage bloqué", isError: false)
         }
