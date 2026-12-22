@@ -19,7 +19,7 @@ App macOS 14+ (barre des menus, pilule flottante, fenêtre Hub) construite en **
 - **Mises à jour (`MacUpdater.swift`, `MacUpdatePolicy` dans le Core)** :
   - Lit `mac.json` puis `TalkFlow-mac.zip` sur la release `latest` ; URL codées en dur, installation uniquement sur clic, refusée pendant une dictée ou une réunion.
   - Ne jamais affaiblir ni contourner les contrôles : taille + SHA-256, signature conforme à l’exigence de l’app en cours, bundle ID, version strictement supérieure.
-- **Signature locale** : `./scripts/build-mac-app.sh --install` signe automatiquement avec l’identité Trousseau `TalkFlow Local Dev` afin de conserver les permissions Micro et Accessibilité entre les rebuilds.
+- **Signature locale** : `./scripts/build-mac-app.sh --install` signe avec le certificat `Apple Development` (sinon `TalkFlow Local Dev`) afin de conserver Micro et Accessibilité entre les rebuilds. Seul le certificat Apple évite aussi l’invite du Trousseau à chaque build. Ne jamais afficher le nom du certificat : il contient l’e-mail du compte Apple.
 
 ## Vérification & installation
 ```bash

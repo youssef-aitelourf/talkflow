@@ -37,7 +37,7 @@ swift test --package-path Packages/TalkFlowCore
 ```bash
 ./scripts/build-mac-app.sh --install
 ```
-*(Signe automatiquement avec le certificat Trousseau `TalkFlow Local Dev` s'il existe afin de conserver Accessibilité et Micro entre les rebuilds.)*
+*(Signe avec le certificat `Apple Development` créé dans Xcode s'il existe, sinon avec `TalkFlow Local Dev`. Le premier conserve aussi l'accès au Trousseau entre les rebuilds.)*
 
 ### Générer le projet Xcode iOS
 ```bash

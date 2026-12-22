@@ -262,6 +262,10 @@ jobs:
       && (needs.ui-tests.result == 'success' || needs.ui-tests.result == 'skipped')
       && github.event_name != 'pull_request'
       && github.ref == 'refs/heads/main'
+    # Two merges in a row must not replace the same release files at the same time.
+    concurrency:
+      group: publish-latest-release
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
