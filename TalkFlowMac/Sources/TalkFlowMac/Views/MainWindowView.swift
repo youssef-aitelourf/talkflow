@@ -31,6 +31,7 @@ enum MacSidebarTab: String, CaseIterable, Identifiable {
 struct MainWindowView: View {
     @Bindable var viewModel: MacDictationViewModel
     @Bindable var meetingViewModel: MacMeetingViewModel
+    let updater: MacUpdater
     /// Reports the real hosting `NSWindow` (close observation, Dock policy, full screen).
     var onWindowResolved: ((NSWindow) -> Void)?
     @State private var selectedTab: MacSidebarTab = .home
@@ -55,7 +56,7 @@ struct MainWindowView: View {
             case .dictionary:
                 MacDictionaryTabView(viewModel: viewModel)
             case .settings:
-                MacSettingsTabView(viewModel: viewModel)
+                MacSettingsTabView(viewModel: viewModel, updater: updater)
             }
         }
         .background(
@@ -893,6 +894,7 @@ private struct MacDictionaryTabView: View {
 
 private struct MacSettingsTabView: View {
     @Bindable var viewModel: MacDictationViewModel
+    let updater: MacUpdater
     @State private var launchAtLogin = false
     @State private var serverURLDraft = TranscriptionSettings.defaultTalkflowServerBaseURL
     @State private var serverEmail = ""
@@ -952,6 +954,8 @@ private struct MacSettingsTabView: View {
                 .lineLimit(2...4)
             }
 
+            updatesSection
+
             Section("Système & Permissions") {
                 Toggle("Ouvrir TalkFlow au démarrage du Mac", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, newValue in
@@ -1005,6 +1009,38 @@ private struct MacSettingsTabView: View {
                 await viewModel.refreshServerAccount()
             }
         }
+    }
+
+    private var updatesSection: some View {
+        Section("Mises à jour") {
+            LabeledContent("Version actuelle", value: updater.currentVersion)
+            if updater.isSupported {
+                LabeledContent("État") {
+                    Text(updater.statusDescription)
+                        .foregroundStyle(updateStatusIsError ? Color.orange : Color.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+                if let manifest = updater.availableManifest {
+                    Button("Mettre à jour vers \(manifest.version)…") {
+                        Task { await updater.installUpdate() }
+                    }
+                } else {
+                    Button("Rechercher une mise à jour") {
+                        Task { await updater.check(userInitiated: true) }
+                    }
+                    .disabled(updater.isBusy)
+                }
+            } else {
+                Text("Les mises à jour automatiques ne sont disponibles que dans l'app installée.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var updateStatusIsError: Bool {
+        if case .failed = updater.state { return true }
+        return false
     }
 
     private var accountSection: some View {

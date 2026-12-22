@@ -1,6 +1,8 @@
 # Skill : Compiler, installer et relancer `TalkFlow.app` (macOS)
 
-Procédure de mise à jour locale de l’application macOS (non gérée par la CI iOS).
+Procédure de mise à jour locale de l’application macOS, pour tester une branche. Les versions de `main` sont compilées et signées par la CI (job `build-mac`), puis proposées dans l’app (« Mettre à jour vers X.Y.Z… »).
+
+La CI signe avec les secrets GitHub `MAC_CERT_P12_BASE64` et `MAC_CERT_PASSWORD` (export `.p12` de `TalkFlow Local Dev`). Sans eux, elle compile l’app sans la publier. Une version locale (`0.2.0`) se voit toujours proposer la dernière version publiée.
 
 ## Étapes
 
