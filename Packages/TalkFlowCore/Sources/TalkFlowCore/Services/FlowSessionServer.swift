@@ -11,11 +11,26 @@ public struct FlowHealthResponse: Codable, Equatable, Sendable {
     public let active: Bool
     public let status: FlowSessionStatus
     public let elapsedSeconds: Int
+    /// Music standby is ready: the keyboard should prefer the host for recording.
+    public let recordsWithMusic: Bool
 
-    public init(active: Bool, status: FlowSessionStatus, elapsedSeconds: Int = 0) {
+    public init(active: Bool, status: FlowSessionStatus, elapsedSeconds: Int = 0, recordsWithMusic: Bool = false) {
         self.active = active
         self.status = status
         self.elapsedSeconds = elapsedSeconds
+        self.recordsWithMusic = recordsWithMusic
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case active, status, elapsedSeconds, recordsWithMusic
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.active = try container.decode(Bool.self, forKey: .active)
+        self.status = try container.decode(FlowSessionStatus.self, forKey: .status)
+        self.elapsedSeconds = try container.decode(Int.self, forKey: .elapsedSeconds)
+        self.recordsWithMusic = try container.decodeIfPresent(Bool.self, forKey: .recordsWithMusic) ?? false
     }
 }
 

@@ -164,7 +164,7 @@ struct DictationView: View {
         HStack(spacing: 8) {
             modelPill
 
-            if viewModel.isBackgroundSessionActive && viewModel.state == .idle {
+            if viewModel.isBackgroundSessionActive && viewModel.state == .idle && !viewModel.settings.keepMusicPlaying {
                 Button {
                     viewModel.stopBackgroundAudioEngine()
                 } label: {
