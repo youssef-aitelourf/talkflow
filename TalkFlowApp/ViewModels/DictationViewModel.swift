@@ -4,6 +4,26 @@ import Observation
 import TalkFlowCore
 import UIKit
 
+/// Result of the last keyboard-triggered recording start in music-standby mode. `failure` is the NSError domain/code.
+struct MusicStartOutcome: Codable, Equatable {
+    var failure: String?
+    var date: Date
+    var inBackground: Bool
+
+    private static let defaultsKey = "talkflow.keepMusic.lastStartOutcome"
+
+    static func load() -> MusicStartOutcome? {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey) else { return nil }
+        return try? JSONDecoder().decode(MusicStartOutcome.self, from: data)
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+    }
+}
+
 enum DictationState: Equatable {
     case idle
     case recording
@@ -62,6 +82,8 @@ final class DictationViewModel {
     private(set) var setupStatus: SetupStatus = SetupStatus()
     private(set) var pairedKeyboardRoles: Set<KeyboardPairingRole> = []
     private(set) var isBackgroundSessionActive: Bool = false
+    /// Outcome of the last keyboard start in "Garder ma musique" mode (no dictated text), shown in Settings.
+    private(set) var lastMusicStartOutcome: MusicStartOutcome? = MusicStartOutcome.load()
     private var didAutoPromptKeyboardPairing = false
 
     private static let onboardingDismissedKey = "talkflow.onboardingDismissed.v1"
@@ -187,7 +209,17 @@ final class DictationViewModel {
             history = historyStore.purgeExpired()
             Task { await refreshServerHistory(force: true) }
         }
-        if oldValue.backgroundSessionDuration != settings.backgroundSessionDuration {
+        if oldValue.keepMusicPlaying != settings.keepMusicPlaying {
+            if settings.keepMusicPlaying {
+                activateBackgroundBridge()
+            } else if state != .recording {
+                // Stops the standby first, then the existing session logic applies.
+                stopBackgroundAudioEngine()
+                if settings.backgroundSessionDuration.keepsSessionWarm {
+                    activateBackgroundBridge()
+                }
+            }
+        } else if oldValue.backgroundSessionDuration != settings.backgroundSessionDuration, !settings.keepMusicPlaying {
             if settings.backgroundSessionDuration.keepsSessionWarm {
                 activateBackgroundBridge()
             } else if state != .recording {
@@ -367,6 +399,22 @@ final class DictationViewModel {
         syncKeyboardTranscriptionConfig()
         syncKeyboardHistory()
         ensureFlowServerRunning()
+        if settings.keepMusicPlaying, AudioRecorderService.consumeInterruptedStandbyStart() {
+            // Turning the setting off re-runs the regular session logic (see `settings.didSet`).
+            recordMusicStartOutcome(failure: "l'audio a bloqué, option désactivée")
+            settings.keepMusicPlaying = false
+            return
+        }
+        if settings.keepMusicPlaying {
+            idleShutdownTask?.cancel()
+            idleShutdownTask = nil
+            if audioRecorder.isEngineWarm && state != .recording {
+                audioRecorder.shutdownBackgroundEngine()
+            }
+            let standbyReady = audioRecorder.ensureMusicStandby()
+            isBackgroundSessionActive = flowServer?.isRunning == true && standbyReady
+            return
+        }
         guard settings.backgroundSessionDuration.keepsSessionWarm else {
             if state != .recording {
                 audioRecorder.shutdownBackgroundEngine()
@@ -393,9 +441,26 @@ final class DictationViewModel {
         let server = FlowSessionServer(authToken: authToken, additionalAuthTokens: additionalTokens, handler: handler)
         try? server.start()
         flowServer = server
-        if settings.backgroundSessionDuration.keepsSessionWarm && audioRecorder.isEngineWarm {
+        if settings.keepMusicPlaying {
+            isBackgroundSessionActive = server.isRunning && audioRecorder.isMusicStandbyActive
+        } else if settings.backgroundSessionDuration.keepsSessionWarm && audioRecorder.isEngineWarm {
             isBackgroundSessionActive = server.isRunning
         }
+    }
+
+    /// The audio session stays up between dictations: "Garder ma musique" (standby) or a timed warm session.
+    private var keepsAudioWarm: Bool {
+        settings.keepMusicPlaying || settings.backgroundSessionDuration.keepsSessionWarm
+    }
+
+    private func recordMusicStartOutcome(failure: String?) {
+        let outcome = MusicStartOutcome(
+            failure: failure,
+            date: Date(),
+            inBackground: UIApplication.shared.applicationState != .active
+        )
+        outcome.save()
+        lastMusicStartOutcome = outcome
     }
 
     func stopBackgroundAudioEngine() {
@@ -417,7 +482,7 @@ final class DictationViewModel {
     private func resetIdleShutdownTimer() {
         idleShutdownTask?.cancel()
         idleShutdownTask = nil
-        guard let timeout = settings.backgroundSessionDuration.timeoutSeconds else {
+        guard !settings.keepMusicPlaying, let timeout = settings.backgroundSessionDuration.timeoutSeconds else {
             return
         }
         idleShutdownTask = Task { [weak self] in
@@ -449,11 +514,15 @@ final class DictationViewModel {
             try audioRecorder.startRecording(
                 maxDurationSeconds: settings.maxRecordingSeconds,
                 allowBackgroundWithoutWarmStart: true,
-                mixWithOthers: settings.backgroundSessionDuration.keepsSessionWarm
+                mixWithOthers: settings.backgroundSessionDuration.keepsSessionWarm,
+                musicStandby: settings.keepMusicPlaying
             ) { [weak self] reason in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if reason == .initialSilence {
+                        if self.settings.keepMusicPlaying {
+                            self.recordMusicStartOutcome(failure: "aucune voix reçue")
+                        }
                         self.handleRemoteCancel()
                     } else {
                         _ = await self.handleRemoteStopAndTranscribe()
@@ -462,9 +531,20 @@ final class DictationViewModel {
             }
             state = .recording
             resetIdleShutdownTimer()
+            if settings.keepMusicPlaying { recordMusicStartOutcome(failure: nil) }
             return FlowActionResponse(ok: true)
         } catch {
-            isBackgroundSessionActive = false
+            if settings.keepMusicPlaying {
+                // The standby stays up; only the capture failed.
+                isBackgroundSessionActive = flowServer?.isRunning == true && audioRecorder.isMusicStandbyActive
+                if case AudioRecorderError.failedToStartRecording(let details) = error {
+                    recordMusicStartOutcome(failure: details)
+                } else {
+                    recordMusicStartOutcome(failure: error.localizedDescription)
+                }
+            } else {
+                isBackgroundSessionActive = false
+            }
             return FlowActionResponse(ok: false, error: error.localizedDescription, needsForeground: true)
         }
     }
@@ -482,13 +562,15 @@ final class DictationViewModel {
             return FlowActionResponse(ok: false, error: "Aucun enregistrement actif")
         }
 
-        let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
+        let keepWarm = keepsAudioWarm
         let captured: CapturedAudio
         do {
             captured = try audioRecorder.stopRecording(keepEngineWarm: keepWarm)
         } catch {
             state = .idle
             if !keepWarm { stopBackgroundAudioEngine() }
+            // iOS can accept the start and still deliver no samples to a background app.
+            if settings.keepMusicPlaying { recordMusicStartOutcome(failure: "aucun son reçu") }
             return FlowActionResponse(ok: false, error: error.localizedDescription)
         }
         if !keepWarm {
@@ -577,7 +659,7 @@ final class DictationViewModel {
     }
 
     func handleRemoteCancel() {
-        let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
+        let keepWarm = keepsAudioWarm
         if state == .recording {
             audioRecorder.cancelRecording(keepEngineWarm: keepWarm)
             state = .idle
@@ -805,7 +887,8 @@ final class DictationViewModel {
             try audioRecorder.startRecording(
                 maxDurationSeconds: settings.maxRecordingSeconds,
                 allowBackgroundWithoutWarmStart: false,
-                mixWithOthers: settings.backgroundSessionDuration.keepsSessionWarm
+                mixWithOthers: settings.backgroundSessionDuration.keepsSessionWarm,
+                musicStandby: settings.keepMusicPlaying
             ) { [weak self] reason in
                 guard let self else { return }
                 if reason == .initialSilence {
@@ -815,9 +898,10 @@ final class DictationViewModel {
                     self.stopAndTranscribe()
                 }
             }
-            isBackgroundSessionActive = settings.backgroundSessionDuration.keepsSessionWarm
-                && flowServer?.isRunning == true
-                && audioRecorder.isEngineWarm
+            isBackgroundSessionActive = flowServer?.isRunning == true
+                && (settings.keepMusicPlaying
+                    ? audioRecorder.isMusicStandbyActive
+                    : settings.backgroundSessionDuration.keepsSessionWarm && audioRecorder.isEngineWarm)
             state = .recording
             resetIdleShutdownTimer()
             triggerImpactHaptic(style: .medium)
@@ -829,7 +913,7 @@ final class DictationViewModel {
 
     func cancelRecording() {
         guard state == .recording else { return }
-        let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
+        let keepWarm = keepsAudioWarm
         audioRecorder.cancelRecording(keepEngineWarm: keepWarm)
         if !keepWarm {
             stopBackgroundAudioEngine()
@@ -841,7 +925,7 @@ final class DictationViewModel {
 
     func stopAndTranscribe() {
         guard state == .recording else { return }
-        let keepWarm = settings.backgroundSessionDuration.keepsSessionWarm
+        let keepWarm = keepsAudioWarm
 
         do {
             let captured = try audioRecorder.stopRecording(keepEngineWarm: keepWarm)

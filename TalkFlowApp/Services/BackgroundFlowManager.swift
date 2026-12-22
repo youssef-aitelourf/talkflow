@@ -19,10 +19,12 @@ final class FlowSessionBridgeHandler: FlowSessionRequestHandling, @unchecked Sen
             case .recording: .recording
             case .transcribing: .transcribing
             }
+            let musicReady = vm.settings.keepMusicPlaying && vm.audioRecorder.isMusicStandbyActive
             return FlowHealthResponse(
-                active: vm.isBackgroundSessionActive,
+                active: vm.isBackgroundSessionActive || musicReady,
                 status: status,
-                elapsedSeconds: Int(vm.audioRecorder.elapsedSeconds)
+                elapsedSeconds: Int(vm.audioRecorder.elapsedSeconds),
+                recordsWithMusic: musicReady
             )
         }
     }

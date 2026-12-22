@@ -263,7 +263,15 @@ final class KeyboardViewController: UIInputViewController {
     private var dictationSession: KeyboardDictationSession { KeyboardDictationSession.shared }
     private var cachedConfig: SharedKeyboardTranscriptionConfig?
     private var lastHostConfigResult: FlowConfigFetchResult?
-    private var hasRemoteFlowSession = false
+    private var hasRemoteFlowSession = false {
+        didSet {
+            if !hasRemoteFlowSession { hostRecordsWithMusic = false }
+        }
+    }
+    /// The host app runs the music standby (`/health` `recordsWithMusic`): prefer it over WebAudioCapture.
+    private var hostRecordsWithMusic = false
+    /// Increments per host-first start, so a late answer from a cancelled attempt is ignored.
+    private var hostStartGeneration = 0
     private var remoteTranscribingPollTask: Task<Void, Never>?
     private var remoteRecordingPollTask: Task<Void, Never>?
     private var isPairingInProgress = false
@@ -1328,7 +1336,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         if let health, health.active {
             hasRemoteFlowSession = true
-            if !dictationSession.usingWebAudioCapture {
+            hostRecordsWithMusic = health.recordsWithMusic
+            // While a start is in flight the host may still answer "idle": applying it would cancel that start.
+            if !dictationSession.usingWebAudioCapture, dictationMode != .starting {
                 let mapped: KeyboardDictationMode = switch health.status {
                 case .idle: .idle
                 case .recording: .recording
@@ -1496,26 +1506,19 @@ final class KeyboardViewController: UIInputViewController {
         // Refresh config from App Group first (in case user just opened TalkFlow)
         loadCachedTranscriptionConfig()
 
+        // Music standby: the host app records (iPhone mic, music keeps playing). Falls back to WebAudioCapture.
+        if hostRecordsWithMusic && hasRemoteFlowSession {
+            startHostFirstDictation()
+            return
+        }
+
         // Priority 1: Direct in-keyboard WebAudioCapture (NEVER switches apps & cuts mic immediately on Stop!)
         if let config = cachedConfig, Self.isAcceptableConfig(config) {
             guard AVAudioApplication.shared.recordPermission == .granted else {
                 flashStatus("Ouvre TalkFlow pour autoriser le micro")
                 return
             }
-            // Release spellchecker memory before starting WebKit capture to stay far below Jetsam cap
-            textCheckerBacking.releaseMemory()
-            correctionEngine.clearCache()
-            dictationSession.capturedAudio = InPlaceWAV.emptyBuffer()
-            dictationSession.usingWebAudioCapture = true
-            dictationSession.activeConfig = config
-            dictationSession.activeStyle = selectedStyle
-            dictationSession.speechMonitor = SpeechActivityMonitor(startedAt: CACurrentMediaTime())
-            recordingSeconds = 0
-            dictationSession.recordingSeconds = 0
-            // "Préparation…" until WebKit reports `started` (see `onStarted`), which flips to `.recording`.
-            setDictationMode(.starting)
-            let capture = ensureWebAudioCapture()
-            capture.start()
+            startWebAudioCapture(config: config)
             return
         }
 
@@ -1529,6 +1532,62 @@ final class KeyboardViewController: UIInputViewController {
                 hasRemoteSession: hasRemoteFlowSession
             )
             flashStatus(prompt.message ?? "Ouvre TalkFlow pour te connecter")
+        }
+    }
+
+    private func startWebAudioCapture(config: SharedKeyboardTranscriptionConfig) {
+        // Release spellchecker memory before starting WebKit capture to stay far below Jetsam cap
+        textCheckerBacking.releaseMemory()
+        correctionEngine.clearCache()
+        dictationSession.capturedAudio = InPlaceWAV.emptyBuffer()
+        dictationSession.usingWebAudioCapture = true
+        dictationSession.activeConfig = config
+        dictationSession.activeStyle = selectedStyle
+        dictationSession.speechMonitor = SpeechActivityMonitor(startedAt: CACurrentMediaTime())
+        recordingSeconds = 0
+        dictationSession.recordingSeconds = 0
+        // "Préparation…" until WebKit reports `started` (see `onStarted`), which flips to `.recording`.
+        setDictationMode(.starting)
+        let capture = ensureWebAudioCapture()
+        capture.start()
+    }
+
+    /// Asks the host app to record (1.5 s budget). Any failure cancels the host side and falls back to the
+    /// WebAudioCapture path in the same tap, so the user never has to tap twice.
+    private func startHostFirstDictation() {
+        hostStartGeneration += 1
+        let generation = hostStartGeneration
+        recordingSeconds = 0
+        dictationSession.recordingSeconds = 0
+        setDictationMode(.starting)
+        let flowClient = self.flowClient
+        let style = selectedStyle
+        Task { @MainActor [weak self] in
+            let resp = await flowClient.startRecording(style: style, timeout: 1.5)
+            guard let self else { return }
+            guard generation == self.hostStartGeneration, self.dictationMode == .starting else {
+                // Stopped or cancelled while starting: the host may have started late, make sure it stops.
+                if self.dictationMode == .idle {
+                    Task { _ = await flowClient.cancelRecording() }
+                }
+                return
+            }
+            if let resp, resp.ok {
+                self.recordingSeconds = 0
+                self.setDictationMode(.recording)
+                self.startRecordingTimer()
+                return
+            }
+            // Failed, timed out or refused: the host may still start late. Cancel without blocking, then fall back.
+            Task { _ = await flowClient.cancelRecording() }
+            self.hostRecordsWithMusic = false
+            if let config = self.cachedConfig, Self.isAcceptableConfig(config),
+               AVAudioApplication.shared.recordPermission == .granted {
+                self.startWebAudioCapture(config: config)
+            } else {
+                self.setDictationMode(.idle)
+                self.flashStatus("Ouvre TalkFlow pour te connecter")
+            }
         }
     }
 

@@ -105,6 +105,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
     public var keyboardOneHandedMode: KeyboardOneHandedMode
     public var backgroundSessionDuration: BackgroundSessionDuration
     public var maxRecordingSeconds: Int
+    /// Keeps music playing during keyboard dictation: the app records for the keyboard from a mixable "music standby" session, with the iPhone's built-in mic.
+    public var keepMusicPlaying: Bool
     /// Deletes history entries older than 7 days unless the user kept them.
     public var historyAutoDeleteAfterWeek: Bool
 
@@ -125,7 +127,8 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         keyboardOneHandedMode: KeyboardOneHandedMode = .full,
         backgroundSessionDuration: BackgroundSessionDuration = .closeImmediately,
         maxRecordingSeconds: Int = TranscriptionSettings.defaultMaxRecordingSeconds,
-        historyAutoDeleteAfterWeek: Bool = true
+        historyAutoDeleteAfterWeek: Bool = true,
+        keepMusicPlaying: Bool = false
     ) {
         self.provider = provider
         self.talkflowServerBaseURL = talkflowServerBaseURL
@@ -144,6 +147,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.backgroundSessionDuration = backgroundSessionDuration
         self.maxRecordingSeconds = maxRecordingSeconds
         self.historyAutoDeleteAfterWeek = historyAutoDeleteAfterWeek
+        self.keepMusicPlaying = keepMusicPlaying
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -164,6 +168,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         case backgroundSessionDuration
         case maxRecordingSeconds
         case historyAutoDeleteAfterWeek
+        case keepMusicPlaying
     }
 
     public init(from decoder: Decoder) throws {
@@ -187,6 +192,7 @@ public struct TranscriptionSettings: Codable, Equatable, Sendable {
         self.backgroundSessionDuration = try container.decodeIfPresent(BackgroundSessionDuration.self, forKey: .backgroundSessionDuration) ?? .closeImmediately
         self.maxRecordingSeconds = try container.decodeIfPresent(Int.self, forKey: .maxRecordingSeconds) ?? Self.defaultMaxRecordingSeconds
         self.historyAutoDeleteAfterWeek = try container.decodeIfPresent(Bool.self, forKey: .historyAutoDeleteAfterWeek) ?? true
+        self.keepMusicPlaying = try container.decodeIfPresent(Bool.self, forKey: .keepMusicPlaying) ?? false
     }
 
     public var activeModel: String {

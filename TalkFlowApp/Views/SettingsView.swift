@@ -194,6 +194,11 @@ struct SettingsView: View {
         }
     }
 
+    private static func musicOutcomeText(_ outcome: MusicStartOutcome) -> String {
+        let result = outcome.failure.map { "échec (\($0))" } ?? "micro démarré par TalkFlow"
+        return "Dernière dictée au clavier : \(result)"
+    }
+
     private var keyboardSetupSection: some View {
         Section {
             Picker("Disposition du clavier", selection: $viewModel.settings.keyboardLayout) {
@@ -269,6 +274,21 @@ struct SettingsView: View {
                 }
             }
 
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Garder ma musique", isOn: $viewModel.settings.keepMusicPlaying)
+                    .disabled(viewModel.state == .recording)
+                    .accessibilityIdentifier("keepMusicToggle")
+                Text("Ta musique continue pendant la dictée, avec le micro de l'iPhone. Le micro s'éteint dès que tu as fini. Garde TalkFlow ouvert en arrière-plan : si tu le fermes, la musique se remettra en pause pendant la dictée.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if let outcome = viewModel.lastMusicStartOutcome, viewModel.settings.keepMusicPlaying || outcome.failure != nil {
+                    Text(Self.musicOutcomeText(outcome))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+
             VStack(alignment: .leading, spacing: 8) {
                 Text("Session micro (façon Flow)")
                     .font(.subheadline.weight(.medium))
@@ -278,6 +298,7 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .disabled(viewModel.settings.keepMusicPlaying)
                 Text(viewModel.settings.backgroundSessionDuration.helperDescription)
                     .font(.footnote)
                     .foregroundStyle(.secondary)

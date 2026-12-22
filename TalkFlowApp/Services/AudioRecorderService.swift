@@ -311,12 +311,29 @@ final class AudioRecorderService: NSObject {
     private(set) var elapsedSeconds: TimeInterval = 0
     private(set) var normalizedPower: Float = 0
 
+    /// `true` while the music standby (mixable session + silent output-only engine) is running.
+    private(set) var isMusicStandbyActive = false
+
     private var engine: AVAudioEngine?
+    /// Music standby: output-only engine playing silence. It never touches `inputNode`, so the mic stays off.
+    private var standbyEngine: AVAudioEngine?
+    private var standbyPlayer: AVAudioPlayerNode?
+    /// Short-lived input engine used only while recording in music-standby mode.
+    private var captureEngine: AVAudioEngine?
+    private var recordingUsesStandby = false
+    private var captureRestartCount = 0
+    private var shouldKeepStandby = false
+    private var standbyFailureCount = 0
+    private var standbyRestartTask: Task<Void, Never>?
+    /// Last reason the standby could not start (NSError domain/code), reported by `startRecording`.
+    private var lastStandbyError: String?
     private let captureBox = PCMCaptureBox()
     private var meteringTask: Task<Void, Never>?
     private var startDate: Date?
     private var speechMonitor: SpeechActivityMonitor?
     nonisolated(unsafe) private var configObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var standbyConfigObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var captureConfigObserver: NSObjectProtocol?
     nonisolated(unsafe) private var sessionObservers: [NSObjectProtocol] = []
     private var activeAutoStopHandler: (@MainActor (AutoStopReason) -> Void)?
 
@@ -351,6 +368,12 @@ final class AudioRecorderService: NSObject {
     }
 
     deinit {
+        if let standbyConfigObserver {
+            NotificationCenter.default.removeObserver(standbyConfigObserver)
+        }
+        if let captureConfigObserver {
+            NotificationCenter.default.removeObserver(captureConfigObserver)
+        }
         if let configObserver {
             NotificationCenter.default.removeObserver(configObserver)
         }
@@ -371,9 +394,16 @@ final class AudioRecorderService: NSObject {
             queue: .main
         ) { [weak self] note in
             let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            if rawType == AVAudioSession.InterruptionType.ended.rawValue {
+                Task { @MainActor [weak self] in
+                    self?.scheduleStandbyRestart()
+                }
+                return
+            }
             guard rawType == AVAudioSession.InterruptionType.began.rawValue else { return }
             Task { @MainActor [weak self] in
                 self?.isEngineWarm = false
+                if self?.standbyEngine != nil { self?.isMusicStandbyActive = false }
                 self?.fireInterruption()
             }
         })
@@ -464,16 +494,243 @@ final class AudioRecorderService: NSObject {
         }
         engine = nil
         isEngineWarm = false
+        if shouldKeepStandby || standbyEngine != nil {
+            stopMusicStandby()
+        }
         deactivateAudioSessionIfNeeded()
+    }
+
+    // MARK: - Music standby
+
+    /// Starts (or confirms) the music standby: a mixable `.playAndRecord` session kept active by an engine playing
+    /// silence on the output only. The input is never touched, so the mic stays off between dictations.
+    @discardableResult
+    func ensureMusicStandby() -> Bool {
+        guard AVAudioApplication.shared.recordPermission == .granted else {
+            lastStandbyError = "Permission micro requise"
+            isMusicStandbyActive = false
+            return false
+        }
+        shouldKeepStandby = true
+        standbyFailureCount = 0
+        // Needed before the first dictation too: a phone call must not end the standby for good.
+        installSessionObserversIfNeeded()
+        if standbyEngine?.isRunning == true {
+            isMusicStandbyActive = true
+            return true
+        }
+        standbyRestartTask?.cancel()
+        standbyRestartTask = nil
+        return startStandbyEngine()
+    }
+
+    /// Stops the standby and any capture, then deactivates the session.
+    func stopMusicStandby() {
+        if isRecording { cancelRecording() }
+        shouldKeepStandby = false
+        standbyRestartTask?.cancel()
+        standbyRestartTask = nil
+        teardownStandbyEngine()
+        isMusicStandbyActive = false
+        deactivateAudioSessionIfNeeded()
+    }
+
+    private static func describe(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain) \(nsError.code)"
+    }
+
+    private func activateStandbySession() throws {
+        let options = Self.warmSessionOptions
+        try Self.audioSessionQueue.sync {
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playAndRecord || session.categoryOptions != options {
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+            }
+            try session.setActive(true)
+            if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+                try? session.setPreferredInput(builtInMic)
+            }
+        }
+    }
+
+    private func teardownStandbyEngine() {
+        if let standbyConfigObserver {
+            NotificationCenter.default.removeObserver(standbyConfigObserver)
+            self.standbyConfigObserver = nil
+        }
+        standbyPlayer?.stop()
+        standbyEngine?.stop()
+        standbyPlayer = nil
+        standbyEngine = nil
+    }
+
+    /// Set while the standby starts. Still set at the next launch means iOS killed the app during that start
+    /// (CoreAudio aborts the process when it deadlocks), so the caller must not retry on every launch.
+    private static let standbyStartingKey = "talkflow.keepMusic.standbyStarting"
+
+    static func consumeInterruptedStandbyStart() -> Bool {
+        guard UserDefaults.standard.bool(forKey: standbyStartingKey) else { return false }
+        UserDefaults.standard.removeObject(forKey: standbyStartingKey)
+        return true
+    }
+
+    private func startStandbyEngine() -> Bool {
+        UserDefaults.standard.set(true, forKey: Self.standbyStartingKey)
+        defer { UserDefaults.standard.removeObject(forKey: Self.standbyStartingKey) }
+        teardownStandbyEngine()
+        do {
+            try activateStandbySession()
+        } catch {
+            lastStandbyError = Self.describe(error)
+            isMusicStandbyActive = false
+            return false
+        }
+        ownsAudioSession = true
+
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1),
+              let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100),
+              let channel = silence.floatChannelData?[0]
+        else {
+            lastStandbyError = "Format audio indisponible"
+            isMusicStandbyActive = false
+            return false
+        }
+        silence.frameLength = silence.frameCapacity
+        channel.update(repeating: 0, count: Int(silence.frameLength))
+
+        let newEngine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        newEngine.attach(player)
+        newEngine.connect(player, to: newEngine.mainMixerNode, format: format)
+        do {
+            newEngine.prepare()
+            try newEngine.start()
+            player.scheduleBuffer(silence, at: nil, options: .loops)
+            player.play()
+        } catch {
+            newEngine.stop()
+            lastStandbyError = Self.describe(error)
+            isMusicStandbyActive = false
+            return false
+        }
+        standbyEngine = newEngine
+        standbyPlayer = player
+        lastStandbyError = nil
+        isMusicStandbyActive = true
+        standbyConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: newEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.standbyEngine?.isRunning != true else { return }
+                self.isMusicStandbyActive = false
+                self.scheduleStandbyRestart()
+            }
+        }
+        return true
+    }
+
+    /// Restarts the standby after a configuration change or an interruption. Coalesced (one pending restart at a
+    /// time) and abandoned after 3 consecutive failures until the next `ensureMusicStandby()`.
+    private func scheduleStandbyRestart() {
+        guard shouldKeepStandby, standbyRestartTask == nil, standbyFailureCount < 3 else { return }
+        standbyRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, !Task.isCancelled else { return }
+            self.standbyRestartTask = nil
+            guard self.shouldKeepStandby else { return }
+            if self.standbyEngine?.isRunning == true {
+                self.isMusicStandbyActive = true
+                return
+            }
+            if self.startStandbyEngine() {
+                self.standbyFailureCount = 0
+            } else {
+                self.standbyFailureCount += 1
+                self.scheduleStandbyRestart()
+            }
+        }
+    }
+
+    /// Creates a separate engine whose only job is to capture the mic. Throws with the NSError domain/code.
+    private func startCaptureEngine() throws {
+        let capture = AVAudioEngine()
+        let inputNode = capture.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw AudioRecorderError.failedToStartRecording("Entrée audio indisponible")
+        }
+        guard NonIsolatedAudioTap.install(on: inputNode, box: captureBox) else {
+            throw AudioRecorderError.failedToStartRecording("Format de capture indisponible")
+        }
+        do {
+            capture.prepare()
+            try capture.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            capture.stop()
+            throw AudioRecorderError.failedToStartRecording(Self.describe(error))
+        }
+        captureEngine = capture
+        captureRestartCount = 0
+        captureConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: capture,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.captureEngine?.isRunning != true else { return }
+                self.resumeCaptureAfterConfigurationChange()
+            }
+        }
+    }
+
+    /// Opening the mic or restarting the standby can reconfigure the audio hardware, which stops the capture
+    /// engine. Resume into the same buffer; if that fails, transcribe what was captured so far.
+    private func resumeCaptureAfterConfigurationChange() {
+        guard isRecording, let capture = captureEngine else { return }
+        captureRestartCount += 1
+        guard captureRestartCount <= 3, NonIsolatedAudioTap.install(on: capture.inputNode, box: captureBox) else {
+            fireInterruption()
+            return
+        }
+        do {
+            capture.prepare()
+            try capture.start()
+        } catch {
+            fireInterruption()
+        }
+    }
+
+    /// Stops and releases the capture engine at once (mic indicator off). The standby and the session stay up.
+    private func releaseCaptureEngine() {
+        if let captureConfigObserver {
+            NotificationCenter.default.removeObserver(captureConfigObserver)
+            self.captureConfigObserver = nil
+        }
+        captureEngine?.inputNode.removeTap(onBus: 0)
+        captureEngine?.stop()
+        captureEngine = nil
+        recordingUsesStandby = false
     }
 
     func startRecording(
         maxDurationSeconds: Int,
         allowBackgroundWithoutWarmStart: Bool = false,
         mixWithOthers: Bool = false,
+        musicStandby: Bool = false,
         onAutoStop: @escaping @MainActor (AutoStopReason) -> Void
     ) throws {
-        if !(engine?.isRunning == true) {
+        if musicStandby {
+            guard ensureMusicStandby() else {
+                throw AudioRecorderError.failedToStartRecording(lastStandbyError ?? "Veille musique indisponible")
+            }
+            captureBox.cancelCapture()
+            try startCaptureEngine()
+            recordingUsesStandby = true
+        } else if !(engine?.isRunning == true) {
             guard !allowBackgroundWithoutWarmStart else {
                 throw AudioRecorderError.failedToStartRecording("Session audio en veille — ouvre TalkFlow une fois.")
             }
@@ -517,7 +774,9 @@ final class AudioRecorderService: NSObject {
         normalizedPower = 0
         activeAutoStopHandler = nil
 
-        if !keepEngineWarm {
+        if recordingUsesStandby {
+            releaseCaptureEngine()
+        } else if !keepEngineWarm {
             shutdownBackgroundEngine()
         }
 
@@ -538,7 +797,9 @@ final class AudioRecorderService: NSObject {
         elapsedSeconds = 0
         normalizedPower = 0
 
-        if !keepEngineWarm {
+        if recordingUsesStandby {
+            releaseCaptureEngine()
+        } else if !keepEngineWarm {
             if let engine {
                 engine.inputNode.removeTap(onBus: 0)
                 engine.stop()
