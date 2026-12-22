@@ -571,7 +571,7 @@ final class MacMeetingViewModel {
     }
 
     nonisolated private static func isCancellation(_ error: Error) -> Bool {
-        error is CancellationError || (error as? URLError)?.code == .cancelled
+        error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled
     }
 
     // MARK: - Cached derived values

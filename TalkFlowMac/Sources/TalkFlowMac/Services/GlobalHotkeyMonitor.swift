@@ -72,6 +72,9 @@ final class GlobalHotkeyMonitor {
         if let runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
         }
+        if let eventTap {
+            CFMachPortInvalidate(eventTap)
+        }
         eventTap = nil
         runLoopSource = nil
         isUsingEventTap = false
