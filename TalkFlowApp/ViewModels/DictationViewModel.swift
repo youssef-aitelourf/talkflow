@@ -1109,13 +1109,14 @@ final class DictationViewModel {
 
     func retryPendingAudio(_ pending: PendingAudioRecord) async {
         guard retryingPendingID == nil else { return }
+        // Claim the slot before any await so a double tap cannot upload twice.
+        retryingPendingID = pending.id
+        defer { retryingPendingID = nil }
+
         guard let audioData = await pendingAudioPersistence.readAudioData(for: pending.id) else {
             pendingAudios = await pendingAudioPersistence.delete(id: pending.id)
             return
         }
-
-        retryingPendingID = pending.id
-        defer { retryingPendingID = nil }
 
         let provider = settings.provider
         let model = settings.activeModel

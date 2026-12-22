@@ -562,6 +562,9 @@ final class AudioRecorderService: NSObject {
                 guard let self else { return }
                 if self.engine?.isRunning != true {
                     self.isEngineWarm = false
+                    // The engine stops itself on a route change (e.g. AirPods connected): without this the timer
+                    // keeps running while nothing is captured. Transcribe what was recorded so far instead.
+                    self.fireInterruption()
                 }
             }
         }

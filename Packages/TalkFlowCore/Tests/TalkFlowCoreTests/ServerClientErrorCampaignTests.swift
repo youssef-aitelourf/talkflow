@@ -279,8 +279,14 @@ struct ServerClientErrorCampaignTests {
             #expect(text.contains("filename=\"chunk_0.m4a\""))
             #expect(text.contains("Content-Type: audio/mp4"))
             #expect(text.contains("duration_seconds"))
-            #expect(text.contains("0.00") || text.contains("0,00"))
-            #expect(!text.contains("-3"))
+            // Assert on the field's own value: the random multipart boundary may contain "-3".
+            let durationValue = text
+                .components(separatedBy: "name=\"duration_seconds\"\r\n\r\n")
+                .dropFirst().first?
+                .components(separatedBy: "\r\n").first
+            let duration = try #require(durationValue)
+            #expect(duration == "0.00" || duration == "0,00" || duration == "0" || duration == "0.0")
+            #expect(!duration.hasPrefix("-"))
             #expect(body.contains(audio))
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             let json = #"{"segments":[{"start_seconds":0,"end_seconds":2.5,"speaker":"A","text":"Bonjour"}],"provider":"gemini","model":"m","usage":{"input_tokens":10,"output_tokens":5}}"#

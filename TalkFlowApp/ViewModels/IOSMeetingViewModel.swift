@@ -516,7 +516,7 @@ final class IOSMeetingViewModel {
                 self.navigationPath = [.detail(record.id)]
                 self.showStatus("Réunion transcrite et enregistrée")
                 self.pushMeetingInBackground(record)
-            } catch is CancellationError {
+            } catch where Self.isCancellation(error) {
                 self.isProcessing = false
                 self.progress = nil
                 self.preparationProgress = 0
@@ -576,7 +576,7 @@ final class IOSMeetingViewModel {
             )
             pushMeetingInBackground(updated)
             return true
-        } catch is CancellationError {
+        } catch where Self.isCancellation(error) {
             isReconciling = false
             progress = nil
             return false
@@ -587,6 +587,11 @@ final class IOSMeetingViewModel {
             errorMessage = error.localizedDescription
             return false
         }
+    }
+
+    /// Cancelling an upload in flight surfaces as `URLError.cancelled` or a mapped network error, not `CancellationError`.
+    nonisolated private static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled
     }
 
     func cancelTranscription() {
