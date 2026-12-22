@@ -33,7 +33,7 @@ Procédure pour livrer un changement de `feat/<nom>` (ou `fix/<nom>`) jusqu’à
 3. **Committer, pousser et ouvrir la PR**
    - Pousser sur `origin <branche>`.
    - Ouvrir la PR vers `main` avec un résumé des changements et résultats locaux.
-   - Attendre que les 2 checks GitHub Actions (`build-ipa` : tests Core + `TalkFlowUITests` simulateur + build IPA) soient verts et sans conflit.
+   - Attendre que les 3 checks GitHub Actions parallèles (`core-tests`, `ui-tests` : `TalkFlowUITests` simulateur, `build-ipa`) soient verts et sans conflit.
 
 4. **Merger dans `main` (déclenche SideStore)**
    - Une fois la CI verte et `mergeability == mergeable`, merger la PR dans `main`.

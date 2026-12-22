@@ -18,11 +18,15 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels its outdated run. Runs on main and tags are never cancelled.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  build-ipa:
+  core-tests:
     runs-on: macos-latest
-    permissions:
-      contents: read
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -38,14 +42,30 @@ jobs:
       - name: Run TalkFlowCore unit tests
         run: swift test --package-path Packages/TalkFlowCore
 
+  ui-tests:
+    if: github.event_name == 'pull_request' || github.event.inputs.run_ui_tests == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using ${XCODE_APP}"
+          sudo xcode-select -s "${XCODE_APP}"
+          xcodebuild -version
+
       - name: Install XcodeGen
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate --spec project.yml
 
+      # Boot, build and test one after the other: overlapping them starves the 3-core runner (measured slower).
       - name: Run iOS Simulator UI tests (TalkFlow + TalkFlowKeyboard)
-        if: github.event_name == 'pull_request' || github.event.inputs.run_ui_tests == 'true'
         run: |
           SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c '
           import json, sys
@@ -77,7 +97,7 @@ jobs:
             test
 
       - name: Export Simulator screenshots from xcresult
-        if: always() && (github.event_name == 'pull_request' || github.event.inputs.run_ui_tests == 'true')
+        if: always()
         run: |
           if [ -d build/TestResults.xcresult ]; then
             mkdir -p build/screenshots
@@ -86,13 +106,36 @@ jobs:
           fi
 
       - name: Upload Simulator screenshots
-        if: always() && (github.event_name == 'pull_request' || github.event.inputs.run_ui_tests == 'true')
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Simulator-Screenshots
           path: build/screenshots
           if-no-files-found: ignore
           retention-days: 7
+
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using ${XCODE_APP}"
+          sudo xcode-select -s "${XCODE_APP}"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
 
       - name: Build unsigned IPA & generate SideStore source.json
         env:
@@ -120,8 +163,15 @@ jobs:
           retention-days: 30
 
   publish-release:
-    needs: build-ipa
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [core-tests, ui-tests, build-ipa]
+    # `ui-tests` is skipped on a plain push to main; when it does run, it must pass before publishing.
+    if: >-
+      !cancelled()
+      && needs.core-tests.result == 'success'
+      && needs.build-ipa.result == 'success'
+      && (needs.ui-tests.result == 'success' || needs.ui-tests.result == 'skipped')
+      && github.event_name != 'pull_request'
+      && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
