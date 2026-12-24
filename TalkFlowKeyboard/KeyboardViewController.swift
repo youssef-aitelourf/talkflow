@@ -330,6 +330,9 @@ final class KeyboardViewController: UIInputViewController {
     private var lastAutoCorrection: (original: String, corrected: String, suffix: String)?
     private var currentWordTouchPoints: [KeyboardTouchPoint?] = []
     private var ignoredWords = Set<String>()
+    private var lastCorrectionWasDeferred = false
+    /// Context right after the user undid a deferred correction (no further deferred fix in that sentence).
+    private var deferredRestoredContext: String?
     /// `fieldTraits` stays valid until the host reports a text/selection/field change.
     private var isFieldTraitsCacheValid = false
     private var sharedFiles = SharedFileChangeTracker()
@@ -2185,8 +2188,57 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// Immediate correction first; when it leaves the word alone, the Apple-like deferred pass
+    /// (a/à, ou/où, la/là, participles…) may revisit the words just typed.
     @discardableResult
     private func applyAutoCorrectionIfNeeded(suffix: String, context: String? = nil) -> Bool {
+        let before = context ?? textDocumentProxy.documentContextBeforeInput
+        lastCorrectionWasDeferred = false
+        if applyImmediateAutoCorrectionIfNeeded(suffix: suffix, context: context) { return true }
+        return applyDeferredCorrectionIfNeeded(suffix: suffix, context: before)
+    }
+
+    private func applyDeferredCorrectionIfNeeded(suffix: String, context: String?) -> Bool {
+        guard !Self.isVoiceOnlyKeyboard,
+              let context,
+              let committed = KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: context) else { return false }
+        if let restored = deferredRestoredContext {
+            // A word the user just restored stays untouched until the sentence ends.
+            if context.hasPrefix(restored), !context.dropFirst(restored.count).contains(where: { ".!?\n".contains($0) }) {
+                return false
+            }
+            deferredRestoredContext = nil
+        }
+        guard let fix = correctionEngine.deferredCorrection(
+            contextBeforeInput: context,
+            committedWord: committed,
+            suffix: suffix,
+            fieldTraits: currentFieldTraits(),
+            knownWords: knownVocabulary,
+            vocabularyStore: vocabularyStore,
+            ignoredWords: ignoredWords,
+            backing: textCheckerBacking
+        ), fix.replaceCharacterCount > 0, context.count >= fix.replaceCharacterCount else { return false }
+
+        let original = String(context.suffix(fix.replaceCharacterCount))
+        recordExpectedLocalEdit(contextBefore: context, deletedCount: fix.replaceCharacterCount, inserted: fix.replacement)
+        for _ in 0..<fix.replaceCharacterCount {
+            textDocumentProxy.deleteBackward()
+        }
+        textDocumentProxy.insertText(fix.replacement)
+        correctionEngine.recordCommittedContext(
+            contextBeforeInput: String(context.dropLast(fix.replaceCharacterCount)) + fix.replacement,
+            vocabularyStore: vocabularyStore,
+            backing: textCheckerBacking
+        )
+        cachedAutoCorrectCheck = nil
+        lastAutoCorrection = (original: original, corrected: fix.replacement, suffix: suffix)
+        lastCorrectionWasDeferred = true
+        return true
+    }
+
+    @discardableResult
+    private func applyImmediateAutoCorrectionIfNeeded(suffix: String, context: String? = nil) -> Bool {
         let resolvedContext = context ?? textDocumentProxy.documentContextBeforeInput
         let traits = currentFieldTraits()
         defer { currentWordTouchPoints.removeAll(keepingCapacity: true) }
@@ -2674,11 +2726,16 @@ final class KeyboardViewController: UIInputViewController {
             }
             recordExpectedLocalEdit(contextBefore: before, deletedCount: deleteCount, inserted: pendingRevert.original)
             textDocumentProxy.insertText(pendingRevert.original)
-            rememberUserWord(pendingRevert.original)
+            let revertedContext = String(before.dropLast(min(before.count, deleteCount))) + pendingRevert.original
+            if lastCorrectionWasDeferred {
+                deferredRestoredContext = revertedContext
+            } else {
+                rememberUserWord(pendingRevert.original)
+            }
+            lastCorrectionWasDeferred = false
             currentWordTouchPoints.removeAll(keepingCapacity: true)
             lastAutoCorrection = nil
             refreshReturnKeyEnabledStateOnly()
-            let revertedContext = String(before.dropLast(min(before.count, deleteCount))) + pendingRevert.original
             syncAutoCapitalization(allowDeactivate: true, contextOverride: revertedContext, respectManualOverride: false)
             scheduleSuggestionUpdate(delayMs: 40)
             return

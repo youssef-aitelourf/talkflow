@@ -1,0 +1,161 @@
+id	tag	typed	expected
+fr_001	apostrophe	jai faim	j'ai faim
+fr_002	apostrophe	cest bien	c'est bien
+fr_003	apostrophe	quil vienne	qu'il vienne
+fr_004	apostrophe	aujourdhui il pleut	aujourd'hui il pleut
+fr_005	apostrophe	je sais quil est la	je sais qu'il est là
+fr_006	apostrophe	jai oublie mes cles	j'ai oublié mes clés
+fr_007	apostrophe	cest la vie	c'est la vie
+fr_008	apostrophe	il faut quon parte	il faut qu'on parte
+fr_009	apostrophe	jarrive demain	j'arrive demain
+fr_010	apostrophe	cetait super	c'était super
+fr_011	apostrophe	lecole est fermee	l'école est fermée
+fr_012	apostrophe	dailleurs je pars	d'ailleurs je pars
+fr_013	apostrophe	jespere que ca va	j'espère que ça va
+fr_014	apostrophe	tu sais quelle est partie	tu sais qu'elle est partie
+fr_015	apostrophe	lami de mon frere	l'ami de mon frère
+fr_016	apostrophe	jadore ce film	j'adore ce film
+fr_017	apostrophe	cest pas grave	c'est pas grave
+fr_018	apostrophe	il ma dit non	il m'a dit non
+fr_019	apostrophe	je tappelle demain	je t'appelle demain
+fr_020	apostrophe	on sest vus hier	on s'est vus hier
+fr_021	neighbor	bonjoir tout le monde	bonjour tout le monde
+fr_022	neighbor	merco beaucoup	merci beaucoup
+fr_023	neighbor	je suis fatigie	je suis fatigué
+fr_024	neighbor	tu viens demsin	tu viens demain
+fr_025	neighbor	on mange ensemvle	on mange ensemble
+fr_026	neighbor	c est une bonne idee	c est une bonne idée
+fr_027	neighbor	il fait tres chsud	il fait très chaud
+fr_028	neighbor	nois allons partir	nous allons partir
+fr_029	neighbor	je voudrais un cafw	je voudrais un café
+fr_030	neighbor	la reunion est annulee	la réunion est annulée
+fr_031	doubled	je suis contennt	je suis content
+fr_032	doubled	bonnjour a tous	bonjour à tous
+fr_033	doubled	merci beaucoupp	merci beaucoup
+fr_034	doubled	il est trees gentil	il est très gentil
+fr_035	doubled	je vais mmanger	je vais manger
+fr_036	doubled	on se voit demaain	on se voit demain
+fr_037	doubled	cest vraiment gennial	c'est vraiment génial
+fr_038	doubled	nous sommes aarrives	nous sommes arrivés
+fr_039	doubled	elle est trop bele	elle est trop belle
+fr_040	doubled	je suis dessolee	je suis désolée
+fr_041	missing	bonjur a tous	bonjour à tous
+fr_042	missing	mrci beaucoup	merci beaucoup
+fr_043	missing	je suis content de te voir	je suis content de te voir
+fr_044	missing	on se voit demin	on se voit demain
+fr_045	missing	je vais bien merc	je vais bien merci
+fr_046	missing	il fait beau aujourhui	il fait beau aujourd'hui
+fr_047	missing	je ne sais pas pourquo	je ne sais pas pourquoi
+fr_048	missing	c'est vraimnt bien	c'est vraiment bien
+fr_049	missing	tu peux maider	tu peux m'aider
+fr_050	missing	nous avons un probleme	nous avons un problème
+fr_051	transposition	bonjuor tout le monde	bonjour tout le monde
+fr_052	transposition	mreci beaucoup	merci beaucoup
+fr_053	transposition	je suis fatigeu	je suis fatigué
+fr_054	transposition	on se voit demian	on se voit demain
+fr_055	transposition	je vuex partir	je veux partir
+fr_056	transposition	il est tres getnil	il est très gentil
+fr_057	transposition	cest un bon amii	c'est un bon ami
+fr_058	transposition	nosu allons partir	nous allons partir
+fr_059	transposition	je sias pas	je sais pas
+fr_060	transposition	elel est partie	elle est partie
+fr_061	accent	je suis desole	je suis désolé
+fr_062	accent	il est deja parti	il est déjà parti
+fr_063	accent	apres le travail	après le travail
+fr_064	accent	cest tres bien	c'est très bien
+fr_065	accent	on a une reunion	on a une réunion
+fr_066	accent	elle a ete malade	elle a été malade
+fr_067	accent	je vais a l ecole	je vais à l école
+fr_068	accent	un grand probleme	un grand problème
+fr_069	accent	merci pour le cafe	merci pour le café
+fr_070	accent	cest la qu on mange	c'est là qu on mange
+fr_071	valid	il est la	il est là
+fr_072	valid	tu viens ou pas	tu viens ou pas
+fr_073	valid	je suis sur la route	je suis sur la route
+fr_074	valid	le marche est ouvert	le marché est ouvert
+fr_075	valid	on mange du pain	on mange du pain
+fr_076	valid	il a des amis	il a des amis
+fr_077	valid	la maison est grande	la maison est grande
+fr_078	valid	je vais au cinema	je vais au cinéma
+fr_079	valid	tu as raison	tu as raison
+fr_080	valid	merci beaucoup	merci beaucoup
+en_001	en_apostrophe	dont worry about it	don't worry about it
+en_002	en_apostrophe	i cant come today	I can't come today
+en_003	en_apostrophe	its a good day	it's a good day
+en_004	en_apostrophe	i dont know	I don't know
+en_005	en_apostrophe	we wont be late	we won't be late
+en_006	en_apostrophe	she didnt call	she didn't call
+en_007	en_apostrophe	thats fine	that's fine
+en_008	en_apostrophe	im on my way	I'm on my way
+en_009	en_apostrophe	they havent arrived	they haven't arrived
+en_010	en_apostrophe	youre right	you're right
+en_011	en_neighbor	thanks for yoyr help	thanks for your help
+en_012	en_neighbor	see you tomprrow	see you tomorrow
+en_013	en_neighbor	that is realy good	that is really good
+en_014	en_neighbor	i love thos song	I love this song
+en_015	en_neighbor	lets meet at noon	let's meet at noon
+en_016	en_neighbor	the meeting is cancelles	the meeting is cancelled
+en_017	en_neighbor	please send the repprt	please send the report
+en_018	en_neighbor	what time is dinnet	what time is dinner
+en_019	en_neighbor	good mornint everyone	good morning everyone
+en_020	en_neighbor	have a nice weekens	have a nice weekend
+en_021	en_doubled	thankss a lot	thanks a lot
+en_022	en_doubled	i am sooo tired	I am sooo tired
+en_023	en_doubled	see you tommorow	see you tomorrow
+en_024	en_doubled	that is definitly true	that is definitely true
+en_025	en_doubled	i recieved your email	I received your email
+en_026	en_doubled	this is realllly good	this is really good
+en_027	en_doubled	have a gooood day	have a good day
+en_028	en_doubled	we have occured a problem	we have occurred a problem
+en_029	en_doubled	it is neccessary	it is necessary
+en_030	en_doubled	see you at the begining	see you at the beginning
+en_031	en_missing	thnks for everything	thanks for everything
+en_032	en_missing	see you tomorow	see you tomorrow
+en_033	en_missing	i am vry tired	I am very tired
+en_034	en_missing	good mornin	good morning
+en_035	en_missing	pleas call me back	please call me back
+en_036	en_missing	i will be thre soon	I will be there soon
+en_037	en_missing	what do you thnk	what do you think
+en_038	en_missing	that sounds grat	that sounds great
+en_039	en_missing	send me the documnt	send me the document
+en_040	en_missing	lets get startd	let's get started
+en_041	en_transposition	teh meeting is at noon	the meeting is at noon
+en_042	en_transposition	thnaks for coming	thanks for coming
+en_043	en_transposition	i hvae a question	I have a question
+en_044	en_transposition	see you tomorrwo	see you tomorrow
+en_045	en_transposition	waht time is it	what time is it
+en_046	en_transposition	this adn that	this and that
+en_047	en_transposition	pelase call me	please call me
+en_048	en_transposition	that is fiend	that is fine
+en_049	en_transposition	i am hapyp today	I am happy today
+en_050	en_transposition	we will meet on mnoday	we will meet on monday
+fr_081	apostrophe	jai pas le temps	j'ai pas le temps
+fr_082	apostrophe	cest quoi ca	c'est quoi ça
+fr_083	apostrophe	jy vais demain	j'y vais demain
+fr_084	apostrophe	quest ce que tu fais	qu'est ce que tu fais
+fr_085	apostrophe	il nest pas la	il n'est pas là
+fr_086	apostrophe	je nai rien dit	je n'ai rien dit
+fr_087	apostrophe	jattends ton appel	j'attends ton appel
+fr_088	apostrophe	cest dommage	c'est dommage
+fr_089	apostrophe	quand jarrive	quand j'arrive
+fr_090	apostrophe	on verra lundi	on verra lundi
+fr_091	neighbor	je suis en retqrd	je suis en retard
+fr_092	neighbor	bonne soiree a tous	bonne soirée à tous
+fr_093	neighbor	je tw rappelle	je te rappelle
+fr_094	neighbor	jw viens	je viens
+fr_095	neighbor	on se vpit lundi	on se voit lundi
+fr_096	doubled	je suis ttrès fatigué	je suis très fatigué
+fr_097	doubled	cest bbien	c'est bien
+fr_098	doubled	nous aallons partir	nous allons partir
+fr_099	missing	je vais au maché	je vais au marché
+fr_100	missing	il fai beau	il fait beau
+fr_101	missing	ca va bien merci	ça va bien merci
+fr_102	missing	je te rappele plus tard	je te rappelle plus tard
+fr_103	transposition	je suis dsolé	je suis désolé
+fr_104	transposition	il fiat beau	il fait beau
+fr_105	transposition	je suis arirvé	je suis arrivé
+fr_106	accent	a demain	à demain
+fr_107	accent	a tous	à tous
+fr_108	accent	ecole primaire	école primaire
+fr_109	accent	ou est la gare	où est la gare
+fr_110	accent	il est parti sans rien dire	il est parti sans rien dire
