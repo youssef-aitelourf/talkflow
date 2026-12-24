@@ -40,6 +40,19 @@ struct DeferredCorrectionTests {
         #expect(apply("Il y a du monde") == "Il y a du monde")
     }
 
+    @Test("a becomes à before a clock time, even after a noun phrase")
+    func clockTime() {
+        #expect(apply("Une réunion a 10h") == "Une réunion à 10h")
+        #expect(apply("Il a 10 ans") == "Il a 10 ans")
+    }
+
+    @Test("sur becomes sûr after an elided or plain form of être")
+    func sureAfterBeing() {
+        #expect(apply("T'es sur de") == "T'es sûr de")
+        #expect(apply("Je suis sur que") == "Je suis sûr que")
+        #expect(apply("Il est sur la") == "Il est sur la")
+    }
+
     @Test("ou becomes où for place and time, stays ou for alternatives")
     func ouOu() {
         // The pass runs when the word after "ou" is committed.

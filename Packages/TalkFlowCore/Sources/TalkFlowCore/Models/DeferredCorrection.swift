@@ -547,7 +547,8 @@ extension BilingualCorrectionEngine {
 
     private func decideSur(_ state: DeferredState, w: Int, n: Int?) -> Bool {
         guard let prev = state.token(w - 1) else { return false }
-        let p = prev.plain
+        // "t'es", "n'est", "qu'il n'est": the elided clitic does not change the verb.
+        let p = ["c'est", "l'est"].contains(prev.plain) ? prev.plain : (prev.plain.split(separator: "'").last.map(String.init) ?? prev.plain)
         let beingVerbs: Set<String> = ["est", "suis", "es", "sommes", "etes", "sont", "c'est", "etait", "sera", "pas", "peu"]
         guard let n, let next = state.token(n) else {
             guard state.endsClause else { return false }
