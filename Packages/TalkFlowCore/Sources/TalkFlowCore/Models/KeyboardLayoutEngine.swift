@@ -182,10 +182,28 @@ public enum KeyboardLayoutEngine {
         "%": ["‰"],
     ]
 
+    /// Long-press callout accents, in Apple's French order (the base letter is added first by the callout).
+    public static let calloutAccentVariants: [String: [String]] = [
+        "e": ["é", "è", "ê", "ë", "ę", "ė", "ē"],
+        "a": ["à", "á", "â", "ä", "æ", "ã", "å", "ā"],
+        "u": ["ù", "ú", "û", "ü", "ū"],
+        "i": ["î", "ï", "í", "ī", "į", "ì"],
+        "o": ["ô", "ö", "ò", "ó", "œ", "ø", "ō", "õ"],
+        "c": ["ç", "ć", "č"],
+        "n": ["ñ", "ń"],
+        "y": ["ÿ"],
+    ]
+
+    /// `true` when the letters page shows the accent / apostrophe key after `n` (AZERTY only).
+    public static func hasAccentKey(page: KeyboardPage, layout: KeyboardLayoutMode) -> Bool {
+        page == .letters && layout == .azerty
+    }
+
     public static func longPressVariants(for base: String, page: KeyboardPage, shift: ShiftState) -> [String] {
         switch page {
         case .letters:
-            return accents(for: base, shift: shift)
+            guard let variants = calloutAccentVariants[base.lowercased()] else { return [] }
+            return shift.isUppercased ? variants.map { $0.uppercased() } : variants
         case .numbers, .symbols:
             return symbolLongPressVariants[base] ?? []
         }
@@ -395,8 +413,9 @@ public enum KeyboardLayoutEngine {
 
     /// Widths for a bottom row that shows a space bar, in token order.
     ///
-    /// Apple-like and symmetric: `123` and Return share the modifier column width (same as
-    /// Shift / Backspace above), globe and accessory keys (`.`, `@`, `#`) take one letter
+    /// Apple's iOS 27 proportions at 402 pt: `123` and globe are 1.27 letter widths (42.5 pt). Without a
+    /// globe, `123` also takes the place of Apple's emoji key, so the space bar starts at the same spot.
+    /// Return is twice the modifier width (92 pt), accessory keys (`.`, `@`, `#`) take one letter
     /// width, and the space bar absorbs everything left so gaps stay uniform.
     public static func bottomRowWidths(
         tokens: [String],
@@ -409,8 +428,10 @@ public enum KeyboardLayoutEngine {
         let fixed: [Double?] = tokens.map { token in
             switch token {
             case "space": return nil
-            case "123", "return": return modifierWidth
-            case "globe": return letterWidth
+            case "123", "globe":
+                let single = (letterWidth * 1.27 * 2).rounded() / 2
+                return token == "123" && !tokens.contains("globe") ? single * 2 + gap : single
+            case "return": return (modifierWidth * 2.07 * 2).rounded() / 2
             default: return token.count >= 3 ? letterWidth * 1.5 : letterWidth
             }
         }
@@ -613,7 +634,7 @@ public enum KeyboardLayoutEngine {
             // Slot 0 (left): exact original word in quotes so tapping it keeps it literally
             slots.append(
                 KeyboardSuggestion(
-                    displayTitle: "\u{201C}\(typedWord)\u{201D}",
+                    displayTitle: "\u{00AB}\(typedWord)\u{00BB}",
                     replacementText: typedWord,
                     isKeepOriginal: true,
                     isAutoCorrection: false

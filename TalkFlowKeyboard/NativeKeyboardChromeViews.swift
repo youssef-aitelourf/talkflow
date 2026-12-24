@@ -177,7 +177,6 @@ final class NativeKeyboardTopBarView: UIView {
         centerContainer.addSubview(retryPendingButton)
 
         micButton.translatesAutoresizingMaskIntoConstraints = false
-        micButton.layer.cornerRadius = 21
         micButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
         micButton.accessibilityIdentifier = "micButton"
         micButton.accessibilityLabel = "Dicter"
@@ -323,8 +322,8 @@ final class NativeKeyboardTopBarView: UIView {
             retryPendingButton.centerYAnchor.constraint(equalTo: centerContainer.centerYAnchor),
             retryPendingButton.heightAnchor.constraint(equalToConstant: 34),
 
-            micButton.widthAnchor.constraint(equalToConstant: 42),
-            micButton.heightAnchor.constraint(equalToConstant: 42),
+            micButton.widthAnchor.constraint(equalToConstant: 36),
+            micButton.heightAnchor.constraint(equalToConstant: 36),
 
             recordingStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             recordingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
@@ -457,7 +456,7 @@ final class NativeKeyboardTopBarView: UIView {
         } else {
             iconName = "slider.horizontal.3"
         }
-        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        let cfg = UIImage.SymbolConfiguration(pointSize: 20, weight: .regular)
         modeToggleButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
         modeToggleButton.tintColor = (currentPrivateMode && showsToneStyleBadge) ? .systemIndigo : .secondaryLabel
         modeToggleButton.accessibilityLabel = !showsToneStyleBadge
@@ -593,19 +592,19 @@ final class NativeKeyboardTopBarView: UIView {
                 divider.translatesAutoresizingMaskIntoConstraints = false
                 divider.isHidden = true
                 NSLayoutConstraint.activate([
-                    divider.widthAnchor.constraint(equalToConstant: 1),
+                    divider.widthAnchor.constraint(equalToConstant: 0.5),
                     divider.heightAnchor.constraint(equalToConstant: 20),
                 ])
                 suggestionsStack.addArrangedSubview(divider)
             }
             btn.tag = index
             btn.isHidden = true
-            btn.layer.cornerRadius = 8
+            btn.layer.cornerRadius = 19
             btn.layer.cornerCurve = .continuous
             btn.titleLabel?.adjustsFontSizeToFitWidth = true
             btn.titleLabel?.minimumScaleFactor = 0.75
             btn.translatesAutoresizingMaskIntoConstraints = false
-            btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 38).isActive = true
             btn.addTarget(self, action: #selector(handleSuggestionTouchDown(_:)), for: .touchDown)
             btn.addTarget(self, action: #selector(handleSuggestionButtonTap(_:)), for: .touchUpInside)
             suggestionsStack.addArrangedSubview(btn)
@@ -620,9 +619,13 @@ final class NativeKeyboardTopBarView: UIView {
     private func applySuggestionsToPool() {
         let isDark = traitCollection.userInterfaceStyle == .dark
         let isBold = traitCollection.legibilityWeight == .bold
-        let activePillBg = isDark ? UIColor(white: 1.0, alpha: 0.28) : UIColor(white: 1.0, alpha: 0.96)
+        // Apple: the pending auto-correction sits in a capsule (light: translucent white, dark: gray 118/255).
+        let activePillBg = isDark ? UIColor(white: 118.0 / 255.0, alpha: 1.0) : UIColor(white: 1.0, alpha: 0.7)
         let fg: UIColor = isDark ? .white : .black
         let count = currentSuggestions.count
+        let highlightedIndexes = Set(currentSuggestions.indices.filter {
+            currentSuggestions[$0].isAutoCorrection || currentSuggestions[$0].isAutofill
+        })
 
         // Equal-width constraints only bind visible slots (hidden arranged subviews collapse to zero width).
         if count != visibleSuggestionSlots {
@@ -636,8 +639,10 @@ final class NativeKeyboardTopBarView: UIView {
             for (index, btn) in suggestionButtons.enumerated() {
                 if index > 0 {
                     let divider = suggestionDividers[index - 1]
-                    divider.backgroundColor = fg.withAlphaComponent(0.14)
+                    divider.backgroundColor = fg.withAlphaComponent(0.2)
+                    // Separators next to the capsule are hidden.
                     divider.isHidden = index >= count
+                        || highlightedIndexes.contains(index) || highlightedIndexes.contains(index - 1)
                 }
                 guard index < count else {
                     btn.isHidden = true
@@ -659,8 +664,8 @@ final class NativeKeyboardTopBarView: UIView {
                     btn.setTitle(suggestion.displayTitle, for: .normal)
                     btn.titleLabel?.lineBreakMode = .byTruncatingTail
                 }
-                let weight: UIFont.Weight = suggestion.isAutoCorrection ? .semibold : (isBold ? .semibold : .regular)
-                btn.titleLabel?.font = .systemFont(ofSize: suggestion.sfSymbolName == nil ? 16 : 15, weight: weight)
+                let weight: UIFont.Weight = isBold ? .semibold : .regular
+                btn.titleLabel?.font = .systemFont(ofSize: suggestion.sfSymbolName == nil ? 17 : 15, weight: weight)
                 btn.setTitleColor(fg, for: .normal)
                 btn.tintColor = fg
                 btn.backgroundColor = (suggestion.isAutoCorrection || suggestion.isAutofill) ? activePillBg : .clear
@@ -873,10 +878,11 @@ final class NativeKeyboardTopBarView: UIView {
         let fg: UIColor = isDark ? .white : .black
 
         modeToggleButton.tintColor = (currentPrivateMode && showsToneStyleBadge) ? .systemIndigo : .secondaryLabel
-        micButton.backgroundColor = isDark ? .white : .black
-        micButton.tintColor = isDark ? .black : .white
+        // Plain, borderless mic with the weight of Apple's keyboard symbols.
+        micButton.backgroundColor = .clear
+        micButton.tintColor = .label
         micButton.setImage(
-            UIImage(systemName: "mic.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)),
+            UIImage(systemName: "mic", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .regular)),
             for: .normal
         )
 
@@ -1328,12 +1334,22 @@ final class NativeWaveformBarsView: UIView {
 final class ButtonFriendlyScrollView: UIScrollView {
     override init(frame: CGRect) {
         super.init(frame: frame)
-        canCancelContentTouches = true
+        configure()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
         canCancelContentTouches = true
+        if #available(iOS 26.0, *) {
+            // The bar touches the keyboard's edge: the system edge effect would blur its buttons.
+            for effect in [topEdgeEffect, bottomEdgeEffect, leftEdgeEffect, rightEdgeEffect] {
+                effect.isHidden = true
+            }
+        }
     }
 
     override func touchesShouldCancel(in view: UIView) -> Bool {

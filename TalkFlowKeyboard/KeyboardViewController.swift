@@ -330,6 +330,11 @@ final class KeyboardViewController: UIInputViewController {
     private var lastAutoCorrection: (original: String, corrected: String, suffix: String)?
     private var currentWordTouchPoints: [KeyboardTouchPoint?] = []
     private var ignoredWords = Set<String>()
+    private var lastCorrectionWasDeferred = false
+    /// Typed word of the immediate correction, when a deferred one was applied together with it.
+    private var lastImmediateOriginal: String?
+    /// Context right after the user undid a deferred correction (no further deferred fix in that sentence).
+    private var deferredRestoredContext: String?
     /// `fieldTraits` stays valid until the host reports a text/selection/field change.
     private var isFieldTraitsCacheValid = false
     private var sharedFiles = SharedFileChangeTracker()
@@ -339,7 +344,8 @@ final class KeyboardViewController: UIInputViewController {
     private var vocabularyFlushTask: Task<Void, Never>?
     private var topBarTopConstraint: NSLayoutConstraint?
 
-    private static let fixedKeyboardHeight: CGFloat = 273
+    /// 43.5 pt suggestion bar + 8 pt + 4 key rows (205 pt): Apple's iOS 27 key rows start 51.5 pt under the top edge.
+    private static let fixedKeyboardHeight: CGFloat = 257
     private static let compactKeyboardHeight: CGFloat = 205
     private static let vocabularyFlushDelay: Duration = .seconds(4)
     private static let showKeysStorageKey = "talkflow.keyboard.showLetterKeys.v1"
@@ -383,7 +389,8 @@ final class KeyboardViewController: UIInputViewController {
         // 2. Pure UIKit 120 Hz Edge-to-Edge Multi-Touch Voronoi Grid (zero dead zones in outer margins or gaps!)
         gridView.translatesAutoresizingMaskIntoConstraints = false
         gridView.timings = timings
-        gridView.contentInsets = UIEdgeInsets(top: 10, left: 6.5, bottom: 4, right: 6.5)
+        gridView.contentInsets = UIEdgeInsets(top: 8, left: 6.5, bottom: 0.5, right: 6.5)
+        gridView.onAccentKeyTap = { [weak self] in self?.handleAccentKeyTap() }
         gridView.onCharacterTap = { [weak self] char in self?.handleCharacterTap(char, touchPoint: nil) }
         gridView.onCharacterTapWithPoint = { [weak self] char, point in self?.handleCharacterTap(char, touchPoint: point) }
         gridView.onInsertString = { [weak self] text in self?.handleLiteralStringInsert(text, playsHaptic: false) }
@@ -408,7 +415,7 @@ final class KeyboardViewController: UIInputViewController {
         let hc = view.heightAnchor.constraint(equalToConstant: targetKeyboardHeight)
         hc.priority = UILayoutPriority(999)
         self.heightConstraint = hc
-        let topBarTop = topBarView.topAnchor.constraint(equalTo: contentContainerView.topAnchor, constant: 8)
+        let topBarTop = topBarView.topAnchor.constraint(equalTo: contentContainerView.topAnchor, constant: 0)
         self.topBarTopConstraint = topBarTop
 
         let lead = contentContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
@@ -428,7 +435,7 @@ final class KeyboardViewController: UIInputViewController {
             topBarView.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor, constant: 6.5),
             topBarView.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor, constant: -6.5),
             topBarTop,
-            topBarView.heightAnchor.constraint(equalToConstant: 44),
+            topBarView.heightAnchor.constraint(equalToConstant: 43.5),
 
             gridView.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor),
             gridView.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor),
@@ -530,9 +537,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private func applyHeightClass() {
         let compact = traitCollection.verticalSizeClass == .compact
-        topBarTopConstraint?.constant = compact ? 2 : 8
+        topBarTopConstraint?.constant = compact ? 2 : 0
         gridView.isCompactHeight = compact
-        gridView.contentInsets = UIEdgeInsets(top: compact ? 6 : 10, left: 6.5, bottom: compact ? 3 : 4, right: 6.5)
+        gridView.contentInsets = UIEdgeInsets(top: compact ? 6 : 8, left: 6.5, bottom: compact ? 3 : 0.5, right: 6.5)
         reassertKeyboardHeight()
     }
 
@@ -723,6 +730,25 @@ final class KeyboardViewController: UIInputViewController {
             previousCharacter: ctx?.last,
             languageProbabilities: correctionEngine.languageModel.currentProbabilities
         )
+        gridView.updateAccentKeyContext(contextBefore: ctx)
+    }
+
+    // MARK: - Accent key
+
+    /// Accent / apostrophe key (AZERTY): cycles the letter before the cursor through its accents, or types an apostrophe.
+    private func handleAccentKeyTap() {
+        let context = contextSyncTracker.effectiveContextBeforeInput(proxyContext: textDocumentProxy.documentContextBeforeInput)
+        let expected: String
+        switch AccentKeyLogic.outcome(contextBefore: context) {
+        case .insertApostrophe:
+            handleCharacterTap("'", touchPoint: nil)
+            expected = (context ?? "") + "'"
+        case .replacePrevious(let replacement):
+            handleAccentReplaceTap(replacement)
+            expected = String((context ?? "").dropLast()) + replacement
+        }
+        // The proxy can still report the old text for a moment: refresh the key label from the expected text.
+        gridView.updateAccentKeyContext(contextBefore: expected)
     }
 
     private func syncViewsState() {
@@ -2164,8 +2190,72 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// Immediate correction of the word just typed, then the Apple-like deferred pass (a/à, ou/où, la/là,
+    /// participles…) that may revisit the word before it: "a bientot" becomes "à bientôt".
     @discardableResult
     private func applyAutoCorrectionIfNeeded(suffix: String, context: String? = nil) -> Bool {
+        let before = context ?? textDocumentProxy.documentContextBeforeInput
+        lastCorrectionWasDeferred = false
+        lastImmediateOriginal = nil
+        guard applyImmediateAutoCorrectionIfNeeded(suffix: suffix, context: context) else {
+            return applyDeferredCorrectionIfNeeded(suffix: suffix, context: before)
+        }
+        guard let before, let immediate = lastAutoCorrection, before.hasSuffix(immediate.original) else { return true }
+        let corrected = String(before.dropLast(immediate.original.count)) + immediate.corrected
+        if applyDeferredCorrectionIfNeeded(suffix: suffix, context: corrected),
+           let deferred = lastAutoCorrection, deferred.original.hasSuffix(immediate.corrected) {
+            // One backspace undoes both corrections at once.
+            lastAutoCorrection = (
+                original: String(deferred.original.dropLast(immediate.corrected.count)) + immediate.original,
+                corrected: deferred.corrected,
+                suffix: suffix
+            )
+            lastImmediateOriginal = immediate.original
+        }
+        return true
+    }
+
+    private func applyDeferredCorrectionIfNeeded(suffix: String, context: String?) -> Bool {
+        guard !Self.isVoiceOnlyKeyboard,
+              let context,
+              let committed = KeyboardLayoutEngine.currentWordBeforeCursor(contextBeforeInput: context) else { return false }
+        if let restored = deferredRestoredContext {
+            // A word the user just restored stays untouched until the sentence ends.
+            if context.hasPrefix(restored), !context.dropFirst(restored.count).contains(where: { ".!?\n".contains($0) }) {
+                return false
+            }
+            deferredRestoredContext = nil
+        }
+        guard let fix = correctionEngine.deferredCorrection(
+            contextBeforeInput: context,
+            committedWord: committed,
+            suffix: suffix,
+            fieldTraits: currentFieldTraits(),
+            knownWords: knownVocabulary,
+            vocabularyStore: vocabularyStore,
+            ignoredWords: ignoredWords,
+            backing: textCheckerBacking
+        ), fix.replaceCharacterCount > 0, context.count >= fix.replaceCharacterCount else { return false }
+
+        let original = String(context.suffix(fix.replaceCharacterCount))
+        recordExpectedLocalEdit(contextBefore: context, deletedCount: fix.replaceCharacterCount, inserted: fix.replacement)
+        for _ in 0..<fix.replaceCharacterCount {
+            textDocumentProxy.deleteBackward()
+        }
+        textDocumentProxy.insertText(fix.replacement)
+        correctionEngine.recordCommittedContext(
+            contextBeforeInput: String(context.dropLast(fix.replaceCharacterCount)) + fix.replacement,
+            vocabularyStore: vocabularyStore,
+            backing: textCheckerBacking
+        )
+        cachedAutoCorrectCheck = nil
+        lastAutoCorrection = (original: original, corrected: fix.replacement, suffix: suffix)
+        lastCorrectionWasDeferred = true
+        return true
+    }
+
+    @discardableResult
+    private func applyImmediateAutoCorrectionIfNeeded(suffix: String, context: String? = nil) -> Bool {
         let resolvedContext = context ?? textDocumentProxy.documentContextBeforeInput
         let traits = currentFieldTraits()
         defer { currentWordTouchPoints.removeAll(keepingCapacity: true) }
@@ -2653,11 +2743,18 @@ final class KeyboardViewController: UIInputViewController {
             }
             recordExpectedLocalEdit(contextBefore: before, deletedCount: deleteCount, inserted: pendingRevert.original)
             textDocumentProxy.insertText(pendingRevert.original)
-            rememberUserWord(pendingRevert.original)
+            let revertedContext = String(before.dropLast(min(before.count, deleteCount))) + pendingRevert.original
+            if lastCorrectionWasDeferred {
+                deferredRestoredContext = revertedContext
+                if let typed = lastImmediateOriginal { rememberUserWord(typed) }
+            } else {
+                rememberUserWord(pendingRevert.original)
+            }
+            lastCorrectionWasDeferred = false
+            lastImmediateOriginal = nil
             currentWordTouchPoints.removeAll(keepingCapacity: true)
             lastAutoCorrection = nil
             refreshReturnKeyEnabledStateOnly()
-            let revertedContext = String(before.dropLast(min(before.count, deleteCount))) + pendingRevert.original
             syncAutoCapitalization(allowDeactivate: true, contextOverride: revertedContext, respectManualOverride: false)
             scheduleSuggestionUpdate(delayMs: 40)
             return

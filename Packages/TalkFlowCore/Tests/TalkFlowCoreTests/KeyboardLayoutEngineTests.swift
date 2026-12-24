@@ -75,7 +75,7 @@ struct KeyboardLayoutEngineTests {
         #expect(bar.count == 3)
         #expect(bar[0].isKeepOriginal == true)
         #expect(bar[0].replacementText == "prochiakn")
-        #expect(bar[0].displayTitle == "\u{201C}prochiakn\u{201D}")
+        #expect(bar[0].displayTitle == "\u{00AB}prochiakn\u{00BB}")
         #expect(bar[1].isAutoCorrection == true)
         #expect(bar[1].replacementText == "prochain")
         #expect(bar[2].replacementText == "prochaine")

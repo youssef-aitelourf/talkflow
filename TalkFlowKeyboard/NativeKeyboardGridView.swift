@@ -1,4 +1,5 @@
 import TalkFlowCore
+import CoreText
 import UIKit
 
 enum NativeKeyAction: Equatable, Sendable {
@@ -11,6 +12,8 @@ enum NativeKeyAction: Equatable, Sendable {
     case globe
     case space
     case returnKey
+    /// AZERTY accent / apostrophe key right of `n` (`AccentKeyLogic`).
+    case accentKey
 }
 
 /// Pure UIKit 120 Hz multi-touch keyboard grid — zero SwiftUI wrappers in the touch path.
@@ -24,7 +27,7 @@ enum NativeKeyAction: Equatable, Sendable {
 /// - Full host field traits: return key label/enabled state, email/URL/Twitter/numpad layouts, dark appearance (K2).
 /// - System-respecting input click audio via `UIInputViewAudioFeedback` (K5).
 final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
-    static let gridHeight: CGFloat = 4 * 43.0 + 3 * 11.5 // 206.5 pt
+    static let gridHeight: CGFloat = 4 * 43.0 + 3 * 11.0 // 205 pt (Apple: row pitch 54)
 
     /// Required by `UIInputViewAudioFeedback` so `UIDevice.current.playInputClick()` works when visible (K5).
     var enableInputClicksWhenVisible: Bool { true }
@@ -53,6 +56,12 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
     var onTrackpadStart: (() -> Void)?
     var onTrackpadMove: ((Int) -> Void)?
     var onTrackpadEnd: (() -> Void)?
+    var onAccentKeyTap: (() -> Void)?
+
+    /// Context of the accent key (`AccentKeyLogic`): label and long-press options follow the text before the cursor.
+    private var accentKeyShowsAcute = true
+    private var accentKeyCalloutOptions: [String] = ["'"]
+    private var accentCalloutFromAccentKey = false
 
     private(set) var layoutMode: KeyboardLayoutMode = .azerty
     private(set) var page: KeyboardPage = .letters
@@ -122,7 +131,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
     }
 
     private let hGap: CGFloat = 6.0
-    private var vGap: CGFloat = 11.5
+    private var vGap: CGFloat = 11.0
     private var keyHeight: CGFloat = 43.0
     private var modifierWidth: CGFloat = 46.0
 
@@ -225,6 +234,17 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    /// Refreshes the accent key label (`´` or `'`) and its long-press options from the text before the cursor.
+    func updateAccentKeyContext(contextBefore: String?) {
+        let showsAcute = AccentKeyLogic.showsAcuteLabel(contextBefore: contextBefore)
+        accentKeyCalloutOptions = AccentKeyLogic.longPressOptions(contextBefore: contextBefore)
+        guard showsAcute != accentKeyShowsAcute else { return }
+        accentKeyShowsAcute = showsAcute
+        if let key = allKeys.first(where: { $0.action == .accentKey }) {
+            configureAccentKey(key, style: currentVisualStyle())
+        }
+    }
+
     func setShift(_ newShift: ShiftState) {
         guard shift != newShift else { return }
         shift = newShift
@@ -306,6 +326,9 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         var r2: [KeyCapView] = []
         r2.append(makeKey(action: page == .letters ? .shift : .symbolSubpage))
         r2.append(contentsOf: rows[2].map { makeKey(action: .character($0)) })
+        if KeyboardLayoutEngine.hasAccentKey(page: page, layout: layoutMode) {
+            r2.append(makeKey(action: .accentKey))
+        }
         r2.append(makeKey(action: .backspace))
         // Row 3: Contextual bottom bar driven by KeyboardFieldContext (K6.1)
         let fieldContext = inputProfile.fieldContext
@@ -350,7 +373,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 if page == .letters {
                     let display = KeyboardLayoutEngine.displayCharacter(base, shift: shift)
                     let font = shift.isUppercased ? style.uppercaseFont : style.lowercaseFont
-                    key.updateLabel(text: display, font: font, fgColor: style.fgColor)
+                    key.updateLabel(text: display, font: font, fgColor: style.fgColor, lift: shift.isUppercased ? 0.8 : 2)
                     key.accessibilityLabel = display
                 }
             case .shift:
@@ -361,31 +384,35 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    /// Glyph drawn on the key, like Apple: curly quotes and a centered asterisk. The typed character is unchanged.
+    private static func keycapGlyph(_ character: String) -> String {
+        switch character {
+        case "'": "\u{2019}"
+        case "\"": "\u{201D}"
+        case "*": "\u{2217}"
+        default: character
+        }
+    }
+
     private func applyThemeAndFontsToAllKeys() {
         let style = currentVisualStyle()
         for key in allKeys {
-            key.applyChrome(
-                cornerRadius: 8.5,
-                shadowColor: style.shadowColor,
-                shadowOpacity: style.shadowOpacity,
-                borderColor: style.borderColor
-            )
+            key.applyChrome(cornerRadius: 8.5, borderColor: style.borderColor)
             switch key.action {
             case .character(let base):
                 let display = page == .letters
                     ? KeyboardLayoutEngine.displayCharacter(base, shift: shift)
                     : base
-                let font = (page == .letters && !shift.isUppercased)
-                    ? style.lowercaseFont
-                    : style.uppercaseFont
-                key.setColors(normal: style.keyCapColor, highlighted: style.highlightColor)
-                key.updateLabel(text: display, font: font, fgColor: style.fgColor)
+                let isLowercase = page == .letters && !shift.isUppercased
+                let font = isLowercase ? style.lowercaseFont : (page == .letters ? style.uppercaseFont : style.symbolFont)
+                key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
+                key.updateLabel(text: Self.keycapGlyph(display), font: font, fgColor: style.fgColor, lift: isLowercase ? 2 : 0.8)
                 key.accessibilityLabel = display
                 key.accessibilityIdentifier = "key_\(base)"
                 key.accessibilityTraits = .keyboardKey
 
             case .insertString(let value):
-                key.setColors(normal: style.keyCapColor, highlighted: style.highlightColor)
+                key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
                 key.updateLabel(text: value, font: style.specialFont, fgColor: style.fgColor)
                 key.accessibilityLabel = value
                 key.accessibilityIdentifier = "key_\(value)"
@@ -394,16 +421,19 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             case .shift:
                 configureShiftKey(key, style: style)
 
+            case .accentKey:
+                configureAccentKey(key, style: style)
+
             case .symbolSubpage:
                 let title = page == .numbers ? "#+=" : "123"
-                key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
-                key.updateLabel(text: title, font: style.spaceFont, fgColor: style.fgColor)
+                key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
+                key.updateLabel(text: title, font: style.subpageFont, fgColor: style.fgColor)
                 key.accessibilityLabel = page == .numbers ? "Symboles supplémentaires" : "Chiffres"
                 key.accessibilityIdentifier = "key_subpage"
                 key.accessibilityTraits = .button
 
             case .backspace:
-                key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
+                key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
                 key.updateSymbol(name: "delete.left", config: style.symbolConfig, fgColor: style.fgColor)
                 key.accessibilityLabel = "Supprimer"
                 key.accessibilityIdentifier = "key_backspace"
@@ -411,33 +441,29 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
             case .pageToggle:
                 let title = page == .letters ? "123" : "ABC"
-                key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
+                key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
                 key.updateLabel(text: title, font: style.specialFont, fgColor: style.fgColor)
                 key.accessibilityLabel = page == .letters ? "Chiffres et symboles" : "Lettres"
                 key.accessibilityIdentifier = "key_123"
                 key.accessibilityTraits = .button
 
             case .globe:
-                key.setColors(normal: style.specialColor, highlighted: style.highlightColor)
+                key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
                 key.updateSymbol(name: "globe", config: style.symbolConfig, fgColor: style.fgColor)
                 key.accessibilityLabel = "Changer de clavier"
                 key.accessibilityIdentifier = "key_globe"
                 key.accessibilityTraits = .button
 
             case .space:
-                key.setColors(normal: style.keyCapColor, highlighted: style.highlightColor)
-                key.updateLabel(
-                    text: "TalkFlow",
-                    font: style.spaceFont,
-                    fgColor: style.fgColor.withAlphaComponent(style.isDark ? 0.85 : 0.72)
-                )
+                key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
+                key.updateLabel(text: "", font: style.specialFont, fgColor: style.fgColor)
                 key.accessibilityLabel = "Espace"
                 key.accessibilityIdentifier = "key_space"
                 key.accessibilityTraits = .keyboardKey
 
             case .returnKey:
                 let isProminent = returnKeyStyle.isProminentAction && isReturnKeyEnabled
-                let bg = isProminent ? UIColor.systemBlue : style.specialColor
+                let bg = isProminent ? UIColor.systemBlue : style.keyColor
                 let hl = isProminent ? UIColor.systemBlue.withAlphaComponent(0.75) : style.highlightColor
                 let fg: UIColor = {
                     if !isReturnKeyEnabled {
@@ -481,15 +507,24 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         case .once: "Majuscule activée"
         case .capsLock: "Verrouillage majuscules activé"
         }
-        let bg = shift.isUppercased ? style.activeShiftColor : style.specialColor
-        let fg = (shift.isUppercased && !style.isDark) ? UIColor.black : style.fgColor
-        key.setColors(normal: bg, highlighted: style.highlightColor)
-        key.updateSymbol(name: iconName, config: style.symbolConfig, fgColor: fg)
+        // Apple: the active shift keeps the common key color, only the symbol is filled.
+        key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
+        key.updateSymbol(name: iconName, config: style.symbolConfig, fgColor: style.fgColor)
         key.accessibilityLabel = label
         key.accessibilityIdentifier = "key_shift"
         var traits: UIAccessibilityTraits = .button
         if shift.isUppercased { traits.insert(.selected) }
         key.accessibilityTraits = traits
+    }
+
+    private func configureAccentKey(_ key: KeyCapView, style: VisualStyle) {
+        key.setColors(normal: style.keyColor, highlighted: style.highlightColor)
+        // Typographic look: the acute accent `´` or the apostrophe `'` (a straight one is inserted either way).
+        let title = accentKeyShowsAcute ? "\u{00B4}" : "\u{2019}"
+        key.updateLabel(text: title, font: style.lowercaseFont, fgColor: style.fgColor, lift: 2)
+        key.accessibilityLabel = accentKeyShowsAcute ? "Accent" : "Apostrophe"
+        key.accessibilityIdentifier = "key_accent"
+        key.accessibilityTraits = .keyboardKey
     }
 
     // MARK: - Exact iOS 27 Pixel Layout
@@ -507,7 +542,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             let availableHeight = bounds.height - contentInsets.top - contentInsets.bottom
             keyHeight = max(26.0, min(43.0, (availableHeight - 3 * vGap) / 4.0))
         } else {
-            vGap = 11.5
+            vGap = 11.0
             keyHeight = 43.0
         }
 
@@ -548,7 +583,9 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
         let letterW = max(24, (totalWidth - 9 * hGap) / 10.0)
         // Shift/Backspace/Return scale with the letters on narrow widths (one-handed mode, small phones).
-        modifierWidth = min(46.0, max(34.0, (letterW * 1.41).rounded()))
+        // Apple: shift / backspace are 44.5 pt at 402 pt wide (1.33 letter widths).
+        modifierWidth = min(46.0, max(34.0, (letterW * 1.33 * 2).rounded() / 2))
+        let widthScale = totalWidth / 388.0
 
         // Row 0: 10 uniform keys
         let r0 = rowKeys[0]
@@ -580,13 +617,12 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                     key.frame = CGRect(x: midStartX + CGFloat(i) * (letterW + hGap), y: r2Y, width: letterW, height: keyHeight)
                 }
             } else {
-                let innerInset: CGFloat = 10.0
-                let available = totalWidth - 2 * modifierWidth - 2 * innerInset
-                let count = max(1, midKeys.count)
-                let symW = (available - CGFloat(count - 1) * hGap) / CGFloat(count)
-                let startX = leftX + modifierWidth + innerInset
+                // Apple: 5 punctuation keys, first at 63.5 pt, pitch 55.4 pt, width 49.4 pt (at 402 pt).
+                let symW = 49.4 * widthScale
+                let pitch = 55.4 * widthScale
+                let startX = leftX + (63.5 - 7.0) * widthScale
                 for (i, key) in midKeys.enumerated() {
-                    key.frame = CGRect(x: startX + CGFloat(i) * (symW + hGap), y: r2Y, width: symW, height: keyHeight)
+                    key.frame = CGRect(x: startX + CGFloat(i) * pitch, y: r2Y, width: symW, height: keyHeight)
                 }
             }
         }
@@ -598,9 +634,9 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         let accessories = fieldContext.bottomRowAccessoryKeys
         let hasAccessories = !accessories.isEmpty
         let hasExtraLeftKey = needsInputModeSwitchKey
-        // Same width as the backspace key above, so the right column stays symmetric.
+        // `.url` row only (the other contexts use `bottomRowWidths`): Return stays backspace-sized.
         let returnW = modifierWidth
-        let toggleW: CGFloat = (hasExtraLeftKey || hasAccessories) ? 46 : min(94, max(78, totalWidth * 0.235))
+        let toggleW: CGFloat = (hasExtraLeftKey || hasAccessories) ? 46 : 42.5 * widthScale
         let leftAuxW: CGFloat = 40
 
         if fieldContext.showsSpaceBar {
@@ -761,6 +797,18 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                 )
                 scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shift, insertedChar: nil, event: event)
 
+            case .accentKey:
+                touchSequenceCounter &+= 1
+                pendingCommits[tid] = PendingKeyTouch(
+                    key: key,
+                    touchPoint: nil,
+                    shiftAtTouch: shift,
+                    sequence: touchSequenceCounter,
+                    feedbackFired: true
+                )
+                showKeyPopup(for: key, character: accentKeyShowsAcute ? "\u{00B4}" : "\u{2019}", touchID: tid)
+                scheduleLongPressIfNeeded(for: key, touchID: tid, shiftAtTouch: shift, insertedChar: "'")
+
             case .symbolSubpage, .returnKey:
                 touchSequenceCounter &+= 1
                 pendingCommits[tid] = PendingKeyTouch(
@@ -904,7 +952,18 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
                         )
                         showKeyPopup(for: newKey, character: char, touchID: tid)
                         scheduleLongPressIfNeeded(for: newKey, touchID: tid, shiftAtTouch: shiftNow, insertedChar: char)
-                    } else if newKey.action == .returnKey && isReturnKeyEnabled || newKey.action == .symbolSubpage || newKey.action == .globe {
+                    } else if newKey.action == .accentKey {
+                        pendingCommits[tid] = PendingKeyTouch(
+                            key: newKey,
+                            touchPoint: nil,
+                            shiftAtTouch: existing.shiftAtTouch,
+                            sequence: existing.sequence,
+                            feedbackFired: existing.feedbackFired
+                        )
+                        showKeyPopup(for: newKey, character: accentKeyShowsAcute ? "\u{00B4}" : "\u{2019}", touchID: tid)
+                        scheduleLongPressIfNeeded(for: newKey, touchID: tid, shiftAtTouch: existing.shiftAtTouch, insertedChar: "'")
+                    } else if newKey.action == .returnKey && isReturnKeyEnabled || newKey.action == .symbolSubpage
+                                || newKey.action == .globe {
                         pendingCommits[tid] = PendingKeyTouch(
                             key: newKey,
                             touchPoint: nil,
@@ -990,11 +1049,16 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             let chosen = accentCalloutPopup?.selectedCharacter
             pendingCommits.removeValue(forKey: tid)
             dismissAccentCallout()
+            let fromAccentKey = accentCalloutFromAccentKey
+            accentCalloutFromAccentKey = false
             if !cancelled, let chosen {
                 if activeShiftTouchID != nil && tid != activeShiftTouchID {
                     shiftChordUsedLetter = true
                 }
-                if let onCalloutSelection {
+                if fromAccentKey && chosen != "'", let onAccentReplace {
+                    // Accent key callout: the accent replaces the letter before the cursor.
+                    onAccentReplace(chosen)
+                } else if let onCalloutSelection {
                     onCalloutSelection(chosen)
                 } else if chosen.count > 1, let onInsertString {
                     onInsertString(chosen)
@@ -1143,6 +1207,11 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    /// Highest y (in this view's coordinates) that is still inside the keyboard: popups cannot draw above it.
+    private var visibleTopLimit: CGFloat {
+        -(frame.minY + (superview?.frame.minY ?? 0)) + 1
+    }
+
     private func showKeyPopup(for key: KeyCapView, character: String, touchID: ObjectIdentifier) {
         dismissKeyPopup(for: touchID, immediate: true)
         let popup: KeyPressPopupView
@@ -1158,7 +1227,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             character: character,
             over: key.frame,
             containerWidth: bounds.width,
-            horizontalInset: contentInsets.left,
+            topLimit: visibleTopLimit,
             isDark: isDark,
             isBold: isBold
         )
@@ -1288,6 +1357,10 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             if isReturnKeyEnabled {
                 onReturnTap?()
             }
+
+        case .accentKey:
+            onAccentKeyTap?()
+
         }
     }
 
@@ -1307,19 +1380,19 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             accentCalloutPopup = callout
         }
 
-        // Apple iOS convention:
-        // - Keys on left half expand rightward with the primary accent first (right over the finger).
-        // - Keys on right half expand leftward with the primary accent last (right over the finger).
+        // Apple iOS convention: the base character sits over the finger and is selected first;
+        // the bar extends toward the side with room (rightward on the left half, leftward on the right half).
         let isRightHalf = key.frame.midX >= bounds.width * 0.5
         let orderedItems: [String]
         let defaultIndex: Int
         if isRightHalf {
-            orderedItems = [insertedChar] + Array(variants.reversed())
+            orderedItems = Array(variants.reversed()) + [insertedChar]
             defaultIndex = orderedItems.count - 1
         } else {
-            orderedItems = variants + [insertedChar]
+            orderedItems = [insertedChar] + variants
             defaultIndex = 0
         }
+        accentCalloutFromAccentKey = key.action == .accentKey
 
         let isDark = effectiveIsDark
         let isBold = traitCollection.legibilityWeight == .bold
@@ -1328,6 +1401,7 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             defaultIndex: defaultIndex,
             over: key.frame,
             containerWidth: bounds.width,
+            topLimit: visibleTopLimit,
             isDark: isDark,
             isBold: isBold
         )
@@ -1398,6 +1472,22 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
             longPressTimers[touchID] = timer
 
+        case .accentKey:
+            let variants = Array(accentKeyCalloutOptions.dropFirst())
+            guard !variants.isEmpty else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: timings.accentLongPressDelay, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let activeKey = self.activeTouches[touchID], activeKey.action == action else { return }
+                    self.presentAccentCallout(
+                        for: activeKey,
+                        variants: variants,
+                        insertedChar: "'",
+                        touchID: touchID
+                    )
+                }
+            }
+            longPressTimers[touchID] = timer
+
         case .globe:
             guard let event else { return }
             let timer = Timer.scheduledTimer(withTimeInterval: 0.30, repeats: false) { [weak self] _ in
@@ -1431,16 +1521,17 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
         let isDark: Bool
         let uppercaseFont: UIFont
         let lowercaseFont: UIFont
+        /// Numbers and symbols pages: brackets, dashes and operators centered on the capitals' height.
+        let symbolFont: UIFont
+        /// `123` / `ABC` (18 pt).
         let specialFont: UIFont
-        let spaceFont: UIFont
+        /// `#+=` / `123` subpage key (15 pt).
+        let subpageFont: UIFont
         let symbolConfig: UIImage.SymbolConfiguration
-        let keyCapColor: UIColor
-        let specialColor: UIColor
-        let activeShiftColor: UIColor
+        /// iOS 27: every key (letters, shift, 123, backspace, return, space) shares this one color.
+        let keyColor: UIColor
         let highlightColor: UIColor
         let fgColor: UIColor
-        let shadowColor: UIColor
-        let shadowOpacity: Float
         let borderColor: UIColor?
     }
 
@@ -1451,40 +1542,44 @@ final class NativeKeyboardGridView: UIView, UIInputViewAudioFeedback {
 
         let titleMetrics = UIFontMetrics(forTextStyle: .title2)
         let bodyMetrics = UIFontMetrics(forTextStyle: .body)
-        let upper = min(max(titleMetrics.scaledValue(for: 21.5, compatibleWith: traitCollection), 20), 26)
-        let lower = min(max(titleMetrics.scaledValue(for: 24.0, compatibleWith: traitCollection), 22), 28)
-        let special = min(max(bodyMetrics.scaledValue(for: 16.0, compatibleWith: traitCollection), 15), 19)
+        // Measured on Apple's iOS 27 keyboard: lowercase 25, uppercase 21.7, 123/ABC 18, #+= 15, all regular.
+        let upper = min(max(titleMetrics.scaledValue(for: 21.7, compatibleWith: traitCollection), 20), 27)
+        let lower = min(max(titleMetrics.scaledValue(for: 25.0, compatibleWith: traitCollection), 23), 29)
+        let special = min(max(bodyMetrics.scaledValue(for: 18.0, compatibleWith: traitCollection), 16), 21)
+        let subpage = min(max(bodyMetrics.scaledValue(for: 15.0, compatibleWith: traitCollection), 14), 18)
 
-        let letterWeight: UIFont.Weight = isBold ? .semibold : .regular
-        let specialWeight: UIFont.Weight = isBold ? .semibold : .medium
-        let symWeight: UIImage.SymbolWeight = isBold ? .semibold : .medium
+        let weight: UIFont.Weight = isBold ? .semibold : .regular
+        let symWeight: UIImage.SymbolWeight = isBold ? .semibold : .regular
 
-        // Dark Mode: letters sit lighter than modifiers (Shift, Backspace, 123, Return), like the system keyboard.
-        let keyCap: UIColor = isDark
-            ? UIColor(white: 1.0, alpha: highContrast ? 0.32 : 0.25)
-            : UIColor(white: 1.0, alpha: 0.96)
-        let specialBg: UIColor = isDark
-            ? UIColor(white: 1.0, alpha: highContrast ? 0.20 : 0.13)
-            : UIColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 0.92)
-        let activeShift: UIColor = isDark ? UIColor(white: 1.0, alpha: 0.34) : .white
-        let highlight: UIColor = isDark ? UIColor(white: 1.0, alpha: 0.44) : UIColor(white: 0.82, alpha: 1.0)
+        // One color for every key, no shadow, no border (except with Increase Contrast).
+        // Dark: white at alpha 0.158 over the keyboard, i.e. solid 68/255 over 33/255.
+        let key: UIColor = isDark
+            ? UIColor(white: 1.0, alpha: highContrast ? 0.26 : 0.158)
+            : .white
+        let highlight: UIColor = isDark
+            ? UIColor(white: 1.0, alpha: highContrast ? 0.40 : 0.28)
+            : UIColor(white: 228.0 / 255.0, alpha: 1.0)
         let fg: UIColor = isDark ? .white : .black
 
         return VisualStyle(
             isDark: isDark,
-            uppercaseFont: UIFont.systemFont(ofSize: upper, weight: letterWeight),
-            lowercaseFont: UIFont.systemFont(ofSize: lower, weight: letterWeight),
-            specialFont: UIFont.systemFont(ofSize: special, weight: specialWeight),
-            spaceFont: UIFont.systemFont(ofSize: special - 0.5, weight: specialWeight),
-            symbolConfig: UIImage.SymbolConfiguration(pointSize: special + 2, weight: symWeight),
-            keyCapColor: keyCap,
-            specialColor: specialBg,
-            activeShiftColor: activeShift,
+            uppercaseFont: UIFont.systemFont(ofSize: upper, weight: weight),
+            lowercaseFont: UIFont.systemFont(ofSize: lower, weight: weight),
+            symbolFont: UIFont(
+                descriptor: UIFont.systemFont(ofSize: upper, weight: weight).fontDescriptor.addingAttributes([
+                    .featureSettings: [[
+                        UIFontDescriptor.FeatureKey.type: kCaseSensitiveLayoutType,
+                        UIFontDescriptor.FeatureKey.selector: kCaseSensitiveLayoutOnSelector,
+                    ]],
+                ]),
+                size: upper
+            ),
+            specialFont: UIFont.systemFont(ofSize: special, weight: weight),
+            subpageFont: UIFont.systemFont(ofSize: subpage, weight: weight),
+            symbolConfig: UIImage.SymbolConfiguration(pointSize: 20, weight: symWeight),
+            keyColor: key,
             highlightColor: highlight,
             fgColor: fg,
-            shadowColor: .black,
-            // Zero drop shadow in Dark Mode (matches iOS 27 Liquid Glass & eliminates 30 offscreen GPU shadow passes/frame!)
-            shadowOpacity: isDark ? 0.0 : 0.22,
             borderColor: highContrast ? fg.withAlphaComponent(0.35) : nil
         )
     }
@@ -1496,6 +1591,7 @@ final class KeyCapView: UIView {
     let isCharacterKey: Bool
     private let label = UILabel()
     private let imageView = UIImageView()
+    private lazy var labelCenterY = label.centerYAnchor.constraint(equalTo: centerYAnchor)
 
     private var normalBg: UIColor = .darkGray
     private var highlightedBg: UIColor = .gray
@@ -1503,20 +1599,12 @@ final class KeyCapView: UIView {
     private var unhighlightTask: Task<Void, Never>?
     private var highlightBeganAt: CFTimeInterval = 0
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        if layer.shadowOpacity > 0 && bounds.width > 0 && bounds.height > 0 {
-            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
-        } else if layer.shadowPath != nil {
-            layer.shadowPath = nil
-        }
-    }
-
     init(action: NativeKeyAction) {
         self.action = action
-        if case .character = action {
+        switch action {
+        case .character, .accentKey:
             isCharacterKey = true
-        } else {
+        default:
             isCharacterKey = false
         }
         super.init(frame: .zero)
@@ -1539,15 +1627,12 @@ final class KeyCapView: UIView {
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 1),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1),
-            label.topAnchor.constraint(equalTo: topAnchor),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor),
+            labelCenterY,
             imageView.centerXAnchor.constraint(equalTo: centerXAnchor),
             imageView.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
         layer.cornerCurve = .continuous
-        layer.shadowOffset = CGSize(width: 0, height: 1)
-        layer.shadowRadius = 0
     }
 
     @available(*, unavailable)
@@ -1555,10 +1640,9 @@ final class KeyCapView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func applyChrome(cornerRadius: CGFloat, shadowColor: UIColor, shadowOpacity: Float, borderColor: UIColor?) {
+    /// Flat keys: no shadow, and a border only when Increase Contrast asks for one.
+    func applyChrome(cornerRadius: CGFloat, borderColor: UIColor?) {
         layer.cornerRadius = cornerRadius
-        layer.shadowColor = shadowColor.cgColor
-        layer.shadowOpacity = shadowOpacity
         if let borderColor {
             layer.borderColor = borderColor.cgColor
             layer.borderWidth = 1
@@ -1611,7 +1695,8 @@ final class KeyCapView: UIView {
         CATransaction.commit()
     }
 
-    func updateLabel(text: String, font: UIFont, fgColor: UIColor) {
+    func updateLabel(text: String, font: UIFont, fgColor: UIColor, lift: CGFloat = 0) {
+        if labelCenterY.constant != -lift { labelCenterY.constant = -lift }
         if label.isHidden { label.isHidden = false }
         if !imageView.isHidden { imageView.isHidden = true }
         if label.text != text {
@@ -1669,7 +1754,7 @@ private final class KeyPressPopupView: UIView {
         character: String,
         over keyFrame: CGRect,
         containerWidth: CGFloat,
-        horizontalInset: CGFloat,
+        topLimit: CGFloat,
         isDark: Bool,
         isBold: Bool
     ) {
@@ -1677,85 +1762,35 @@ private final class KeyPressPopupView: UIView {
         dismissTask = nil
         presentedAt = CACurrentMediaTime()
 
-        let bulbW = max(keyFrame.width * 1.56, 52.0)
-        let bulbH: CGFloat = 44.0
-        let neckH: CGFloat = 11.0
-        let aboveH = bulbH + neckH
-
-        let bulbMinX: CGFloat
-        if keyFrame.minX <= horizontalInset + 8.0 {
-            bulbMinX = keyFrame.minX
-        } else if keyFrame.maxX >= containerWidth - horizontalInset - 8.0 {
-            bulbMinX = keyFrame.maxX - bulbW
-        } else {
-            bulbMinX = min(max(3.0, keyFrame.midX - bulbW / 2.0), max(3.0, containerWidth - bulbW - 3.0))
-        }
-
-        let minX = min(bulbMinX, keyFrame.minX)
-        let maxX = max(bulbMinX + bulbW, keyFrame.maxX)
-        let minY = keyFrame.minY - aboveH
-        let totalW = maxX - minX
-        let totalH = keyFrame.maxY - minY
+        // iOS 27: a detached rounded rectangle (about 57 x 65, radius 13) centered on the key,
+        // 3 pt above it, with a soft shadow. No neck. Top-row keys get a shorter one: nothing draws above the keyboard.
+        let width = max(57.0, keyFrame.width * 1.76)
+        let bottom = keyFrame.minY - 3.0
+        let height = min(65.0, max(40.0, bottom - topLimit))
+        let minX = min(max(3.0, keyFrame.midX - width / 2.0), max(3.0, containerWidth - width - 3.0))
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        frame = CGRect(x: minX, y: minY, width: totalW, height: totalH)
+        frame = CGRect(x: minX, y: bottom - height, width: width, height: height)
         shapeLayer.frame = bounds
 
-        let bL = bulbMinX - minX
-        let bR = bL + bulbW
-        let bT: CGFloat = 0
-        let bB = bulbH
-        let sL = keyFrame.minX - minX
-        let sR = sL + keyFrame.width
-        let sT = aboveH
-        let sB = totalH
-        let rTop: CGFloat = 10.0
-        let rBot: CGFloat = 8.5
-
-        let path = UIBezierPath()
-        path.move(to: CGPoint(x: bL + rTop, y: bT))
-        path.addLine(to: CGPoint(x: bR - rTop, y: bT))
-        path.addQuadCurve(to: CGPoint(x: bR, y: bT + rTop), controlPoint: CGPoint(x: bR, y: bT))
-        path.addLine(to: CGPoint(x: bR, y: bB - 4))
-        path.addCurve(
-            to: CGPoint(x: sR, y: sT + 4),
-            controlPoint1: CGPoint(x: bR, y: bB + neckH * 0.48),
-            controlPoint2: CGPoint(x: sR, y: sT - neckH * 0.48)
-        )
-        path.addLine(to: CGPoint(x: sR, y: sB - rBot))
-        path.addQuadCurve(to: CGPoint(x: sR - rBot, y: sB), controlPoint: CGPoint(x: sR, y: sB))
-        path.addLine(to: CGPoint(x: sL + rBot, y: sB))
-        path.addQuadCurve(to: CGPoint(x: sL, y: sB - rBot), controlPoint: CGPoint(x: sL, y: sB))
-        path.addLine(to: CGPoint(x: sL, y: sT + 4))
-        path.addCurve(
-            to: CGPoint(x: bL, y: bB - 4),
-            controlPoint1: CGPoint(x: sL, y: sT - neckH * 0.48),
-            controlPoint2: CGPoint(x: bL, y: bB + neckH * 0.48)
-        )
-        path.addLine(to: CGPoint(x: bL, y: bT + rTop))
-        path.addQuadCurve(to: CGPoint(x: bL + rTop, y: bT), controlPoint: CGPoint(x: bL, y: bT))
-        path.close()
-
-        let cgPath = path.cgPath
+        let cgPath = UIBezierPath(roundedRect: bounds, cornerRadius: 13.0).cgPath
         shapeLayer.path = cgPath
         shapeLayer.fillColor = isDark
-            ? UIColor(red: 0.34, green: 0.34, blue: 0.36, alpha: 1.0).cgColor
+            ? UIColor(white: 0.42, alpha: 1.0).cgColor
             : UIColor.white.cgColor
-        shapeLayer.strokeColor = isDark
-            ? UIColor(white: 1.0, alpha: 0.14).cgColor
-            : UIColor(white: 0.0, alpha: 0.09).cgColor
-        shapeLayer.lineWidth = 0.5
+        shapeLayer.strokeColor = nil
+        shapeLayer.lineWidth = 0
         shapeLayer.shadowPath = cgPath
         shapeLayer.shadowColor = UIColor.black.cgColor
-        shapeLayer.shadowOpacity = isDark ? 0.38 : 0.22
-        shapeLayer.shadowRadius = isDark ? 6.0 : 4.5
-        shapeLayer.shadowOffset = CGSize(width: 0, height: isDark ? 3 : 2)
+        shapeLayer.shadowOpacity = isDark ? 0.30 : 0.16
+        shapeLayer.shadowRadius = 7.0
+        shapeLayer.shadowOffset = CGSize(width: 0, height: 2)
 
-        label.frame = CGRect(x: bL + 2, y: 1, width: bulbW - 4, height: bulbH + 2)
+        label.frame = bounds
         label.text = character
-        label.font = UIFont.systemFont(ofSize: 34, weight: isBold ? .medium : .light)
+        label.font = UIFont.systemFont(ofSize: height < 60 ? 30 : 34, weight: isBold ? .medium : .regular)
         label.textColor = isDark ? .white : .black
 
         isHidden = false
@@ -1821,8 +1856,7 @@ private final class AccentCalloutPopupView: UIView {
 
         layer.addSublayer(shapeLayer)
 
-        highlightPill.backgroundColor = .systemBlue
-        highlightPill.layer.cornerRadius = 7.5
+        highlightPill.layer.cornerRadius = 9.0
         highlightPill.layer.cornerCurve = .continuous
         highlightPill.isUserInteractionEnabled = false
         addSubview(highlightPill)
@@ -1838,6 +1872,7 @@ private final class AccentCalloutPopupView: UIView {
         defaultIndex: Int,
         over keyFrame: CGRect,
         containerWidth: CGFloat,
+        topLimit: CGFloat,
         isDark: Bool,
         isBold: Bool
     ) {
@@ -1846,109 +1881,44 @@ private final class AccentCalloutPopupView: UIView {
         self.selectedIndex = min(max(0, defaultIndex), options.count - 1)
         self.isDarkMode = isDark
 
-        let padX: CGFloat = 6.0
-        let padY: CGFloat = 5.0
+        // iOS 27: a detached rounded bar (65 pt high, 37 pt cell pitch) 3 pt above the key. The default cell
+        // (the base character) is centered over the key; the bar extends toward the side with room.
+        let padX: CGFloat = 10.0
         let hasMultiChar = options.contains { $0.count > 1 }
-        let maxBalloonW = max(120.0, containerWidth - 8.0)
-        let idealCellW: CGFloat = hasMultiChar ? 52.0 : max(36.0, min(42.0, keyFrame.width + 6.0))
-        let fittedCellW = min(idealCellW, (maxBalloonW - 2 * padX) / CGFloat(options.count))
+        let maxBarW = max(120.0, containerWidth - 8.0)
+        let idealCellW: CGFloat = hasMultiChar ? 52.0 : 37.0
+        let fittedCellW = min(idealCellW, (maxBarW - 2 * padX) / CGFloat(options.count))
         let cellW = max(hasMultiChar ? 38.0 : 28.0, fittedCellW)
-        let balloonW = CGFloat(options.count) * cellW + 2 * padX
-        let bulbH: CGFloat = 46.0
-        let neckH: CGFloat = 10.0
-        let aboveH = bulbH + neckH
+        let barW = CGFloat(options.count) * cellW + 2 * padX
+        let bottom = keyFrame.minY - 3.0
+        let barH = min(65.0, max(44.0, bottom - topLimit))
+        let cellH = min(47.0, barH - 12.0)
 
-        // Position the default-selected cell right above the pressed key, clamped cleanly inside keyboard edges
-        let desiredBalloonMinX = keyFrame.midX - (padX + (CGFloat(self.selectedIndex) + 0.5) * cellW)
-        let balloonMinX = min(max(4.0, desiredBalloonMinX), max(4.0, containerWidth - balloonW - 4.0))
-
-        let minX = min(balloonMinX, keyFrame.minX)
-        let maxX = max(balloonMinX + balloonW, keyFrame.maxX)
-        let minY = keyFrame.minY - aboveH
-        let totalW = maxX - minX
-        let totalH = keyFrame.maxY - minY
+        let desiredBarMinX = keyFrame.midX - (padX + (CGFloat(self.selectedIndex) + 0.5) * cellW)
+        let barMinX = min(max(4.0, desiredBarMinX), max(4.0, containerWidth - barW - 4.0))
 
         self.cellWidth = cellW
-        self.cellsOriginXInParent = balloonMinX + padX
+        self.cellsOriginXInParent = barMinX + padX
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        frame = CGRect(x: minX, y: minY, width: totalW, height: totalH)
+        frame = CGRect(x: barMinX, y: bottom - barH, width: barW, height: barH)
         shapeLayer.frame = bounds
 
-        let bL = balloonMinX - minX
-        let bR = bL + balloonW
-        let bT: CGFloat = 0
-        let bB = bulbH
-        let sL = keyFrame.minX - minX
-        let sR = sL + keyFrame.width
-        let sT = aboveH
-        let sB = totalH
-        let rTop: CGFloat = 10.5
-        let rBot: CGFloat = 8.5
-
-        // Build seamless Apple-style unified balloon + teardrop stem anchored to the key
-        let path = UIBezierPath()
-        let neckL = max(bL + rTop, min(sL, bR - rTop - keyFrame.width))
-        let neckR = min(bR - rTop, max(sR, neckL + keyFrame.width))
-
-        path.move(to: CGPoint(x: bL + rTop, y: bT))
-        path.addLine(to: CGPoint(x: bR - rTop, y: bT))
-        path.addQuadCurve(to: CGPoint(x: bR, y: bT + rTop), controlPoint: CGPoint(x: bR, y: bT))
-        path.addLine(to: CGPoint(x: bR, y: bB - rTop))
-        path.addQuadCurve(to: CGPoint(x: bR - rTop, y: bB), controlPoint: CGPoint(x: bR, y: bB))
-
-        // Right neck joining balloon bottom to key stem
-        if neckR < bR - rTop {
-            path.addLine(to: CGPoint(x: neckR + 6, y: bB))
-            path.addQuadCurve(to: CGPoint(x: sR, y: sT), controlPoint: CGPoint(x: sR, y: bB))
-        } else {
-            path.addCurve(
-                to: CGPoint(x: sR, y: sT + 3),
-                controlPoint1: CGPoint(x: bR, y: bB + neckH * 0.5),
-                controlPoint2: CGPoint(x: sR, y: sT - neckH * 0.5)
-            )
-        }
-
-        path.addLine(to: CGPoint(x: sR, y: sB - rBot))
-        path.addQuadCurve(to: CGPoint(x: sR - rBot, y: sB), controlPoint: CGPoint(x: sR, y: sB))
-        path.addLine(to: CGPoint(x: sL + rBot, y: sB))
-        path.addQuadCurve(to: CGPoint(x: sL, y: sB - rBot), controlPoint: CGPoint(x: sL, y: sB))
-
-        // Left neck joining key stem back to balloon bottom
-        if neckL > bL + rTop {
-            path.addLine(to: CGPoint(x: sL, y: sT))
-            path.addQuadCurve(to: CGPoint(x: neckL - 6, y: bB), controlPoint: CGPoint(x: sL, y: bB))
-            path.addLine(to: CGPoint(x: bL + rTop, y: bB))
-        } else {
-            path.addLine(to: CGPoint(x: sL, y: sT + 3))
-            path.addCurve(
-                to: CGPoint(x: bL + rTop, y: bB),
-                controlPoint1: CGPoint(x: sL, y: sT - neckH * 0.5),
-                controlPoint2: CGPoint(x: bL, y: bB + neckH * 0.5)
-            )
-        }
-
-        path.addQuadCurve(to: CGPoint(x: bL, y: bB - rTop), controlPoint: CGPoint(x: bL, y: bB))
-        path.addLine(to: CGPoint(x: bL, y: bT + rTop))
-        path.addQuadCurve(to: CGPoint(x: bL + rTop, y: bT), controlPoint: CGPoint(x: bL, y: bT))
-        path.close()
-
-        let cgPath = path.cgPath
+        let cgPath = UIBezierPath(roundedRect: bounds, cornerRadius: min(17.0, barH / 3.5)).cgPath
         shapeLayer.path = cgPath
         shapeLayer.fillColor = isDark
-            ? UIColor(red: 0.34, green: 0.34, blue: 0.36, alpha: 1.0).cgColor
+            ? UIColor(white: 0.36, alpha: 1.0).cgColor
             : UIColor.white.cgColor
-        shapeLayer.strokeColor = isDark
-            ? UIColor(white: 1.0, alpha: 0.16).cgColor
-            : UIColor(white: 0.0, alpha: 0.10).cgColor
-        shapeLayer.lineWidth = 0.5
+        shapeLayer.strokeColor = nil
+        shapeLayer.lineWidth = 0
         shapeLayer.shadowPath = cgPath
         shapeLayer.shadowColor = UIColor.black.cgColor
-        shapeLayer.shadowOpacity = isDark ? 0.42 : 0.24
-        shapeLayer.shadowRadius = isDark ? 8.0 : 6.0
-        shapeLayer.shadowOffset = CGSize(width: 0, height: isDark ? 3 : 2)
+        shapeLayer.shadowOpacity = isDark ? 0.34 : 0.18
+        shapeLayer.shadowRadius = 8.0
+        shapeLayer.shadowOffset = CGSize(width: 0, height: 2)
+        let padY = (barH - cellH) / 2.0
 
         // Reuse or create option labels
         while optionLabels.count < options.count {
@@ -1961,15 +1931,15 @@ private final class AccentCalloutPopupView: UIView {
             optionLabels.append(lbl)
         }
 
-        let font = UIFont.systemFont(ofSize: hasMultiChar ? 15.5 : 23, weight: isBold ? .medium : .regular)
+        let font = UIFont.systemFont(ofSize: hasMultiChar ? 15.5 : 25, weight: isBold ? .medium : .regular)
         cellFrames = []
         for (idx, lbl) in optionLabels.enumerated() {
             if idx < options.count {
                 let cellFrame = CGRect(
-                    x: bL + padX + CGFloat(idx) * cellW,
+                    x: padX + CGFloat(idx) * cellW,
                     y: padY,
                     width: cellW,
-                    height: bulbH - 2 * padY
+                    height: cellH
                 )
                 cellFrames.append(cellFrame)
                 lbl.frame = cellFrame
@@ -2009,10 +1979,12 @@ private final class AccentCalloutPopupView: UIView {
 
     private func applySelectionVisuals() {
         guard cellFrames.indices.contains(selectedIndex) else { return }
-        highlightPill.frame = cellFrames[selectedIndex].insetBy(dx: 1.5, dy: 0)
-        let normalColor: UIColor = isDarkMode ? .white : .black
-        for (idx, lbl) in optionLabels.prefix(options.count).enumerated() {
-            lbl.textColor = (idx == selectedIndex) ? .white : normalColor
+        highlightPill.frame = cellFrames[selectedIndex]
+        // Selected cell: light gray rounded rect with unchanged (black / white) text, not blue.
+        highlightPill.backgroundColor = isDarkMode ? UIColor(white: 0.52, alpha: 1.0) : UIColor(white: 0.87, alpha: 1.0)
+        let textColor: UIColor = isDarkMode ? .white : .black
+        for lbl in optionLabels.prefix(options.count) {
+            lbl.textColor = textColor
         }
     }
 }

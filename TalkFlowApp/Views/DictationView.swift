@@ -111,12 +111,15 @@ struct DictationView: View {
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 // Full width in the page color: a material hugging the content shows as a gray box behind the button.
-                recordingDock
-                    .padding(.horizontal, 20)
-                    .padding(.top, 6)
-                    .padding(.bottom, 8)
-                    .frame(maxWidth: .infinity)
-                    .background(Color(.systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
+                // Hidden while the keyboard is up, otherwise it covers the text being typed.
+                if !isEditorFocused || viewModel.state != .idle {
+                    recordingDock
+                        .padding(.horizontal, 20)
+                        .padding(.top, 6)
+                        .padding(.bottom, 8)
+                        .frame(maxWidth: .infinity)
+                        .background(Color(.systemGroupedBackground), ignoresSafeAreaEdges: .bottom)
+                }
             }
             .navigationTitle("TalkFlow")
             .navigationBarTitleDisplayMode(.inline)
