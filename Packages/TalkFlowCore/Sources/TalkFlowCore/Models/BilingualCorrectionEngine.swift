@@ -111,6 +111,22 @@ public final class BilingualCorrectionEngine {
     /// When `previousWord` is a French auxiliary, past-participle forms ending in `-é/-ée/-és/-ées`
     /// are preferred over competing accented forms (e.g. `"c'etait regle"` -> `"réglé"` instead of `"règle"`).
     public func accentRestorationCandidate(for word: String, previousWord: String? = nil) -> AccentRestoration? {
+        // "l'ecole" / "j'ecoute" / "qu'elle presente": restore the stem and keep the elision prefix.
+        // The prefix itself acts as the previous word ("j'" is a subject, so a finite verb is expected).
+        if let (prefix, stem) = KeyboardLayoutEngine.splitFrenchElision(word),
+           stem.count >= 3,
+           let restored = restoreAccents(for: stem, previousWord: prefix.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")) {
+            return AccentRestoration(
+                word: prefix + restored.word,
+                alternatives: restored.alternatives.map { prefix + $0 },
+                isUnambiguous: restored.isUnambiguous,
+                englishZipf: restored.englishZipf
+            )
+        }
+        return restoreAccents(for: word, previousWord: previousWord)
+    }
+
+    private func restoreAccents(for word: String, previousWord: String?) -> AccentRestoration? {
         guard word.count >= 3,
               word.unicodeScalars.allSatisfy({ $0.isASCII && CharacterSet.letters.contains($0) }),
               let fr = frenchDictionary
@@ -120,8 +136,12 @@ public final class BilingualCorrectionEngine {
         let accented = fr.foldedMatches(for: lower)
             .filter { $0.word != lower }
             .sorted { $0.zipf > $1.zipf }
+        // A long token that is neither French nor English as typed ("neocoloniale", "echographique") and has an
+        // accented French spelling is a French word typed without accents, even when that word is rare.
+        let unattestedWhenTyped = typedZipf < 1.0 && (englishDictionary?.zipfFrequency(of: lower) ?? 0) < 2.0
+        let minimumZipf = unattestedWhenTyped && word.count >= 6 ? Self.accentRareMinZipf : Self.accentMinZipf
         guard let best = accented.first,
-              best.zipf >= Self.accentMinZipf,
+              best.zipf >= minimumZipf,
               best.zipf - typedZipf >= Self.accentMinGainOverTyped
         else { return nil }
 
@@ -156,6 +176,27 @@ public final class BilingualCorrectionEngine {
             )
         }
 
+        // A finite verb follows a subject pronoun ("il presente" -> "présente", never "présenté"): participles
+        // only appear after an auxiliary, so they are excluded and the most frequent finite form wins.
+        if let prev = previousWord?.lowercased().replacingOccurrences(of: "\u{2019}", with: "'"),
+           Self.frenchFiniteVerbContexts.contains(prev) || prev.hasSuffix("'il") || prev.hasSuffix("'elle") || prev.hasSuffix("'on")
+            || prev.hasSuffix("'ils") || prev.hasSuffix("'elles"),
+           accented.contains(where: { Self.isPastParticipleSuffix($0.word) }),
+           let finite = accented.first(where: {
+               !Self.isPastParticipleSuffix($0.word) && $0.zipf >= 3.0 && $0.zipf - typedZipf >= Self.accentMinGainOverTyped
+           }) {
+            let alternatives = accented
+                .filter { $0.word != finite.word && !Self.isPastParticipleSuffix($0.word) && finite.zipf - $0.zipf < 1.0 }
+                .prefix(2)
+                .map(\.word)
+            return AccentRestoration(
+                word: finite.word,
+                alternatives: Array(alternatives),
+                isUnambiguous: true,
+                englishZipf: englishZipf
+            )
+        }
+
         let runnerUp = accented.dropFirst().first
         let isUnambiguous = runnerUp.map { best.zipf - $0.zipf >= Self.accentAmbiguityMargin } ?? true
         let alternatives = accented.dropFirst()
@@ -170,6 +211,7 @@ public final class BilingualCorrectionEngine {
         )
     }
 
+    private static let accentRareMinZipf: Float = 2.0
     private static let accentMinZipf: Float = 3.5
     private static let accentMinGainOverTyped: Float = 1.5
     private static let accentAmbiguityMargin: Float = 0.5
@@ -183,6 +225,16 @@ public final class BilingualCorrectionEngine {
         "soit", "serait", "sera", "seront", "seraient",
         "avait", "avais", "avaient", "aura", "aurait",
     ]
+
+    /// Words directly followed by a conjugated (finite) verb.
+    private static let frenchFiniteVerbContexts: Set<String> = [
+        "je", "j'", "tu", "il", "elle", "on", "ils", "elles", "nous", "vous", "qui",
+        "ne", "n'", "se", "s'", "me", "m'", "te", "t'", "ça", "ca",
+    ]
+
+    /// Tokens that `wordfreq` lists as English words only because it splits contractions
+    /// ("ca n't", "wo n't", "sha n't"): they are never real English words.
+    static let englishTokenizerArtifacts: Set<String> = ["ca", "wo", "sha"]
 
     private static let frenchVenirForms: Set<String> = [
         "viens", "vient", "venons", "venez", "viennent",
@@ -473,7 +525,7 @@ public final class BilingualCorrectionEngine {
 
     // MARK: - Language Context Evaluation (P1)
 
-    private func evaluateLanguageContext(
+    func evaluateLanguageContext(
         contextBeforeInput: String?,
         excludingCurrentWord: Bool,
         vocabularyStore: KeyboardVocabularyStore?,
@@ -493,19 +545,33 @@ public final class BilingualCorrectionEngine {
                 }
                 let validFR = isValidWord(token, in: .french, backing: backing)
                 let validEN = isValidWord(token, in: .english, backing: backing)
+                // A French word typed without its accents ("reunion", "probleme") is not an English word
+                // just because the unaccented spelling exists in English: it still carries French evidence.
+                let restorable = !validFR && restorableFrenchZipf(for: token.lowercased()) > 0
                 switch (validFR, validEN) {
                 case (true, false): return .frenchOnly
-                case (false, true): return .englishOnly
+                case (false, true): return restorable ? .both : .englishOnly
                 case (true, true): return .both
-                case (false, false): return .neither
+                case (false, false): return restorable ? .frenchOnly : .neither
                 }
             },
             frequencyRatio: { [self] lower in
-                let frZ = frenchDictionary?.zipfFrequency(of: lower) ?? 0
+                let frZ = max(frenchDictionary?.zipfFrequency(of: lower) ?? 0, restorableFrenchZipf(for: lower))
                 let enZ = englishDictionary?.zipfFrequency(of: lower) ?? 0
                 return (frZ, enZ)
             }
         )
+    }
+
+    /// Frequency (minus a small unaccented-typing penalty) of the most frequent French word that `lower`
+    /// spells once its accents are restored, or 0 when there is none ("reunion" -> "réunion").
+    func restorableFrenchZipf(for lower: String) -> Float {
+        guard lower.count >= 4,
+              lower.unicodeScalars.allSatisfy({ $0.isASCII && CharacterSet.letters.contains($0) }),
+              let fr = frenchDictionary
+        else { return 0 }
+        guard let best = fr.foldedMatches(for: lower).filter({ $0.word != lower }).map(\.zipf).max(), best >= 3.5 else { return 0 }
+        return best - 0.7
     }
 
     /// `UITextChecker` lookups are the hot path's most expensive call: the same word is often checked by the
@@ -528,7 +594,10 @@ public final class BilingualCorrectionEngine {
         return valid
     }
 
-    private func isValidWord(_ word: String, in language: BilingualLanguage, backing: (any SpellCheckerBacking)?) -> Bool {
+    func isValidWord(_ word: String, in language: BilingualLanguage, backing: (any SpellCheckerBacking)?) -> Bool {
+        if language == .english, Self.englishTokenizerArtifacts.contains(word.lowercased()) {
+            return false
+        }
         if let backing {
             return backingIsValidWord(word, language: language, backing: backing)
         }
@@ -547,7 +616,7 @@ public final class BilingualCorrectionEngine {
         return true
     }
 
-    private func isWordValidInAnyLanguage(_ word: String, backing: (any SpellCheckerBacking)?) -> Bool {
+    func isWordValidInAnyLanguage(_ word: String, backing: (any SpellCheckerBacking)?) -> Bool {
         if let backing, backing.hasLearnedWord(word) {
             return true
         }
@@ -570,11 +639,23 @@ public final class BilingualCorrectionEngine {
     /// - English software-engineering terms used in Franglais sentences.
     private static let protectedValidWords: Set<String> = [
         "m'a", "n'a", "m’a", "n’a",
+        // Valid short elisions the dictionaries cannot list ("n'avez qu'à", "il n'y a", "y'a", "j'en", "s'y").
+        "qu'à", "qu'a", "qu'y", "qu'en", "n'y", "n'en", "j'y", "j'en", "l'y", "l'en", "d'y", "d'en", "s'y", "s'en",
+        "m'y", "m'en", "t'y", "t'en", "y'a", "y'avait", "qu’à", "qu’y", "qu’en", "n’y", "n’en", "j’y", "j’en",
+        "l’y", "l’en", "d’y", "d’en", "s’y", "s’en", "m’y", "m’en", "t’y", "t’en", "y’a", "y’avait",
         "poulpes",
         "refactor", "debounce", "deploy", "merge", "rebase", "commit", "push", "pull", "fetch",
         "build", "release", "staging", "backend", "frontend", "endpoint", "callback", "payload",
         "token", "cache", "debug", "hotfix", "rollback", "cherry-pick", "standup", "sprint",
         "ticket", "feature",
+    ]
+
+    private static let frenchHyphenatedFixes: [String: String] = [
+        "c'est-a-dire": "c'est-à-dire",
+        "peut-etre": "peut-être",
+        "au-dela": "au-delà",
+        "la-bas": "là-bas",
+        "la-haut": "là-haut",
     ]
 
     private func resolveAutoCorrection(
@@ -657,6 +738,15 @@ public final class BilingualCorrectionEngine {
         // 4. P2 Fast corrections gated by P(fr) / P(en) — NEVER gated by AZERTY/QWERTY!
         var extraSuggestions: [KeyboardSuggestion] = accentSuggestions
 
+        // 4-. Hyphenated French locutions typed without accents ("c'est-a-dire", "peut-etre").
+        if let hyphenated = Self.frenchHyphenatedFixes[normalizedLower], probs.french >= 0.30 {
+            return AutoCorrectionDecision(
+                autoCorrection: KeyboardLayoutEngine.matchCasing(of: hyphenated, to: word),
+                replaceCount: nil,
+                extraSuggestions: []
+            )
+        }
+
         // 4a. Safe French fast corrections (no English collision) -> auto when P(fr) >= 0.30
         if let frSafe = BilingualFastCorrections.frenchSafe[lower] {
             let cased = KeyboardLayoutEngine.matchCasing(of: frSafe, to: word)
@@ -681,7 +771,10 @@ public final class BilingualCorrectionEngine {
         // Auto ONLY if P(fr) >= 0.70; otherwise suggestion only (when P(fr) >= 0.25)
         if let frColliding = BilingualFastCorrections.frenchColliding[lower] {
             let cased = KeyboardLayoutEngine.matchCasing(of: frColliding, to: word)
-            if probs.french >= 0.70 {
+            // A typed form that is (almost) never a real English word ("ca" -> "ça") only needs a context that
+            // is not clearly English; genuine English words ("nest", "quest", "meme") keep the strict gate.
+            let englishZipf = Self.englishTokenizerArtifacts.contains(lower) ? 0 : (englishDictionary?.zipfFrequency(of: lower) ?? 0)
+            if probs.french >= (englishZipf < 3.0 ? 0.45 : 0.70) {
                 return AutoCorrectionDecision(autoCorrection: cased, replaceCount: nil, extraSuggestions: [])
             } else if probs.french >= 0.25 {
                 extraSuggestions.append(KeyboardSuggestion(displayTitle: cased, replacementText: cased))
@@ -731,6 +824,34 @@ public final class BilingualCorrectionEngine {
             return AutoCorrectionDecision(autoCorrection: nil, replaceCount: nil, extraSuggestions: extraSuggestions)
         }
 
+        // 5b. Elision typed without its apostrophe: "jarrive" -> "j'arrive", "lecole" -> "l'école".
+        // Without this the spell-checker "fixes" it by dropping the clitic ("arrive"), which changes the meaning.
+        if probs.french >= 0.45,
+           word.count >= 5, word.count <= 18,
+           word.unicodeScalars.allSatisfy({ CharacterSet.letters.contains($0) }),
+           let clitic = word.first.map({ String($0).lowercased() }),
+           ["j", "l", "d", "n", "m", "s", "t"].contains(clitic),
+           let fr = frenchDictionary {
+            let rest = String(word.dropFirst())
+            let restLower = rest.lowercased()
+            let startsVowel = restLower.first.map { "aeiouyhàâéèêîôû".contains($0) } ?? false
+            if startsVowel, rest.count >= 4 {
+                var stem: String?
+                if fr.zipfFrequency(of: restLower) >= 3.5 {
+                    stem = rest
+                } else if let restored = accentRestorationCandidate(for: restLower, previousWord: clitic + "'") {
+                    stem = KeyboardLayoutEngine.matchCasing(of: restored.word, to: rest)
+                }
+                if let stem {
+                    return AutoCorrectionDecision(
+                        autoCorrection: KeyboardLayoutEngine.matchCasing(of: clitic, to: word) + "'" + stem,
+                        replaceCount: nil,
+                        extraSuggestions: extraSuggestions
+                    )
+                }
+            }
+        }
+
         // 6. French elision stem check (only when not an English contraction and P(fr) >= 0.20)
         if probs.french >= 0.20, let (prefix, stem) = KeyboardLayoutEngine.splitFrenchElision(word) {
             if knownWords[stem.lowercased()] != nil || isWordValidInAnyLanguage(stem, backing: backing) {
@@ -752,7 +873,10 @@ public final class BilingualCorrectionEngine {
                 isStartOfSentence: isStartOfSentence,
                 ranked: rankedStem
             ) {
-                let reassembled = prefix + KeyboardLayoutEngine.matchCasing(of: best.word, to: stem)
+                // The dictionary may already return the full elided form ("c'est-à-dire"): never double the prefix.
+                let reassembled = best.word.lowercased().hasPrefix(prefix.lowercased())
+                    ? KeyboardLayoutEngine.matchCasing(of: best.word, to: word)
+                    : prefix + KeyboardLayoutEngine.matchCasing(of: best.word, to: stem)
                 if reassembled.caseInsensitiveCompare(word) != .orderedSame {
                     return AutoCorrectionDecision(autoCorrection: reassembled, replaceCount: nil, extraSuggestions: extraSuggestions)
                 }
@@ -1288,7 +1412,7 @@ public final class BilingualCorrectionEngine {
 
     /// Curated conjugated verb forms (never subject pronouns/nouns) after which `a` / `a la`
     /// is unambiguously the preposition `à` / `à la`.
-    private static let frenchVerbFormsBeforeA: Set<String> = [
+    static let frenchVerbFormsBeforeA: Set<String> = [
         "vais", "vas", "va", "allons", "allez", "vont",
         "aller", "allé", "allée", "allés", "allées",
         "pense", "penses", "pensez", "pensent", "pensé",
