@@ -331,6 +331,8 @@ final class KeyboardViewController: UIInputViewController {
     private var currentWordTouchPoints: [KeyboardTouchPoint?] = []
     private var ignoredWords = Set<String>()
     private var lastCorrectionWasDeferred = false
+    /// Typed word of the immediate correction, when a deferred one was applied together with it.
+    private var lastImmediateOriginal: String?
     /// Context right after the user undid a deferred correction (no further deferred fix in that sentence).
     private var deferredRestoredContext: String?
     /// `fieldTraits` stays valid until the host reports a text/selection/field change.
@@ -2188,14 +2190,29 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// Immediate correction first; when it leaves the word alone, the Apple-like deferred pass
-    /// (a/à, ou/où, la/là, participles…) may revisit the words just typed.
+    /// Immediate correction of the word just typed, then the Apple-like deferred pass (a/à, ou/où, la/là,
+    /// participles…) that may revisit the word before it: "a bientot" becomes "à bientôt".
     @discardableResult
     private func applyAutoCorrectionIfNeeded(suffix: String, context: String? = nil) -> Bool {
         let before = context ?? textDocumentProxy.documentContextBeforeInput
         lastCorrectionWasDeferred = false
-        if applyImmediateAutoCorrectionIfNeeded(suffix: suffix, context: context) { return true }
-        return applyDeferredCorrectionIfNeeded(suffix: suffix, context: before)
+        lastImmediateOriginal = nil
+        guard applyImmediateAutoCorrectionIfNeeded(suffix: suffix, context: context) else {
+            return applyDeferredCorrectionIfNeeded(suffix: suffix, context: before)
+        }
+        guard let before, let immediate = lastAutoCorrection, before.hasSuffix(immediate.original) else { return true }
+        let corrected = String(before.dropLast(immediate.original.count)) + immediate.corrected
+        if applyDeferredCorrectionIfNeeded(suffix: suffix, context: corrected),
+           let deferred = lastAutoCorrection, deferred.original.hasSuffix(immediate.corrected) {
+            // One backspace undoes both corrections at once.
+            lastAutoCorrection = (
+                original: String(deferred.original.dropLast(immediate.corrected.count)) + immediate.original,
+                corrected: deferred.corrected,
+                suffix: suffix
+            )
+            lastImmediateOriginal = immediate.original
+        }
+        return true
     }
 
     private func applyDeferredCorrectionIfNeeded(suffix: String, context: String?) -> Bool {
@@ -2729,10 +2746,12 @@ final class KeyboardViewController: UIInputViewController {
             let revertedContext = String(before.dropLast(min(before.count, deleteCount))) + pendingRevert.original
             if lastCorrectionWasDeferred {
                 deferredRestoredContext = revertedContext
+                if let typed = lastImmediateOriginal { rememberUserWord(typed) }
             } else {
                 rememberUserWord(pendingRevert.original)
             }
             lastCorrectionWasDeferred = false
+            lastImmediateOriginal = nil
             currentWordTouchPoints.removeAll(keepingCapacity: true)
             lastAutoCorrection = nil
             refreshReturnKeyEnabledStateOnly()

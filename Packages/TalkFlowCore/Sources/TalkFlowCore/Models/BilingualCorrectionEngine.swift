@@ -46,6 +46,7 @@ public final class BilingualCorrectionEngine {
     private static let lambdaFrequency: Double = 0.25
     private static let lambdaLanguage: Double = 0.65
     private static let confidenceMargin: Double = 0.35
+    private static let extraLetterPenalty: Double = 0.30
 
     public let frenchDictionary: CompactFrequencyDictionary?
     public let englishDictionary: CompactFrequencyDictionary?
@@ -896,7 +897,8 @@ public final class BilingualCorrectionEngine {
         if let winner = selectConfidentWinner(
             typedWord: word,
             isStartOfSentence: isStartOfSentence,
-            ranked: ranked
+            ranked: ranked,
+            previousWord: previousWord
         ) {
             let cased = KeyboardLayoutEngine.matchCasing(of: winner.word, to: word)
             if cased.caseInsensitiveCompare(word) != .orderedSame {
@@ -1225,7 +1227,12 @@ public final class BilingualCorrectionEngine {
             let negLogFreq = (9.0 - Double(effectiveZipf)) * 2.302585092994046
             let negLogLang = probs.negativeLogProbability(for: language)
 
+            // Fast thumbs miss a key far more often than they hit an extra one ("demin" is "demain", not "demi").
+            // A doubled letter ("bonnjour") stays a cheap slip.
+            let isExtraLetter = candLower.count < lower.count
+                && zip(lower, lower.dropFirst()).allSatisfy { $0 != $1 }
             let totalScore = metrics.spatialCost
+                + (isExtraLetter ? Self.extraLetterPenalty : 0)
                 + Self.lambdaFrequency * negLogFreq
                 + Self.lambdaLanguage * negLogLang
 
@@ -1275,13 +1282,31 @@ public final class BilingualCorrectionEngine {
         }
     }
 
+    private static func foldedForm(_ word: String) -> String {
+        word.lowercased().folding(options: .diacriticInsensitive, locale: nil)
+    }
+
     /// Confidence gate (P4): enforces distance caps, proper-noun protection, and best-vs-second margin.
     private func selectConfidentWinner(
         typedWord: String,
         isStartOfSentence: Bool,
-        ranked: [ScoredCandidate]
+        ranked: [ScoredCandidate],
+        previousWord: String? = nil
     ) -> ScoredCandidate? {
-        guard let best = ranked.first else { return nil }
+        guard var best = ranked.first else { return nil }
+
+        // Two spellings of the same letters ("fatigue" / "fatigué") are not competing words: the auxiliary before
+        // them settles which one is meant, and they never block each other in the margin check below.
+        let bestFolded = Self.foldedForm(best.word)
+        if let prev = previousWord?.lowercased(),
+           FrenchWordClasses.avoirAuxiliaries.contains(FrenchWordClasses.plain(prev))
+            || FrenchWordClasses.etreAuxiliaries.contains(FrenchWordClasses.plain(prev)),
+           !Self.isPastParticipleSuffix(best.word),
+           let participle = ranked.prefix(4).first(where: {
+               $0.language == .french && Self.isPastParticipleSuffix($0.word) && Self.foldedForm($0.word) == bestFolded
+           }) {
+            best = participle
+        }
 
         // Mid-sentence capitalized words are very often proper nouns / brand names (e.g. "Ministral", "SideStore").
         // Only auto-correct them if it's purely a missing accent/apostrophe (e.g. "Francais" -> "Français").
@@ -1303,9 +1328,8 @@ public final class BilingualCorrectionEngine {
         }
 
         // Margin check between #1 and #2 distinct candidates (P4)
-        if ranked.count >= 2 {
-            let second = ranked[1]
-            let margin = second.score - best.score
+        if let second = ranked.first(where: { Self.foldedForm($0.word) != bestFolded }) {
+            let margin = second.score - ranked[0].score
             // Allow tight margin ONLY when best is accent/apostrophe-only (e.g. "desole" -> "désolé" vs "désolée")
             if !best.isAccentOrApostropheOnly && margin < Self.confidenceMargin {
                 return nil

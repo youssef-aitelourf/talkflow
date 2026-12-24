@@ -380,6 +380,8 @@ extension BilingualCorrectionEngine {
             if !(isFiniteVerbForm(prev.text) || FrenchWordClasses.headsBeforeA.contains(p)) { return false }
         }
         if FrenchWordClasses.coordinators.contains(p) { return true }
+        // A clock time never follows `avoir`: "une réunion à 10h", "un call à 14h30".
+        if next.text.wholeMatch(of: /\d{1,2}[hH]\d{0,2}/) != nil { return true }
 
         // A noun phrase before `a` is its subject: "le pays a une", "Paul a un chat", "l'homme a".
         if let beforePrev = state.token(w - 2), FrenchWordClasses.determiners.contains(beforePrev.plain),
