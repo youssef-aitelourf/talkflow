@@ -7,8 +7,8 @@ import Testing
 struct KeyboardK6ContextualTests {
     // MARK: - K6.1: Contextual Layouts & TLD Callout
 
-    @Test("Bottom row: space fills the row, 123 and Return are symmetric, no oversized gaps")
-    func bottomRowWidthsAreSymmetric() {
+    @Test("Bottom row: space fills the row, Apple widths for 123 / Return, no oversized gaps")
+    func bottomRowWidthsFillTheRow() {
         let total = 375.0, gap = 6.0, letter = 32.0, modifier = 46.0
         for context in [KeyboardFieldContext.standard, .webSearch, .emailAddress, .twitter] {
             for globe in [false, true] {
@@ -19,15 +19,15 @@ struct KeyboardK6ContextualTests {
                 )
                 let filled = widths.reduce(0, +) + gap * Double(tokens.count - 1)
                 #expect(abs(filled - total) < 0.001)
-                #expect(widths.first == widths.last)
-                #expect(widths.first == modifier)
+                #expect(widths.first == (globe ? 40.5 : 87))
+                #expect(widths.last == 95)
             }
         }
         let search = KeyboardLayoutEngine.bottomRowWidths(
             tokens: ["123", "space", ".", "return"], totalWidth: total, gap: gap,
             letterWidth: letter, modifierWidth: modifier
         )
-        #expect(search == [46, 375 - 46 - 32 - 46 - 18, 32, 46])
+        #expect(search == [87, 375 - 87 - 32 - 95 - 18, 32, 95])
     }
 
     @Test("K6.1: Field contexts produce exact bottom-row tokens, TLD variants, and locale decimal separators")
