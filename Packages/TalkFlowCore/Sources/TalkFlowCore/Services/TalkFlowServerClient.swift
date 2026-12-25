@@ -5,10 +5,13 @@ public struct ServerTranscriptionResult: Equatable, Sendable {
     public let text: String
     /// Raw server id (lowercase UUID string) of the created history record, when the server returns it.
     public let id: String?
+    /// The server stored the original audio with this history row (`has_audio`).
+    public let hasAudio: Bool
 
-    public init(text: String, id: String?) {
+    public init(text: String, id: String?, hasAudio: Bool = false) {
         self.text = text
         self.id = id
+        self.hasAudio = hasAudio
     }
 }
 
@@ -293,14 +296,35 @@ public struct TalkFlowServerClient: Sendable {
             throw Self.mapServerHTTPError(statusCode: httpResponse.statusCode, data: data, path: endpoint.path)
         }
 
+        return try Self.decodeTranscriptionResult(data)
+    }
+
+    private static func decodeTranscriptionResult(_ data: Data) throws -> ServerTranscriptionResult {
         struct Response: Decodable {
             let text: String
             let id: String?
+            let hasAudio: Bool
+
+            private enum CodingKeys: String, CodingKey {
+                case text, id
+                case hasAudio = "has_audio"
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                self.text = try c.decode(String.self, forKey: .text)
+                self.id = try c.decodeIfPresent(String.self, forKey: .id)
+                self.hasAudio = try c.decodeIfPresent(Bool.self, forKey: .hasAudio) ?? false
+            }
         }
         do {
             let decoded = try JSONDecoder().decode(Response.self, from: data)
             let id = decoded.id?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return ServerTranscriptionResult(text: decoded.text, id: (id?.isEmpty ?? true) ? nil : id)
+            return ServerTranscriptionResult(
+                text: decoded.text,
+                id: (id?.isEmpty ?? true) ? nil : id,
+                hasAudio: decoded.hasAudio
+            )
         } catch {
             throw TranscriptionError.invalidResponse
         }
@@ -796,6 +820,212 @@ public struct TalkFlowServerClient: Sendable {
         )
     }
 
+    // MARK: - Audio vault (server side)
+
+    private static func pathSegment(_ id: String) -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+            .map { $0.replacingOccurrences(of: "/", with: "%2F") } ?? trimmed
+    }
+
+    private func requireToken(_ token: String) throws -> String {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TranscriptionError.missingAPIKey(.talkflowServer) }
+        return trimmed
+    }
+
+    private func requireID(_ id: String) throws -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.serverError(statusCode: 0, message: "Identifiant d'enregistrement manquant.")
+        }
+        return trimmed
+    }
+
+    /// File extension for a downloaded audio response: `X-Audio-Format`, then `Content-Type`, then `wav`.
+    static func audioFormat(from response: HTTPURLResponse) -> String {
+        if let explicit = response.value(forHTTPHeaderField: "X-Audio-Format")?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !explicit.isEmpty {
+            return explicit
+        }
+        let contentType = (response.value(forHTTPHeaderField: "Content-Type") ?? "")
+            .split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+        switch contentType {
+        case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave": return "wav"
+        case "audio/mp4", "audio/m4a", "audio/x-m4a": return "m4a"
+        case "audio/aac": return "aac"
+        case "audio/mpeg", "audio/mp3": return "mp3"
+        case "audio/ogg": return "ogg"
+        case "audio/flac", "audio/x-flac": return "flac"
+        default: return "wav"
+        }
+    }
+
+    private func fetchAudio(url: URL, token: String) async throws -> (data: Data, audioFormat: String) {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = timeoutSeconds
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await executeRawRequestWithResponse(request, endpointPath: url.path, payloadSizeBytes: nil)
+        guard !data.isEmpty else { throw TranscriptionError.invalidResponse }
+        return (data, Self.audioFormat(from: response))
+    }
+
+    private struct RetranscribeBody: Encodable {
+        let model: String?
+        let style: String?
+    }
+
+    /// `GET /v1/history/{id}/audio`: the original audio kept with a history row (`has_audio`).
+    public func fetchHistoryAudio(
+        baseURL: String,
+        token: String,
+        recordID: String
+    ) async throws -> (data: Data, audioFormat: String) {
+        let trimmedToken = try requireToken(token)
+        let id = Self.pathSegment(try requireID(recordID))
+        let url = try Self.endpointURL(baseURL: baseURL, path: "/v1/history/\(id)/audio")
+        return try await fetchAudio(url: url, token: trimmedToken)
+    }
+
+    /// `POST /v1/history/{id}/retranscribe`: re-runs transcription on the stored audio and returns the updated row.
+    public func retranscribeHistoryRecord(
+        baseURL: String,
+        token: String,
+        recordID: String,
+        model: String? = nil,
+        style: DictationStyle? = nil
+    ) async throws -> ServerHistoryItem {
+        let trimmedToken = try requireToken(token)
+        let id = Self.pathSegment(try requireID(recordID))
+        let url = try Self.endpointURL(baseURL: baseURL, path: "/v1/history/\(id)/retranscribe")
+        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data = try await sendJSON(
+            url: url,
+            method: "POST",
+            token: trimmedToken,
+            body: RetranscribeBody(
+                model: (trimmedModel?.isEmpty ?? true) ? nil : trimmedModel,
+                style: style?.rawValue
+            ),
+            timeoutInterval: timeoutSeconds
+        )
+        do {
+            return try JSONDecoder().decode(ServerHistoryItem.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    /// `GET /v1/audio-backups`: recordings the server holds without a successful transcription.
+    public func listAudioBackups(baseURL: String, token: String) async throws -> [ServerAudioBackup] {
+        let trimmedToken = try requireToken(token)
+        let url = try Self.endpointURL(baseURL: baseURL, path: "/v1/audio-backups")
+        let data = try await authorizedJSONRequest(url: url, method: "GET", token: trimmedToken)
+        struct Envelope: Decodable { let items: [ServerAudioBackup] }
+        if let envelope = try? JSONDecoder().decode(Envelope.self, from: data) {
+            return envelope.items
+        }
+        if let array = try? JSONDecoder().decode([ServerAudioBackup].self, from: data) {
+            return array
+        }
+        throw TranscriptionError.invalidResponse
+    }
+
+    /// `POST /v1/audio-backups` (multipart): stores a recording server-side so it survives a local wipe.
+    public func uploadAudioBackup(
+        baseURL: String,
+        token: String,
+        audioData: Data,
+        audioFormat: String,
+        durationSeconds: TimeInterval,
+        style: DictationStyle,
+        device: String,
+        lastError: String
+    ) async throws -> ServerAudioBackup {
+        let trimmedToken = try requireToken(token)
+        let url = try Self.endpointURL(baseURL: baseURL, path: "/v1/audio-backups")
+        let boundary = "Boundary-\(UUID().uuidString)"
+
+        var body = Data()
+        func appendField(name: String, value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+        appendField(name: "style", value: style.rawValue)
+        appendField(name: "device", value: device)
+        appendField(name: "duration_seconds", value: String(format: "%.2f", max(0, durationSeconds)))
+        appendField(name: "last_error", value: String(lastError.prefix(1_000)))
+
+        let ext = audioFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fileExt = ext.isEmpty ? "wav" : ext
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"audio\"; filename=\"backup.\(fileExt)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(TranscriptionClient.audioMimeType(for: fileExt))\r\n\r\n".utf8))
+        body.append(audioData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeoutSeconds
+        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+
+        let data = try await executeRawRequest(request, endpointPath: url.path, payloadSizeBytes: audioData.count)
+        do {
+            return try JSONDecoder().decode(ServerAudioBackup.self, from: data)
+        } catch {
+            throw TranscriptionError.invalidResponse
+        }
+    }
+
+    /// `GET /v1/audio-backups/{id}/audio`
+    public func fetchAudioBackupAudio(
+        baseURL: String,
+        token: String,
+        backupID: String
+    ) async throws -> (data: Data, audioFormat: String) {
+        let trimmedToken = try requireToken(token)
+        let id = Self.pathSegment(try requireID(backupID))
+        let url = try Self.endpointURL(baseURL: baseURL, path: "/v1/audio-backups/\(id)/audio")
+        return try await fetchAudio(url: url, token: trimmedToken)
+    }
+
+    /// `POST /v1/audio-backups/{id}/transcribe`: transcribes a stored backup (the server creates the history row).
+    public func transcribeAudioBackup(
+        baseURL: String,
+        token: String,
+        backupID: String,
+        model: String? = nil,
+        style: DictationStyle? = nil
+    ) async throws -> ServerTranscriptionResult {
+        let trimmedToken = try requireToken(token)
+        let id = Self.pathSegment(try requireID(backupID))
+        let url = try Self.endpointURL(baseURL: baseURL, path: "/v1/audio-backups/\(id)/transcribe")
+        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data = try await sendJSON(
+            url: url,
+            method: "POST",
+            token: trimmedToken,
+            body: RetranscribeBody(
+                model: (trimmedModel?.isEmpty ?? true) ? nil : trimmedModel,
+                style: style?.rawValue
+            ),
+            timeoutInterval: timeoutSeconds
+        )
+        return try Self.decodeTranscriptionResult(data)
+    }
+
+    /// `DELETE /v1/audio-backups/{id}`
+    public func deleteAudioBackup(baseURL: String, token: String, backupID: String) async throws {
+        let trimmedToken = try requireToken(token)
+        let id = Self.pathSegment(try requireID(backupID))
+        let url = try Self.endpointURL(baseURL: baseURL, path: "/v1/audio-backups/\(id)")
+        _ = try await sendRequest(url: url, method: "DELETE", token: trimmedToken, bodyData: nil, contentType: nil)
+    }
+
     public func patchAdminUser(
         baseURL: String,
         token: String,
@@ -915,6 +1145,14 @@ public struct TalkFlowServerClient: Sendable {
         endpointPath: String,
         payloadSizeBytes: Int?
     ) async throws -> Data {
+        try await executeRawRequestWithResponse(request, endpointPath: endpointPath, payloadSizeBytes: payloadSizeBytes).data
+    }
+
+    private func executeRawRequestWithResponse(
+        _ request: URLRequest,
+        endpointPath: String,
+        payloadSizeBytes: Int?
+    ) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
@@ -937,7 +1175,7 @@ public struct TalkFlowServerClient: Sendable {
             }
             throw Self.mapServerHTTPError(statusCode: httpResponse.statusCode, data: data, path: endpointPath)
         }
-        return data
+        return (data, httpResponse)
     }
 
     private func mapURLError(_ error: URLError) -> TranscriptionError {

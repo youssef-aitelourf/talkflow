@@ -31,6 +31,14 @@ public struct TranscriptionClient: Sendable {
     public struct Output: Equatable, Sendable {
         public let text: String
         public let serverRecordID: String?
+        /// The server kept the original audio for this record (`has_audio` of `/v1/transcribe`).
+        public let hasAudio: Bool
+
+        public init(text: String, serverRecordID: String?, hasAudio: Bool = false) {
+            self.text = text
+            self.serverRecordID = serverRecordID
+            self.hasAudio = hasAudio
+        }
     }
 
     public func transcribe(
@@ -112,7 +120,7 @@ public struct TranscriptionClient: Sendable {
             guard !cleaned.isEmpty else {
                 throw TranscriptionError.emptyResponse
             }
-            return Output(text: cleaned, serverRecordID: serverResult.id)
+            return Output(text: cleaned, serverRecordID: serverResult.id, hasAudio: serverResult.hasAudio)
         case .googleAIStudio:
             rawText = try await sendNativeGeminiGenerateContent(
                 model: resolvedModel,
@@ -342,6 +350,26 @@ public struct TranscriptionClient: Sendable {
             return GeminiThinkingConfig(thinkingBudget: 0, includeThoughts: false)
         }
         return nil
+    }
+
+    private static let promptLeakMarkers: [String] = [
+        "voice dictation editor standard protocol",
+        "processing audio input into structured json",
+        "structured json format with refined transcript",
+        "you are an elite voice dictation editor",
+        "return a json object with a single string field",
+    ]
+
+    /// Detects a model echoing its own system prompt instead of transcribing (seen on near-silent audio).
+    /// Matching is case-, hyphen- and whitespace-insensitive and only fires on prompt-specific phrases.
+    public static func looksLikePromptLeak(_ text: String) -> Bool {
+        let normalized = text.lowercased()
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return false }
+        return promptLeakMarkers.contains { normalized.contains($0) }
     }
 
     static func audioMimeType(for format: String) -> String {

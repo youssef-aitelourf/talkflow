@@ -60,9 +60,14 @@ final class DictationViewModel {
     private(set) var state: DictationState = .idle
     private(set) var history: [TranscriptionRecord]
     private(set) var pendingAudios: [PendingAudioRecord]
+    private(set) var serverAudioBackups: [ServerAudioBackup] = []
     private(set) var learnedKeyboardWords: [KeyboardVocabularyStore.Entry] = []
     private(set) var userProfile: UserProfileInfo = UserProfileInfo()
     private(set) var retryingPendingID: UUID?
+    private(set) var retryingServerBackupID: String?
+    private(set) var retranscribingRecordID: UUID?
+    private(set) var playingAudioKey: String?
+    private(set) var loadingAudioKey: String?
     var currentText: String = ""
     var errorMessage: String?
     var showCopiedBanner: Bool = false
@@ -111,6 +116,9 @@ final class DictationViewModel {
     private let keyboardVocabularyStore: KeyboardVocabularyStore
     private let statsCacheStore: ServerStatsCacheStore
     private var copiedBannerTask: Task<Void, Never>?
+    private var audioPlayer: AVAudioPlayer?
+    private var audioPlayerDelegate: AudioPlaybackDelegate?
+    private var audioPlaybackTask: Task<Void, Never>?
 
     /// In-flight request dedup + TTL for network bursts triggered by tab switches / foregrounding.
     private static let networkRefreshTTL: TimeInterval = 45
@@ -267,7 +275,43 @@ final class DictationViewModel {
         }
     }
 
-    /// Low-priority launch cleanup of expired pending audio (> 24 h).
+    /// Failed or un-transcribed recordings waiting in the local audio vault.
+    var failedPendingAudios: [PendingAudioRecord] {
+        pendingAudios.filter { $0.status == .pending }
+    }
+
+    /// Successfully transcribed recordings kept locally in the 7-day audio vault.
+    var savedLocalAudios: [PendingAudioRecord] {
+        pendingAudios.filter { $0.status == .transcribed }
+    }
+
+    /// Finds the local vault audio matching a history entry (by server record id, record id, or time + text).
+    func localAudioRecord(for record: TranscriptionRecord) -> PendingAudioRecord? {
+        if let serverID = record.serverID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !serverID.isEmpty,
+           let matchedByServerID = pendingAudios.first(where: { $0.serverRecordID == serverID }) {
+            return matchedByServerID
+        }
+        if let matchedByID = pendingAudios.first(where: { $0.id == record.id }) {
+            return matchedByID
+        }
+        let normalizedText = record.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedText.isEmpty else { return nil }
+        return pendingAudios.first { candidate in
+            candidate.status == .transcribed
+                && abs(candidate.createdAt.timeIntervalSince(record.createdAt)) <= 120
+                && candidate.transcriptionText?.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedText
+        }
+    }
+
+    /// Stores an audio backup pushed by `TalkFlowKeyboard` over the loopback bridge.
+    func handleIncomingKeyboardAudioBackup(_ payload: FlowAudioBackupPayload) async -> FlowActionResponse {
+        let saved = await pendingAudioPersistence.upsertBackup(payload)
+        pendingAudios = await pendingAudioPersistence.load()
+        return FlowActionResponse(ok: saved != nil, error: saved == nil ? "Sauvegarde audio échouée" : nil)
+    }
+
+    /// Low-priority launch cleanup of expired pending audio (> 7 days).
     func purgeExpiredPendingAudios() async {
         pendingAudios = await pendingAudioPersistence.purgeExpired()
     }
@@ -310,6 +354,20 @@ final class DictationViewModel {
             // Keep local cache when the network fails; drop everything when the session expired.
             handleServerSessionError(error)
             historyErrorMessage = error.localizedDescription
+        }
+        await refreshServerAudioBackups(token: token)
+    }
+
+    private func refreshServerAudioBackups(token: String) async {
+        do {
+            serverAudioBackups = try await client.talkFlowServerAPI.listAudioBackups(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token
+            )
+        } catch TranscriptionError.serverError(statusCode: 404, _) {
+            // Transition compatibility: ignore missing route without breaking history.
+        } catch {
+            handleServerSessionError(error)
         }
     }
 
@@ -509,6 +567,7 @@ final class DictationViewModel {
         }
 
         lastRemoteResult = nil
+        stopAudioPlayback()
         prewarmServerConnection()
         do {
             try audioRecorder.startRecording(
@@ -612,10 +671,20 @@ final class DictationViewModel {
                     systemPrompt: prompt,
                     device: "keyboard"
                 )
+                if TranscriptionClient.looksLikePromptLeak(output.text) {
+                    throw TranscriptionError.serverError(
+                        statusCode: 502,
+                        message: "Réponse invalide du modèle — audio sauvegardé"
+                    )
+                }
                 let text = output.text
                 let writeAheadRecord = await writeAheadTask.value
                 if let savedID = writeAheadRecord?.id {
-                    pendingAudios = await pendingAudioPersistence.delete(id: savedID)
+                    pendingAudios = await pendingAudioPersistence.markTranscribed(
+                        id: savedID,
+                        text: text,
+                        serverRecordID: output.serverRecordID
+                    )
                 }
                 lastWriteAheadPendingID = nil
                 currentText = text
@@ -625,6 +694,7 @@ final class DictationViewModel {
                 let record = Self.makeRecord(
                     text: text,
                     serverRecordID: output.serverRecordID,
+                    hasAudio: output.hasAudio,
                     durationSeconds: audio.durationSeconds,
                     provider: provider,
                     model: model,
@@ -881,6 +951,7 @@ final class DictationViewModel {
         }
 
         // Fire-and-forget: opens the TLS connection to the server while the user is still talking.
+        stopAudioPlayback()
         prewarmServerConnection()
 
         do {
@@ -1009,11 +1080,21 @@ final class DictationViewModel {
                 systemPrompt: prompt,
                 device: fromKeyboard ? "keyboard" : "iphone"
             )
+            if TranscriptionClient.looksLikePromptLeak(output.text) {
+                throw TranscriptionError.serverError(
+                    statusCode: 502,
+                    message: "Réponse invalide du modèle — audio sauvegardé"
+                )
+            }
             let text = output.text
 
             let writeAheadRecord = await writeAheadTask.value
             if let savedID = writeAheadRecord?.id {
-                pendingAudios = await pendingAudioPersistence.delete(id: savedID)
+                pendingAudios = await pendingAudioPersistence.markTranscribed(
+                    id: savedID,
+                    text: text,
+                    serverRecordID: output.serverRecordID
+                )
             }
             lastWriteAheadPendingID = nil
             currentText = text
@@ -1023,6 +1104,7 @@ final class DictationViewModel {
             let record = Self.makeRecord(
                 text: text,
                 serverRecordID: output.serverRecordID,
+                hasAudio: output.hasAudio,
                 durationSeconds: audio.durationSeconds,
                 provider: provider,
                 model: model,
@@ -1191,11 +1273,12 @@ final class DictationViewModel {
         }
     }
 
-    func retryPendingAudio(_ pending: PendingAudioRecord) async {
+    func retryPendingAudio(_ pending: PendingAudioRecord, model overrideModel: String? = nil) async {
         guard retryingPendingID == nil else { return }
         // Claim the slot before any await so a double tap cannot upload twice.
         retryingPendingID = pending.id
         defer { retryingPendingID = nil }
+        historyErrorMessage = nil
 
         guard let audioData = await pendingAudioPersistence.readAudioData(for: pending.id) else {
             pendingAudios = await pendingAudioPersistence.delete(id: pending.id)
@@ -1203,7 +1286,8 @@ final class DictationViewModel {
         }
 
         let provider = settings.provider
-        let model = settings.activeModel
+        let trimmedOverride = overrideModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (trimmedOverride?.isEmpty == false) ? trimmedOverride! : settings.activeModel
         let prompt = pending.style.buildSystemPrompt(
             customDictionary: settings.customDictionary,
             snippets: settings.snippets,
@@ -1225,6 +1309,12 @@ final class DictationViewModel {
                 systemPrompt: prompt,
                 device: pending.sourceWasKeyboard ? "keyboard" : "iphone"
             )
+            if TranscriptionClient.looksLikePromptLeak(output.text) {
+                throw TranscriptionError.serverError(
+                    statusCode: 502,
+                    message: "Réponse invalide du modèle — audio sauvegardé"
+                )
+            }
             let text = output.text
             currentText = text
             if lastWriteAheadPendingID == pending.id {
@@ -1234,23 +1324,34 @@ final class DictationViewModel {
             let record = Self.makeRecord(
                 text: text,
                 serverRecordID: output.serverRecordID,
+                hasAudio: output.hasAudio,
                 durationSeconds: pending.durationSeconds,
                 provider: provider,
                 model: model,
                 style: pending.style
             )
             history = historyStore.append(record)
-            pendingAudios = await pendingAudioPersistence.delete(id: pending.id)
+            pendingAudios = await pendingAudioPersistence.markTranscribed(
+                id: pending.id,
+                text: text,
+                serverRecordID: output.serverRecordID
+            )
             copyText(text)
         } catch {
             handleServerSessionError(error)
-            pendingAudios = await pendingAudioPersistence.updateError(id: pending.id, message: error.localizedDescription)
+            if pending.status == .pending {
+                pendingAudios = await pendingAudioPersistence.updateError(id: pending.id, message: error.localizedDescription)
+            }
             errorMessage = error.localizedDescription
+            historyErrorMessage = error.localizedDescription
             triggerErrorHaptic()
         }
     }
 
     func deletePendingAudio(id: UUID) {
+        if playingAudioKey == id.uuidString {
+            stopAudioPlayback()
+        }
         pendingAudios.removeAll { $0.id == id }
         if lastWriteAheadPendingID == id {
             lastWriteAheadPendingID = nil
@@ -1259,6 +1360,414 @@ final class DictationViewModel {
         Task { [weak self] in
             let remaining = await persistence.delete(id: id)
             self?.pendingAudios = remaining
+        }
+    }
+
+    // MARK: - Server Audio Backups & Retranscription
+
+    func retryServerAudioBackup(_ backup: ServerAudioBackup, model overrideModel: String? = nil) async {
+        guard retryingServerBackupID == nil else { return }
+        retryingServerBackupID = backup.id
+        defer { retryingServerBackupID = nil }
+        historyErrorMessage = nil
+
+        let trimmedOverride = overrideModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (trimmedOverride?.isEmpty == false) ? trimmedOverride! : settings.activeModel
+
+        do {
+            let token = try requireServerToken()
+            let result = try await client.talkFlowServerAPI.transcribeAudioBackup(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token,
+                backupID: backup.id,
+                model: model,
+                style: backup.parsedStyle
+            )
+            if TranscriptionClient.looksLikePromptLeak(result.text) {
+                throw TranscriptionError.serverError(
+                    statusCode: 502,
+                    message: "Réponse invalide du modèle — audio sauvegardé"
+                )
+            }
+            let record = Self.makeRecord(
+                text: result.text,
+                serverRecordID: result.id,
+                hasAudio: result.hasAudio,
+                durationSeconds: backup.durationSeconds,
+                provider: .talkflowServer,
+                model: model,
+                style: backup.parsedStyle
+            )
+            history = historyStore.append(record)
+            currentText = result.text
+            serverAudioBackups.removeAll { $0.id == backup.id }
+            await refreshServerAudioBackups(token: token)
+            copyText(result.text)
+        } catch {
+            handleServerSessionError(error)
+            errorMessage = error.localizedDescription
+            historyErrorMessage = error.localizedDescription
+            triggerErrorHaptic()
+        }
+    }
+
+    func deleteServerAudioBackup(_ backup: ServerAudioBackup) async {
+        if playingAudioKey == backup.id {
+            stopAudioPlayback()
+        }
+        do {
+            let token = try requireServerToken()
+            try await client.talkFlowServerAPI.deleteAudioBackup(
+                baseURL: settings.resolvedTalkflowServerBaseURL,
+                token: token,
+                backupID: backup.id
+            )
+            serverAudioBackups.removeAll { $0.id == backup.id }
+            historyErrorMessage = nil
+        } catch TranscriptionError.serverError(statusCode: 404, _) {
+            serverAudioBackups.removeAll { $0.id == backup.id }
+        } catch {
+            handleServerSessionError(error)
+            historyErrorMessage = "Suppression impossible : \(error.localizedDescription)"
+            triggerErrorHaptic()
+        }
+    }
+
+    func retranscribeHistoryRecord(_ record: TranscriptionRecord, model overrideModel: String? = nil) async {
+        guard retranscribingRecordID == nil else { return }
+        retranscribingRecordID = record.id
+        defer { retranscribingRecordID = nil }
+        historyErrorMessage = nil
+
+        let trimmedOverride = overrideModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveModel = (trimmedOverride?.isEmpty == false) ? trimmedOverride! : settings.activeModel
+        let effectiveStyle = record.style ?? settings.style
+        let localMatch = localAudioRecord(for: record)
+
+        do {
+            var updatedRecord: TranscriptionRecord?
+
+            if let serverID = record.serverID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !serverID.isEmpty,
+               record.hasAudio {
+                do {
+                    let token = try requireServerToken()
+                    let item = try await client.talkFlowServerAPI.retranscribeHistoryRecord(
+                        baseURL: settings.resolvedTalkflowServerBaseURL,
+                        token: token,
+                        recordID: serverID,
+                        model: effectiveModel,
+                        style: effectiveStyle
+                    )
+                    if TranscriptionClient.looksLikePromptLeak(item.text) {
+                        throw TranscriptionError.serverError(
+                            statusCode: 502,
+                            message: "Réponse invalide du modèle — texte inchangé"
+                        )
+                    }
+                    guard var mapped = ServerHistoryMapper.transcriptionRecord(from: item) else {
+                        throw TranscriptionError.invalidResponse
+                    }
+                    mapped.isKept = record.isKept
+                    updatedRecord = mapped
+                } catch {
+                    if case TranscriptionError.sessionExpired = error {
+                        throw error
+                    }
+                    if case TranscriptionError.serverError(statusCode: 502, let message) = error,
+                       message.contains("Réponse invalide") {
+                        throw error
+                    }
+                    // Fallback to local vault audio if server retranscription failed and local audio exists.
+                    guard let localMatch else { throw error }
+                    updatedRecord = try await retranscribeRecordUsingLocalAudio(
+                        record: record,
+                        local: localMatch,
+                        model: effectiveModel,
+                        style: effectiveStyle
+                    )
+                }
+            } else if let localMatch {
+                updatedRecord = try await retranscribeRecordUsingLocalAudio(
+                    record: record,
+                    local: localMatch,
+                    model: effectiveModel,
+                    style: effectiveStyle
+                )
+            } else {
+                throw TranscriptionError.serverError(statusCode: 404, message: "Audio original indisponible")
+            }
+
+            guard let finalRecord = updatedRecord else { return }
+            applyUpdatedHistoryRecord(finalRecord, replacing: record)
+            currentText = finalRecord.text
+            copyText(finalRecord.text)
+        } catch {
+            handleServerSessionError(error)
+            errorMessage = error.localizedDescription
+            historyErrorMessage = error.localizedDescription
+            triggerErrorHaptic()
+        }
+    }
+
+    private func retranscribeRecordUsingLocalAudio(
+        record: TranscriptionRecord,
+        local: PendingAudioRecord,
+        model: String,
+        style: DictationStyle
+    ) async throws -> TranscriptionRecord {
+        guard let audioData = await pendingAudioPersistence.readAudioData(for: local.id) else {
+            throw TranscriptionError.serverError(statusCode: 404, message: "Fichier audio local introuvable")
+        }
+        let provider = settings.provider
+        let prompt = style.buildSystemPrompt(
+            customDictionary: settings.customDictionary,
+            snippets: settings.snippets,
+            customInstructions: settings.customInstructions
+        )
+        let apiKey = (try? secretStore.readSecret(for: provider.keychainAccount)) ?? ""
+        let output = try await transcribeWithCurrentSettings(
+            audio: RecordedAudio(
+                data: audioData,
+                format: local.audioFormat,
+                durationSeconds: local.durationSeconds
+            ),
+            provider: provider,
+            model: model,
+            style: style,
+            apiKey: apiKey,
+            systemPrompt: prompt,
+            device: local.sourceWasKeyboard ? "keyboard" : "iphone"
+        )
+        if TranscriptionClient.looksLikePromptLeak(output.text) {
+            throw TranscriptionError.serverError(
+                statusCode: 502,
+                message: "Réponse invalide du modèle — audio sauvegardé"
+            )
+        }
+        let resolvedServerID = output.serverRecordID ?? record.serverID
+        pendingAudios = await pendingAudioPersistence.markTranscribed(
+            id: local.id,
+            text: output.text,
+            serverRecordID: resolvedServerID
+        )
+        return TranscriptionRecord(
+            id: record.id,
+            createdAt: record.createdAt,
+            text: output.text,
+            durationSeconds: record.durationSeconds,
+            provider: provider,
+            model: model,
+            style: style,
+            isKept: record.isKept,
+            serverID: resolvedServerID,
+            hasAudio: record.hasAudio || output.hasAudio
+        )
+    }
+
+    private func applyUpdatedHistoryRecord(_ updated: TranscriptionRecord, replacing previous: TranscriptionRecord) {
+        if let idx = history.firstIndex(where: { $0.id == previous.id }) {
+            history[idx] = updated
+        } else {
+            history.insert(updated, at: 0)
+        }
+        if updated.serverID != nil {
+            if updated.id != previous.id {
+                historyStore.delete(id: previous.id)
+            }
+            let serverRows = history.filter { $0.serverID != nil }
+            history = historyStore.mergeWithServer(serverRows)
+        } else {
+            historyStore.delete(id: previous.id)
+            history = historyStore.append(updated).sorted { $0.createdAt > $1.createdAt }
+        }
+    }
+
+    // MARK: - Audio Playback & Export
+
+    func togglePlayback(forLocal pending: PendingAudioRecord) {
+        let key = pending.id.uuidString
+        if playingAudioKey == key {
+            stopAudioPlayback()
+            return
+        }
+        stopAudioPlayback()
+        loadingAudioKey = key
+
+        audioPlaybackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.loadingAudioKey == key {
+                    self.loadingAudioKey = nil
+                }
+            }
+            guard let url = await self.pendingAudioPersistence.audioFileURL(for: pending.id) else {
+                self.historyErrorMessage = "Fichier audio local introuvable."
+                self.triggerErrorHaptic()
+                return
+            }
+            guard !Task.isCancelled, self.loadingAudioKey == key else { return }
+            self.startPlayback(from: url, key: key)
+        }
+    }
+
+    func togglePlayback(forServerBackup backup: ServerAudioBackup) {
+        let key = backup.id
+        if playingAudioKey == key {
+            stopAudioPlayback()
+            return
+        }
+        stopAudioPlayback()
+        loadingAudioKey = key
+
+        audioPlaybackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.loadingAudioKey == key {
+                    self.loadingAudioKey = nil
+                }
+            }
+            do {
+                let url = try await self.cachedAudioURL(cachePrefix: "backup-\(backup.id)") { token in
+                    try await self.client.talkFlowServerAPI.fetchAudioBackupAudio(
+                        baseURL: self.settings.resolvedTalkflowServerBaseURL,
+                        token: token,
+                        backupID: backup.id
+                    )
+                }
+                guard !Task.isCancelled, self.loadingAudioKey == key else { return }
+                self.startPlayback(from: url, key: key)
+            } catch is CancellationError {
+                return
+            } catch {
+                self.handleServerSessionError(error)
+                self.historyErrorMessage = "Lecture audio impossible : \(error.localizedDescription)"
+                self.triggerErrorHaptic()
+            }
+        }
+    }
+
+    func togglePlayback(forHistory record: TranscriptionRecord) {
+        let key = record.id.uuidString
+        if playingAudioKey == key {
+            stopAudioPlayback()
+            return
+        }
+        stopAudioPlayback()
+        loadingAudioKey = key
+
+        audioPlaybackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.loadingAudioKey == key {
+                    self.loadingAudioKey = nil
+                }
+            }
+            if let local = self.localAudioRecord(for: record),
+               let localURL = await self.pendingAudioPersistence.audioFileURL(for: local.id) {
+                guard !Task.isCancelled, self.loadingAudioKey == key else { return }
+                self.startPlayback(from: localURL, key: key)
+                return
+            }
+            guard let serverID = record.serverID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !serverID.isEmpty,
+                  record.hasAudio else {
+                self.historyErrorMessage = "Audio indisponible pour cette dictée."
+                self.triggerErrorHaptic()
+                return
+            }
+            do {
+                let url = try await self.cachedAudioURL(cachePrefix: "history-\(serverID)") { token in
+                    try await self.client.talkFlowServerAPI.fetchHistoryAudio(
+                        baseURL: self.settings.resolvedTalkflowServerBaseURL,
+                        token: token,
+                        recordID: serverID
+                    )
+                }
+                guard !Task.isCancelled, self.loadingAudioKey == key else { return }
+                self.startPlayback(from: url, key: key)
+            } catch is CancellationError {
+                return
+            } catch {
+                self.handleServerSessionError(error)
+                self.historyErrorMessage = "Lecture audio impossible : \(error.localizedDescription)"
+                self.triggerErrorHaptic()
+            }
+        }
+    }
+
+    func stopAudioPlayback() {
+        audioPlaybackTask?.cancel()
+        audioPlaybackTask = nil
+        loadingAudioKey = nil
+        let hadPlayer = audioPlayer != nil || playingAudioKey != nil
+        audioPlayer?.stop()
+        audioPlayer = nil
+        audioPlayerDelegate = nil
+        playingAudioKey = nil
+        if hadPlayer && !keepsAudioWarm {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    func audioExportURL(forLocal pending: PendingAudioRecord) async -> URL? {
+        await pendingAudioPersistence.audioFileURL(for: pending.id)
+    }
+
+    func audioExportData(forLocal pending: PendingAudioRecord) async -> Data? {
+        await pendingAudioPersistence.readAudioData(for: pending.id)
+    }
+
+    private static var playbackCacheDirectoryURL: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("TalkFlowAudioPlaybackCache", isDirectory: true)
+    }
+
+    private func cachedAudioURL(
+        cachePrefix: String,
+        fetcher: (String) async throws -> (data: Data, audioFormat: String)
+    ) async throws -> URL {
+        let safePrefix = cachePrefix.replacingOccurrences(of: "/", with: "_")
+        let cacheDir = Self.playbackCacheDirectoryURL
+        let fileManager = FileManager.default
+        if let existing = try? fileManager.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil)
+            .first(where: { $0.deletingPathExtension().lastPathComponent == safePrefix }) {
+            return existing
+        }
+        let token = try requireServerToken()
+        let result = try await fetcher(token)
+        let ext = result.audioFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fileExt = ext.isEmpty ? "m4a" : ext
+        try fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let fileURL = cacheDir.appendingPathComponent("\(safePrefix).\(fileExt)")
+        try result.data.write(to: fileURL, options: .atomic)
+        return fileURL
+    }
+
+    private func startPlayback(from url: URL, key: String) {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+
+            let player = try AVAudioPlayer(contentsOf: url)
+            let delegate = AudioPlaybackDelegate { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.playingAudioKey == key else { return }
+                    self.stopAudioPlayback()
+                }
+            }
+            player.delegate = delegate
+            guard player.prepareToPlay(), player.play() else {
+                throw TranscriptionError.invalidResponse
+            }
+            audioPlayer = player
+            audioPlayerDelegate = delegate
+            playingAudioKey = key
+        } catch {
+            stopAudioPlayback()
+            historyErrorMessage = "Lecture audio impossible : \(error.localizedDescription)"
+            triggerErrorHaptic()
         }
     }
 
@@ -1532,6 +2041,11 @@ final class DictationViewModel {
         historyStore.removeAll()
         history = []
         historyErrorMessage = nil
+        serverAudioBackups = []
+        retryingServerBackupID = nil
+        retranscribingRecordID = nil
+        stopAudioPlayback()
+        try? FileManager.default.removeItem(at: Self.playbackCacheDirectoryURL)
         currentText = ""
         lastRecordedAudio = nil
         lastWriteAheadPendingID = nil
@@ -1610,6 +2124,7 @@ final class DictationViewModel {
     private static func makeRecord(
         text: String,
         serverRecordID: String?,
+        hasAudio: Bool = false,
         durationSeconds: TimeInterval,
         provider: TranscriptionProvider,
         model: String,
@@ -1622,7 +2137,8 @@ final class DictationViewModel {
             provider: provider,
             model: model,
             style: style,
-            serverID: serverRecordID
+            serverID: serverRecordID,
+            hasAudio: hasAudio
         )
     }
 
@@ -1644,6 +2160,23 @@ final class DictationViewModel {
     }
 }
 
+/// Bridges `AVAudioPlayerDelegate` completion/error callbacks to `@MainActor`.
+private final class AudioPlaybackDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    private let onFinish: @Sendable () -> Void
+
+    init(onFinish: @escaping @Sendable () -> Void) {
+        self.onFinish = onFinish
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        onFinish()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        onFinish()
+    }
+}
+
 /// Serialises every `PendingAudioStore` access (file I/O + index read-modify-write) off the MainActor.
 actor PendingAudioPersistence {
     private let store: PendingAudioStore
@@ -1654,6 +2187,10 @@ actor PendingAudioPersistence {
 
     func load() -> [PendingAudioRecord] {
         store.load()
+    }
+
+    func audioFileURL(for id: UUID) -> URL? {
+        store.audioFileURL(for: id)
     }
 
     func save(
@@ -1678,6 +2215,26 @@ actor PendingAudioPersistence {
         store.readAudioData(for: id)
     }
 
+    func markTranscribed(id: UUID, text: String, serverRecordID: String?) -> [PendingAudioRecord] {
+        store.markTranscribed(id: id, text: text, serverRecordID: serverRecordID)
+    }
+
+    func upsertBackup(_ payload: FlowAudioBackupPayload) -> PendingAudioRecord? {
+        store.upsertBackup(
+            id: payload.id,
+            audioData: payload.audioData,
+            durationSeconds: payload.durationSeconds,
+            style: payload.style,
+            audioFormat: payload.audioFormat,
+            status: payload.status,
+            lastError: payload.lastError,
+            transcriptionText: payload.transcriptionText,
+            serverRecordID: payload.serverRecordID,
+            sourceWasKeyboard: true,
+            syncedToHostApp: true
+        )
+    }
+
     func updateError(id: UUID, message: String) -> [PendingAudioRecord] {
         store.updateError(id: id, message: message)
     }
@@ -1686,7 +2243,7 @@ actor PendingAudioPersistence {
         store.delete(id: id)
     }
 
-    func purgeExpired() -> [PendingAudioRecord] {
-        store.purgeExpired()
+    func purgeExpired(maxAgeSeconds: TimeInterval = 7 * 86_400) -> [PendingAudioRecord] {
+        store.purgeExpired(maxAgeSeconds: maxAgeSeconds)
     }
 }

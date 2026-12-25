@@ -104,7 +104,7 @@ struct MainWindowView: View {
             Section {
                 ForEach(MacSidebarTab.primaryTabs) { tab in
                     Label(tab.rawValue, systemImage: tab.icon)
-                        .badge(tab == .meetings ? meetingViewModel.records.count : 0)
+                        .badge(tab == .meetings ? meetingViewModel.records.count : (tab == .history ? viewModel.pendingRecoveryCount : 0))
                         .tag(tab)
                 }
             }
@@ -380,9 +380,9 @@ private struct MacHomeTabView: View {
                             .foregroundStyle(.secondary)
                         Text(lastStyleName)
                             .fontWeight(.medium)
-                        if !viewModel.pendingAudios.isEmpty {
+                        if viewModel.pendingRecoveryCount > 0 {
                             Spacer()
-                            Text("\(viewModel.pendingAudios.count) en attente")
+                            Text("\(viewModel.pendingRecoveryCount) en attente")
                                 .foregroundStyle(.orange)
                         }
                     }
@@ -673,7 +673,7 @@ private struct MacHistoryTabView: View {
 
             Divider()
 
-            if filtered.isEmpty && viewModel.pendingAudios.isEmpty {
+            if filtered.isEmpty && viewModel.failedPendingAudios.isEmpty && viewModel.serverAudioBackups.isEmpty {
                 ContentUnavailableView(
                     "Aucune dictée",
                     systemImage: "waveform",
@@ -681,76 +681,20 @@ private struct MacHistoryTabView: View {
                 )
             } else {
                 List {
-                    if !viewModel.pendingAudios.isEmpty {
-                        Section("Enregistrements en attente (\(viewModel.pendingAudios.count))") {
-                            ForEach(viewModel.pendingAudios) { pending in
-                                HStack(spacing: 12) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("Audio non transcrit · \(Int(round(pending.durationSeconds)))s · \(pending.style.displayName)")
-                                            .font(.subheadline.weight(.semibold))
-                                        Text(pending.lastError)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                    }
-                                    Spacer()
-                                    if viewModel.retryingPendingID == pending.id {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Button("Réessayer") {
-                                            Task { await viewModel.retryPendingAudio(pending) }
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                    }
-                                    Button(role: .destructive) {
-                                        viewModel.deletePendingAudio(id: pending.id)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
-                                .padding(.vertical, 4)
+                    if !viewModel.failedPendingAudios.isEmpty || !viewModel.serverAudioBackups.isEmpty {
+                        Section("Audios à récupérer (\(viewModel.pendingRecoveryCount))") {
+                            ForEach(viewModel.failedPendingAudios) { pending in
+                                MacRecoveryLocalRow(viewModel: viewModel, pending: pending)
+                            }
+                            ForEach(viewModel.serverAudioBackups) { backup in
+                                MacRecoveryBackupRow(viewModel: viewModel, backup: backup)
                             }
                         }
                     }
 
                     Section("Transcriptions (\(filtered.count))") {
                         ForEach(filtered) { record in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(record.text)
-                                    .font(.body)
-                                    .textSelection(.enabled)
-                                HStack {
-                                    Text(record.createdAt, style: .relative)
-                                    Text("·")
-                                    Text("\(record.wordCount) mots")
-                                    if let style = record.style {
-                                        Text("·")
-                                        Text(style.displayName)
-                                    }
-                                    Text("·")
-                                    Text(record.model)
-                                    Spacer()
-                                    Button {
-                                        viewModel.copyToClipboard(record.text)
-                                    } label: {
-                                        Image(systemName: "doc.on.doc")
-                                    }
-                                    .buttonStyle(.borderless)
-                                    Button(role: .destructive) {
-                                        viewModel.deleteHistoryRecord(id: record.id)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            }
-                            .padding(.vertical, 6)
+                            MacHistoryRecordRow(viewModel: viewModel, record: record)
                         }
                     }
                 }
@@ -758,7 +702,297 @@ private struct MacHistoryTabView: View {
         }
         .navigationTitle("Historique")
         .searchable(text: $query, prompt: "Rechercher dans l'historique")
-        .task { await viewModel.refreshServerHistory() }
+        .task {
+            await viewModel.refreshServerHistory()
+            if viewModel.isServerLoggedIn && viewModel.availableServerModels.isEmpty {
+                _ = try? await viewModel.fetchServerModelCatalog()
+            }
+        }
+        .onDisappear {
+            viewModel.stopAudioPlayback()
+        }
+    }
+}
+
+private struct MacAudioPlayButton: View {
+    let isPlaying: Bool
+    let isLoading: Bool
+    let compact: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            if isLoading {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label(isPlaying ? "Pause" : "Écouter", systemImage: isPlaying ? "pause.fill" : "play.fill")
+                    .font(.caption.weight(.medium))
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .help(isPlaying ? "Mettre en pause" : "Écouter l'audio")
+    }
+}
+
+private struct MacModelActionButton: View {
+    let title: String
+    let systemImage: String
+    let currentModelID: String
+    let models: [ServerModel]
+    let isBusy: Bool
+    let isProminent: Bool
+    let isDisabled: Bool
+    let action: (String?) -> Void
+
+    var body: some View {
+        if isBusy {
+            ProgressView()
+                .controlSize(.small)
+        } else if models.isEmpty {
+            if isProminent {
+                Button {
+                    action(nil)
+                } label: {
+                    Label(title, systemImage: systemImage)
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(isDisabled)
+            } else {
+                Button {
+                    action(nil)
+                } label: {
+                    Label(title, systemImage: systemImage)
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isDisabled)
+            }
+        } else {
+            Menu {
+                ForEach(models) { model in
+                    Button {
+                        action(model.id)
+                    } label: {
+                        if model.id == currentModelID {
+                            Label("\(model.label) (actuel)", systemImage: "checkmark")
+                        } else {
+                            Text(model.label)
+                        }
+                    }
+                }
+            } label: {
+                Label(title, systemImage: systemImage)
+                    .font(.caption.weight(.medium))
+            } primaryAction: {
+                action(nil)
+            }
+            .menuStyle(.button)
+            .controlSize(.small)
+            .disabled(isDisabled)
+        }
+    }
+}
+
+private struct MacRecoveryLocalRow: View {
+    @Bindable var viewModel: MacDictationViewModel
+    let pending: PendingAudioRecord
+
+    private var playbackKey: String {
+        MacDictationViewModel.localPlaybackKey(pending.id)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("Audio local · \(Int(round(pending.durationSeconds)))s · \(pending.style.displayName)")
+                        .font(.subheadline.weight(.semibold))
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Text(pending.createdAt, style: .relative)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(pending.lastError.isEmpty ? "Transcription échouée" : pending.lastError)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            MacAudioPlayButton(
+                isPlaying: viewModel.playingAudioKey == playbackKey,
+                isLoading: viewModel.loadingAudioKey == playbackKey,
+                compact: false
+            ) {
+                viewModel.togglePlayback(forLocal: pending)
+            }
+            MacModelActionButton(
+                title: "Réessayer",
+                systemImage: "arrow.clockwise",
+                currentModelID: viewModel.settings.activeModel,
+                models: viewModel.availableServerModels,
+                isBusy: viewModel.retryingPendingID == pending.id,
+                isProminent: true,
+                isDisabled: viewModel.retryingPendingID != nil || !viewModel.isServerLoggedIn
+            ) { modelID in
+                Task { await viewModel.retryPendingAudio(pending, model: modelID) }
+            }
+            Button(role: .destructive) {
+                viewModel.deletePendingAudio(id: pending.id)
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .help("Supprimer l'audio local")
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct MacRecoveryBackupRow: View {
+    @Bindable var viewModel: MacDictationViewModel
+    let backup: ServerAudioBackup
+
+    private var playbackKey: String {
+        MacDictationViewModel.serverBackupPlaybackKey(backup.id)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "icloud.and.arrow.down")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("Sauvegarde serveur · \(Int(round(backup.durationSeconds)))s · \(backup.parsedStyle.displayName)")
+                        .font(.subheadline.weight(.semibold))
+                    if !backup.device.isEmpty {
+                        Text("· \(backup.device)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Text(backup.parsedCreatedAt, style: .relative)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(backup.lastError.isEmpty ? "En attente de récupération sur le serveur" : backup.lastError)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            MacAudioPlayButton(
+                isPlaying: viewModel.playingAudioKey == playbackKey,
+                isLoading: viewModel.loadingAudioKey == playbackKey,
+                compact: false
+            ) {
+                viewModel.togglePlayback(forServerBackup: backup)
+            }
+            .disabled(!viewModel.isServerLoggedIn)
+            MacModelActionButton(
+                title: "Réessayer",
+                systemImage: "arrow.clockwise",
+                currentModelID: viewModel.settings.activeModel,
+                models: viewModel.availableServerModels,
+                isBusy: viewModel.retryingServerBackupID == backup.id,
+                isProminent: true,
+                isDisabled: viewModel.retryingServerBackupID != nil || !viewModel.isServerLoggedIn
+            ) { modelID in
+                Task { await viewModel.retryServerAudioBackup(backup, model: modelID) }
+            }
+            if viewModel.deletingServerBackupID == backup.id {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button(role: .destructive) {
+                    Task { await viewModel.deleteServerAudioBackup(backup) }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .disabled(viewModel.deletingServerBackupID != nil || !viewModel.isServerLoggedIn)
+                .help("Supprimer la sauvegarde serveur")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct MacHistoryRecordRow: View {
+    @Bindable var viewModel: MacDictationViewModel
+    let record: TranscriptionRecord
+
+    private var playbackKey: String {
+        MacDictationViewModel.historyPlaybackKey(record.id)
+    }
+
+    private var hasAudio: Bool {
+        record.hasAudio || viewModel.localAudioRecord(for: record) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(record.text)
+                .font(.body)
+                .textSelection(.enabled)
+            HStack(spacing: 8) {
+                Text(record.createdAt, style: .relative)
+                Text("·")
+                Text("\(record.wordCount) mots")
+                if let style = record.style {
+                    Text("·")
+                    Text(style.displayName)
+                }
+                Text("·")
+                Text(record.model)
+                Spacer()
+                if hasAudio {
+                    MacAudioPlayButton(
+                        isPlaying: viewModel.playingAudioKey == playbackKey,
+                        isLoading: viewModel.loadingAudioKey == playbackKey,
+                        compact: true
+                    ) {
+                        viewModel.togglePlayback(forHistory: record)
+                    }
+                    MacModelActionButton(
+                        title: "Retranscrire",
+                        systemImage: "arrow.triangle.2.circlepath",
+                        currentModelID: record.model,
+                        models: viewModel.availableServerModels,
+                        isBusy: viewModel.retranscribingHistoryID == record.id,
+                        isProminent: false,
+                        isDisabled: viewModel.retranscribingHistoryID != nil || !viewModel.isServerLoggedIn
+                    ) { modelID in
+                        Task { await viewModel.retranscribeHistoryRecord(record, model: modelID) }
+                    }
+                }
+                Button {
+                    viewModel.copyToClipboard(record.text)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .help("Copier")
+                Button(role: .destructive) {
+                    viewModel.deleteHistoryRecord(id: record.id)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("Supprimer")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 6)
     }
 }
 

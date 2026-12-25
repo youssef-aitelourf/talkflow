@@ -12,6 +12,8 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
     public var isKept: Bool
     /// Raw id of the matching row on the TalkFlow server (`/v1/history/{id}`), nil while not confirmed by the server.
     public var serverID: String?
+    /// The server keeps the original audio for this record (`has_audio`): it can be replayed or re-transcribed.
+    public var hasAudio: Bool
 
     public init(
         id: UUID = UUID(),
@@ -22,7 +24,8 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         model: String,
         style: DictationStyle? = nil,
         isKept: Bool = false,
-        serverID: String? = nil
+        serverID: String? = nil,
+        hasAudio: Bool = false
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -33,6 +36,7 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         self.style = style
         self.isKept = isKept
         self.serverID = serverID
+        self.hasAudio = hasAudio
     }
 
     public init(from decoder: Decoder) throws {
@@ -46,6 +50,7 @@ public struct TranscriptionRecord: Codable, Equatable, Identifiable, Sendable {
         self.style = try c.decodeIfPresent(DictationStyle.self, forKey: .style)
         self.isKept = try c.decodeIfPresent(Bool.self, forKey: .isKept) ?? false
         self.serverID = try c.decodeIfPresent(String.self, forKey: .serverID)
+        self.hasAudio = try c.decodeIfPresent(Bool.self, forKey: .hasAudio) ?? false
     }
 
     public var wordCount: Int {

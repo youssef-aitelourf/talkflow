@@ -119,16 +119,56 @@ public enum KeyboardConnectionPrompt: Equatable, Sendable {
     }
 }
 
+/// Audio recorded by the keyboard (or kept by the host) pushed through the loopback bridge so the host app
+/// can store it in its audio vault without an App Group.
+public struct FlowAudioBackupPayload: Sendable, Equatable {
+    public let id: UUID
+    public let audioData: Data
+    public let audioFormat: String
+    public let durationSeconds: TimeInterval
+    public let style: DictationStyle
+    public let status: SavedAudioStatus
+    public let lastError: String
+    public let transcriptionText: String?
+    public let serverRecordID: String?
+
+    public init(
+        id: UUID,
+        audioData: Data,
+        audioFormat: String = "wav",
+        durationSeconds: TimeInterval,
+        style: DictationStyle,
+        status: SavedAudioStatus = .pending,
+        lastError: String = "",
+        transcriptionText: String? = nil,
+        serverRecordID: String? = nil
+    ) {
+        self.id = id
+        self.audioData = audioData
+        self.audioFormat = audioFormat
+        self.durationSeconds = durationSeconds
+        self.style = style
+        self.status = status
+        self.lastError = lastError
+        self.transcriptionText = transcriptionText
+        self.serverRecordID = serverRecordID
+    }
+}
+
 public protocol FlowSessionRequestHandling: Sendable {
     func handleHealth() async -> FlowHealthResponse
     func handleStart(style: DictationStyle?) async -> FlowActionResponse
     func handleStop() async -> FlowActionResponse
     func handleCancel() async -> FlowActionResponse
     func handleConfig() async -> SharedKeyboardTranscriptionConfig?
+    func handleAudioBackup(_ payload: FlowAudioBackupPayload) async -> FlowActionResponse
 }
 
 public extension FlowSessionRequestHandling {
     func handleConfig() async -> SharedKeyboardTranscriptionConfig? { nil }
+    func handleAudioBackup(_ payload: FlowAudioBackupPayload) async -> FlowActionResponse {
+        FlowActionResponse(ok: false, error: "Unsupported")
+    }
 }
 
 /// Lightweight loopback-only HTTP server (127.0.0.1) allowing TalkFlowKeyboard
@@ -221,17 +261,54 @@ public final class FlowSessionServer: @unchecked Sendable {
         current?.cancel()
     }
 
+    /// Maximum size of the request line + headers.
+    static let maxHeaderBytes = 16 * 1024
+    /// Maximum accepted `Content-Length` (audio backups).
+    static let maxBodyBytes = 25 * 1024 * 1024
+
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, error in
-            guard let self, error == nil, let data, let raw = String(data: data, encoding: .utf8) else {
+        receiveRequest(on: connection, buffer: Data())
+    }
+
+    private func respond(_ connection: NWConnection, statusCode: Int, error: String) {
+        let body = (try? JSONEncoder().encode(FlowActionResponse(ok: false, error: error))) ?? Data("{}".utf8)
+        let response = Self.buildHTTPResponse(statusCode: statusCode, jsonBody: body)
+        connection.send(content: response, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    /// Accumulates chunks on `queue` until the headers (`\r\n\r\n`) and `Content-Length` body bytes are complete.
+    private func receiveRequest(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else {
                 connection.cancel()
                 return
             }
+            var buffer = buffer
+            if let data { buffer.append(data) }
 
-            let lines = raw.components(separatedBy: "\r\n")
-            let firstLine = lines.first ?? ""
-            let parts = firstLine.split(separator: " ")
+            let terminator = Data("\r\n\r\n".utf8)
+            guard let headerRange = buffer.range(of: terminator) else {
+                if buffer.count > Self.maxHeaderBytes {
+                    self.respond(connection, statusCode: 431, error: "Headers too large")
+                } else if error != nil || isComplete {
+                    connection.cancel()
+                } else {
+                    self.receiveRequest(on: connection, buffer: buffer)
+                }
+                return
+            }
+            guard headerRange.lowerBound <= Self.maxHeaderBytes,
+                  let head = String(data: buffer.subdata(in: 0..<headerRange.lowerBound), encoding: .utf8)
+            else {
+                self.respond(connection, statusCode: 400, error: "Bad request")
+                return
+            }
+
+            let lines = head.components(separatedBy: "\r\n")
+            let parts = (lines.first ?? "").split(separator: " ")
             let method = parts.first.map(String.init) ?? "GET"
             let target = parts.count > 1 ? String(parts[1]) : "/"
 
@@ -245,8 +322,33 @@ public final class FlowSessionServer: @unchecked Sendable {
                 }
             }
 
+            var contentLength = 0
+            if let rawLength = headers["content-length"] {
+                guard let parsed = Int(rawLength), parsed >= 0 else {
+                    self.respond(connection, statusCode: 400, error: "Bad Content-Length")
+                    return
+                }
+                contentLength = parsed
+            }
+            if contentLength > Self.maxBodyBytes {
+                self.respond(connection, statusCode: 413, error: "Payload too large")
+                return
+            }
+
+            let bodyStart = headerRange.upperBound
+            let needed = bodyStart + contentLength
+            if buffer.count < needed {
+                if error != nil || isComplete {
+                    connection.cancel()
+                } else {
+                    self.receiveRequest(on: connection, buffer: buffer)
+                }
+                return
+            }
+            let body = buffer.subdata(in: bodyStart..<needed)
+
             Task {
-                let (statusCode, bodyData) = await self.route(method: method, target: target, headers: headers)
+                let (statusCode, bodyData) = await self.route(method: method, target: target, headers: headers, body: body)
                 let response = Self.buildHTTPResponse(statusCode: statusCode, jsonBody: bodyData)
                 connection.send(content: response, completion: .contentProcessed { _ in
                     connection.cancel()
@@ -255,7 +357,7 @@ public final class FlowSessionServer: @unchecked Sendable {
         }
     }
 
-    private func route(method: String, target: String, headers: [String: String]) async -> (Int, Data) {
+    private func route(method: String, target: String, headers: [String: String], body bodyData: Data = Data()) async -> (Int, Data) {
         let encoder = JSONEncoder()
 
         // Block any cross-origin browser / WebView CSRF attempts against 127.0.0.1
@@ -302,6 +404,32 @@ public final class FlowSessionServer: @unchecked Sendable {
             let resp = await handler.handleCancel()
             return (200, (try? encoder.encode(resp)) ?? Data("{}".utf8))
 
+        case ("POST", "/audio-backup"):
+            func query(_ name: String) -> String? {
+                components?.queryItems?.first(where: { $0.name == name })?.value
+            }
+            guard !bodyData.isEmpty else {
+                let err = FlowActionResponse(ok: false, error: "Empty audio")
+                return (400, (try? encoder.encode(err)) ?? Data("{}".utf8))
+            }
+            guard let idString = query("id"), let id = UUID(uuidString: idString) else {
+                let err = FlowActionResponse(ok: false, error: "Missing id")
+                return (400, (try? encoder.encode(err)) ?? Data("{}".utf8))
+            }
+            let payload = FlowAudioBackupPayload(
+                id: id,
+                audioData: bodyData,
+                audioFormat: query("format").flatMap { $0.isEmpty ? nil : $0 } ?? "wav",
+                durationSeconds: query("duration").flatMap(Double.init) ?? 0,
+                style: query("style").flatMap(DictationStyle.init(rawValue:)) ?? .natural,
+                status: query("status").flatMap(SavedAudioStatus.init(rawValue:)) ?? .pending,
+                lastError: String((query("error") ?? "").prefix(1_000)),
+                transcriptionText: query("text").map { String($0.prefix(4_000)) },
+                serverRecordID: query("server_id").flatMap { $0.isEmpty ? nil : $0 }
+            )
+            let resp = await handler.handleAudioBackup(payload)
+            return (resp.ok ? 200 : 400, (try? encoder.encode(resp)) ?? Data("{}".utf8))
+
         default:
             let err = FlowActionResponse(ok: false, error: "Not found")
             return (404, (try? encoder.encode(err)) ?? Data("{}".utf8))
@@ -327,6 +455,8 @@ public final class FlowSessionServer: @unchecked Sendable {
         case 401: reason = "Unauthorized"
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
+        case 413: reason = "Payload Too Large"
+        case 431: reason = "Request Header Fields Too Large"
         default: reason = "Internal Server Error"
         }
 
@@ -438,5 +568,48 @@ public struct FlowSessionClient: Sendable {
             return nil
         }
         return decoded
+    }
+
+    /// Pushes a recording to the host app's audio vault (`POST /audio-backup`, raw audio bytes as body).
+    public func uploadAudioBackup(_ payload: FlowAudioBackupPayload, timeout: TimeInterval = 15.0) async -> Bool {
+        guard var components = URLComponents(string: "http://127.0.0.1:\(port)/audio-backup") else { return false }
+        var items = [
+            URLQueryItem(name: "id", value: payload.id.uuidString),
+            URLQueryItem(name: "format", value: payload.audioFormat),
+            URLQueryItem(name: "duration", value: String(payload.durationSeconds)),
+            URLQueryItem(name: "style", value: payload.style.rawValue),
+            URLQueryItem(name: "status", value: payload.status.rawValue)
+        ]
+        if !payload.lastError.isEmpty {
+            items.append(URLQueryItem(name: "error", value: String(payload.lastError.prefix(1_000))))
+        }
+        if let serverID = payload.serverRecordID, !serverID.isEmpty {
+            items.append(URLQueryItem(name: "server_id", value: serverID))
+        }
+        if let text = payload.transcriptionText, !text.isEmpty {
+            // Keep the request line well under the server's 16 KB header cap.
+            var trimmed = String(text.prefix(4_000))
+            while !trimmed.isEmpty {
+                var candidate = components
+                candidate.queryItems = items + [URLQueryItem(name: "text", value: trimmed)]
+                if (candidate.url?.absoluteString.utf8.count ?? .max) <= 12_000 { break }
+                trimmed = String(trimmed.prefix(trimmed.count / 2))
+            }
+            if !trimmed.isEmpty { items.append(URLQueryItem(name: "text", value: trimmed)) }
+        }
+        components.queryItems = items
+        guard let url = components.url else { return false }
+
+        var req = authorizedRequest(url: url, method: "POST", timeout: timeout)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.httpBody = payload.audioData
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(FlowActionResponse.self, from: data)
+        else {
+            return false
+        }
+        return decoded.ok
     }
 }

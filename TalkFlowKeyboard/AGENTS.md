@@ -10,7 +10,7 @@ Extension clavier système iOS. Contraintes matérielles strictes : **UIKit pur*
 - **Session & pont SideStore sans App Group** :
   - Appairage 1-tap `TFPAIR:` : si `documentContextBeforeInput` se termine par `"TFPAIR:"`, générer un jeton 256 bits (`SharedTranscriptionBridge.generateRandomBridgeToken()`), le stocker dans le Keychain clavier, l’insérer via `textDocumentProxy.insertText`, puis sonder `/config`.
   - Dans `probeHostConfigAndSession()`, ne purger le cache Keychain **que** sur `.noSession` (HTTP 404 explicite), jamais sur `.unreachable` (timeout) ni `.unauthorized`.
-  - Sans App Group, en cas d’échec réseau de dictée, sauvegarder dans le `PendingAudioStore` local du clavier et exposer le bouton UIKit « Réessayer la dictée » (purge auto > 24 h).
+  - Sans App Group, sauvegarder chaque dictée dans le `PendingAudioStore` local du clavier (conservation 7 j, sans suppression automatique sur HTTP 200), pousser les audios vers `FlowSessionServer` (`POST /audio-backup`) dès que l’app est joignable, et exposer le bouton UIKit « Réessayer la dictée » pour les échecs `.pending`.
   - Sur le chemin distant, poller `/health` pendant l’enregistrement et appeler `bridge.markInserted(id:)` avec `payloadID`.
 - **Partage de source** : `NativeKeyboardGridView.swift` est compilé dans `TalkFlow` ET `TalkFlowKeyboard` (voir `project.yml`) ; éviter toute API spécifique à l’extension seule dedans.
 

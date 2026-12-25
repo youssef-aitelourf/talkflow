@@ -21,7 +21,7 @@ struct RootTabView: View {
                     Label("Historique", systemImage: "clock.arrow.circlepath")
                         .accessibilityIdentifier("tabHistory")
                 }
-                .badge(viewModel.pendingAudios.count)
+                .badge(viewModel.failedPendingAudios.count + viewModel.serverAudioBackups.count)
                 .tag(AppTab.history)
 
             MeetingsView(viewModel: meetingViewModel, dictationViewModel: viewModel)

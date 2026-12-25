@@ -135,6 +135,23 @@ private enum InPlaceWAV {
     }
 }
 
+/// The vault store is internally locked, so sharing it with a background task is safe.
+private struct VaultStoreBox: @unchecked Sendable {
+    let store: PendingAudioStore
+}
+
+@MainActor
+private enum KeyboardVaultSync {
+    static var isRunning = false
+    /// Pending records whose `/v1/transcribe` call failed offline (server has no copy yet).
+    static var serverBackupCandidates: Set<UUID> = []
+}
+
+private enum KeyboardVaultError: LocalizedError {
+    case invalidModelResponse
+    var errorDescription: String? { "Réponse invalide du modèle — Réessayer" }
+}
+
 /// Holds the WAV only as long as the upload needs it; keeps it afterwards only when no write-ahead copy exists.
 @MainActor
 private final class UploadAudioBox {
@@ -277,7 +294,7 @@ final class KeyboardViewController: UIInputViewController {
     private var isPairingInProgress = false
     private var isHostProbeInFlight = false
     private static let maxKeyboardRecordingSeconds = 240 // 4 min (~7.6 MB PCM, safely under 10 MB inline API cap)
-    private static let pendingAudioMaxAgeSeconds: TimeInterval = 86_400 // 24 h
+    private static let pendingAudioMaxAgeSeconds: TimeInterval = 7 * 86_400 // 7 jours (coffre audio)
     #if TALKFLOW_VOICE_ONLY
     private static let isVoiceOnlyKeyboard: Bool = true
     #else
@@ -1383,11 +1400,21 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             hasRemoteFlowSession = false
         }
+        if receivedConfig || health != nil {
+            Self.syncUnsyncedKeyboardAudiosToHostApp(
+                pendingStore: pendingAudioStore,
+                flowClient: client,
+                config: cachedConfig,
+                bridge: bridge
+            )
+        }
         return receivedConfig
     }
 
     private func refreshPendingAudioRetryBanner() {
-        let validRecords = pendingAudioStore.purgeExpired(maxAgeSeconds: Self.pendingAudioMaxAgeSeconds)
+        pendingAudioStore.purgeExpired(maxAgeSeconds: Self.pendingAudioMaxAgeSeconds)
+        // Only `.pending` recordings are retryable; `.transcribed` ones stay in the vault silently.
+        let validRecords = pendingAudioStore.pendingRecords()
         if !validRecords.isEmpty, let config = cachedConfig, Self.isAcceptableConfig(config) {
             topBarView.setPendingRetryTitle("Réessayer la dictée")
         } else {
@@ -1401,8 +1428,8 @@ final class KeyboardViewController: UIInputViewController {
               let config = cachedConfig,
               Self.isAcceptableConfig(config)
         else { return }
-        let validRecords = pendingAudioStore.purgeExpired(maxAgeSeconds: Self.pendingAudioMaxAgeSeconds)
-        guard let pending = validRecords.first,
+        pendingAudioStore.purgeExpired(maxAgeSeconds: Self.pendingAudioMaxAgeSeconds)
+        guard let pending = pendingAudioStore.pendingRecords().first,
               let wavData = pendingAudioStore.readAudioData(for: pending.id)
         else {
             topBarView.setPendingRetryTitle(nil)
@@ -1420,7 +1447,9 @@ final class KeyboardViewController: UIInputViewController {
             bridge: bridge,
             pendingStore: pendingAudioStore,
             client: transcriptionClient,
-            existingPendingID: pending.id
+            existingPendingID: pending.id,
+            audioFormat: pending.audioFormat,
+            flowClient: flowClient
         )
     }
 
@@ -1724,7 +1753,9 @@ final class KeyboardViewController: UIInputViewController {
         bridge: SharedTranscriptionBridge,
         pendingStore: PendingAudioStore,
         client: TranscriptionClient,
-        existingPendingID: UUID? = nil
+        existingPendingID: UUID? = nil,
+        audioFormat: String = "wav",
+        flowClient: FlowSessionClient? = nil
     ) {
         let session = KeyboardDictationSession.shared
         session.dictationMode = .transcribing
@@ -1740,7 +1771,7 @@ final class KeyboardViewController: UIInputViewController {
                 audioData: wavData,
                 durationSeconds: durationSeconds,
                 style: style,
-                audioFormat: "wav",
+                audioFormat: audioFormat,
                 lastError: "Transcription interrompue, appuie sur Réessayer",
                 sourceWasKeyboard: true
             )
@@ -1756,7 +1787,7 @@ final class KeyboardViewController: UIInputViewController {
             do {
                 let output = try await client.transcribeDetailed(
                     audioData: audioBox.takeForUpload(),
-                    audioFormat: "wav",
+                    audioFormat: audioFormat,
                     provider: config.provider,
                     model: config.model,
                     apiKey: config.apiKey,
@@ -1768,9 +1799,14 @@ final class KeyboardViewController: UIInputViewController {
                 )
                 let text = output.text
 
-                // Transcription succeeded -> remove the write-ahead backup WAV
+                // HTTP 200 with a model echoing its own prompt: never insert it, keep the audio `.pending`.
+                if TranscriptionClient.looksLikePromptLeak(text) {
+                    throw KeyboardVaultError.invalidModelResponse
+                }
+
+                // Transcription succeeded -> KEEP the audio in the vault (status `.transcribed`), never delete it.
                 if let savedID = writeAheadRecord?.id {
-                    pendingStore.delete(id: savedID)
+                    pendingStore.markTranscribed(id: savedID, text: text, serverRecordID: output.serverRecordID)
                 }
 
                 // Always persist atomically into shared History & Bridge so nothing is ever lost
@@ -1796,19 +1832,36 @@ final class KeyboardViewController: UIInputViewController {
                     controller.refreshPendingAudioRetryBanner()
                     controller.insertDictatedText(text, markBridgeID: payload.id)
                 }
+                if let flowClient {
+                    Self.syncUnsyncedKeyboardAudiosToHostApp(
+                        pendingStore: pendingStore,
+                        flowClient: flowClient,
+                        config: config,
+                        bridge: bridge
+                    )
+                }
             } catch {
                 // Keep the write-ahead WAV on disk and record the exact failure reason for 1-tap retry
+                let isInvalidResponse = (error as? KeyboardVaultError) == .invalidModelResponse
+                let failureMessage = isInvalidResponse
+                    ? KeyboardVaultError.invalidModelResponse.localizedDescription
+                    : error.localizedDescription
+                var failedRecordID: UUID? = writeAheadRecord?.id
                 if let savedID = writeAheadRecord?.id {
-                    pendingStore.updateError(id: savedID, message: error.localizedDescription)
+                    pendingStore.updateError(id: savedID, message: failureMessage)
                 } else if let fallbackAudio = audioBox.takeFallback() {
-                    pendingStore.save(
+                    failedRecordID = pendingStore.save(
                         audioData: fallbackAudio,
                         durationSeconds: durationSeconds,
                         style: style,
-                        audioFormat: "wav",
-                        lastError: error.localizedDescription,
+                        audioFormat: audioFormat,
+                        lastError: failureMessage,
                         sourceWasKeyboard: true
-                    )
+                    )?.id
+                }
+                // `/v1/transcribe` never reached the server: the server has no copy yet, allow `/v1/audio-backups`.
+                if let failedRecordID, Self.isLocalOfflineError(error) {
+                    KeyboardVaultSync.serverBackupCandidates.insert(failedRecordID)
                 }
                 let activeSession = KeyboardDictationSession.shared
                 activeSession.dictationMode = .idle
@@ -1825,9 +1878,101 @@ final class KeyboardViewController: UIInputViewController {
                     } else {
                         controller.statusTask?.cancel()
                         controller.topBarView.setStatusMessage(nil)
-                        controller.topBarView.setPendingRetryTitle("Échec réseau — Réessayer")
+                        controller.topBarView.setPendingRetryTitle(
+                            isInvalidResponse ? "Réponse IA invalide — Réessayer" : "Échec réseau — Réessayer"
+                        )
+                        if isInvalidResponse {
+                            controller.flashStatus("Réessayer la dictée")
+                        }
                     }
                 }
+                if !loginRequired, let flowClient {
+                    Self.syncUnsyncedKeyboardAudiosToHostApp(
+                        pendingStore: pendingStore,
+                        flowClient: flowClient,
+                        config: config,
+                        bridge: bridge
+                    )
+                }
+            }
+        }
+    }
+
+    private static func isLocalOfflineError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost,
+             .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Best-effort, low-memory vault sync (one file at a time, off the typing path).
+    /// Without App Group the host app cannot read the keyboard's vault, so push each unsynced audio through the
+    /// loopback bridge; if the host is unreachable and `/v1/transcribe` never reached the server, fall back to
+    /// the cloud `/v1/audio-backups` (once per record).
+    @MainActor
+    private static func syncUnsyncedKeyboardAudiosToHostApp(
+        pendingStore: PendingAudioStore,
+        flowClient: FlowSessionClient,
+        config: SharedKeyboardTranscriptionConfig?,
+        bridge: SharedTranscriptionBridge
+    ) {
+        // With an App Group the app reads the very same folder: nothing to push.
+        guard !bridge.isAppGroupAvailable, !KeyboardVaultSync.isRunning else { return }
+        let hasUnsynced = pendingStore.load().contains { !$0.syncedToHostApp }
+        guard hasUnsynced else { return }
+        KeyboardVaultSync.isRunning = true
+        let box = VaultStoreBox(store: pendingStore)
+        let serverTarget: (baseURL: String, token: String)? = {
+            guard let config, config.provider == .talkflowServer, config.isUsable else { return nil }
+            return (config.resolvedServerBaseURL, config.apiKey)
+        }()
+        let serverClient = TranscriptionClient().talkFlowServerAPI
+        let candidates = KeyboardVaultSync.serverBackupCandidates
+
+        Task.detached(priority: .utility) {
+            var uploadedToServer: [UUID] = []
+            let records = box.store.load().filter { !$0.syncedToHostApp }
+            for record in records {
+                // One file in memory at a time.
+                guard let audio = box.store.readAudioData(for: record.id) else { continue }
+                let payload = FlowAudioBackupPayload(
+                    id: record.id,
+                    audioData: audio,
+                    audioFormat: record.audioFormat,
+                    durationSeconds: record.durationSeconds,
+                    style: record.style,
+                    status: record.status,
+                    lastError: record.lastError,
+                    transcriptionText: record.transcriptionText,
+                    serverRecordID: record.serverRecordID
+                )
+                if await flowClient.uploadAudioBackup(payload) {
+                    box.store.markSyncedToHostApp(id: record.id)
+                } else if record.status == .pending,
+                          candidates.contains(record.id),
+                          let serverTarget {
+                    if (try? await serverClient.uploadAudioBackup(
+                        baseURL: serverTarget.baseURL,
+                        token: serverTarget.token,
+                        audioData: audio,
+                        audioFormat: record.audioFormat,
+                        durationSeconds: record.durationSeconds,
+                        style: record.style,
+                        device: "keyboard",
+                        lastError: record.lastError
+                    )) != nil {
+                        uploadedToServer.append(record.id)
+                    }
+                }
+            }
+            let done = uploadedToServer
+            await MainActor.run {
+                KeyboardVaultSync.serverBackupCandidates.subtract(done)
+                KeyboardVaultSync.isRunning = false
             }
         }
     }
