@@ -355,11 +355,12 @@ struct AudioVaultModelsTests {
     func promptLeakDetection() {
         #expect(TranscriptionClient.looksLikePromptLeak("Voice-Dictation Editor Standard Protocol"))
         #expect(TranscriptionClient.looksLikePromptLeak("Processing audio input into structured JSON."))
-        #expect(TranscriptionClient.looksLikePromptLeak("refined transcript text"))
+        #expect(TranscriptionClient.looksLikePromptLeak("structured JSON format with refined transcript text"))
         #expect(TranscriptionClient.looksLikePromptLeak("You are an elite voice-dictation editor. Return a JSON object with a single string field."))
         #expect(TranscriptionClient.looksLikePromptLeak("  VOICE   DICTATION EDITOR STANDARD PROTOCOL \n"))
 
         #expect(!TranscriptionClient.looksLikePromptLeak(""))
+        #expect(!TranscriptionClient.looksLikePromptLeak("refined transcript text"))
         #expect(!TranscriptionClient.looksLikePromptLeak("Rendez-vous lundi à 19h devant le cinéma."))
         #expect(!TranscriptionClient.looksLikePromptLeak("Je dois éditer le protocole standard demain matin."))
         #expect(!TranscriptionClient.looksLikePromptLeak("Can you send me the JSON object with the audio input tomorrow?"))
