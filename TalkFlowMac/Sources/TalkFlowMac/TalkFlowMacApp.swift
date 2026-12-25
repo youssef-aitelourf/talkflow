@@ -18,7 +18,11 @@ final class TalkFlowMacAppDelegate: NSObject, NSApplicationDelegate {
 
     /// An update must never interrupt a dictation or a meeting being processed.
     private var isIdleForUpdate: Bool {
-        guard viewModel.state == .idle, viewModel.retryingPendingID == nil else { return false }
+        guard viewModel.state == .idle,
+              viewModel.retryingPendingID == nil,
+              viewModel.retryingServerBackupID == nil,
+              viewModel.retranscribingHistoryID == nil
+        else { return false }
         if let meeting = createdMeetingViewModel, meeting.isProcessing || meeting.isReconciling {
             return false
         }
@@ -269,10 +273,11 @@ struct TalkFlowMacApp: App {
             }
         }
 
-        if !vm.pendingAudios.isEmpty {
+        let pendingCount = vm.pendingRecoveryCount
+        if pendingCount > 0 {
             Divider()
-            Section("Dictées en attente (\(vm.pendingAudios.count))") {
-                ForEach(vm.pendingAudios.prefix(5)) { pending in
+            Section("Dictées en attente (\(pendingCount))") {
+                ForEach(vm.failedPendingAudios.prefix(5)) { pending in
                     Button {
                         Task { await vm.retryPendingAudio(pending) }
                     } label: {
@@ -284,7 +289,20 @@ struct TalkFlowMacApp: App {
                     .disabled(vm.retryingPendingID != nil)
                     .help(pending.lastError)
                 }
-                if vm.pendingAudios.count > 5 {
+                let remainingSlots = max(0, 5 - vm.failedPendingAudios.count)
+                ForEach(vm.serverAudioBackups.prefix(remainingSlots)) { backup in
+                    Button {
+                        Task { await vm.retryServerAudioBackup(backup) }
+                    } label: {
+                        Label(
+                            "Réessayer (serveur) · \(Int(round(backup.durationSeconds))) s · \(backup.parsedStyle.displayName)",
+                            systemImage: vm.retryingServerBackupID == backup.id ? "hourglass" : "icloud.and.arrow.down"
+                        )
+                    }
+                    .disabled(vm.retryingServerBackupID != nil)
+                    .help(backup.lastError)
+                }
+                if pendingCount > 5 {
                     Button("Voir tout dans l'historique…") {
                         registerOpenWindowAction()
                         appDelegate.openHub(tab: .history)

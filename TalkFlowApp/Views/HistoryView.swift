@@ -29,6 +29,7 @@ struct HistoryExportDocument: Transferable {
 struct HistoryView: View {
     @Bindable var viewModel: DictationViewModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showClearConfirmation = false
     @State private var searchText = ""
 
@@ -46,10 +47,26 @@ struct HistoryView: View {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Saved local recordings (7-day vault) not already attached to a visible history row.
+    private var unattachedSavedLocalAudios: [PendingAudioRecord] {
+        let attachedIDs = Set(viewModel.history.compactMap { viewModel.localAudioRecord(for: $0)?.id })
+        return viewModel.savedLocalAudios.filter { !attachedIDs.contains($0.id) }
+    }
+
+    private var recoveryCount: Int {
+        viewModel.failedPendingAudios.count + viewModel.serverAudioBackups.count
+    }
+
+    private var hasAnyContent: Bool {
+        !viewModel.history.isEmpty
+            || !viewModel.pendingAudios.isEmpty
+            || !viewModel.serverAudioBackups.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if viewModel.history.isEmpty && viewModel.pendingAudios.isEmpty {
+                if !hasAnyContent {
                     // ScrollView so pull-to-refresh also works on the empty / error state.
                     ScrollView {
                         ContentUnavailableView {
@@ -90,40 +107,28 @@ struct HistoryView: View {
                             }
                         }
 
-                        if !viewModel.pendingAudios.isEmpty {
-                            Section("Enregistrements en attente (\(viewModel.pendingAudios.count))") {
-                                ForEach(viewModel.pendingAudios) { pending in
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack {
-                                            Image(systemName: "exclamationmark.triangle.fill")
-                                                .foregroundStyle(.orange)
-                                            Text("Audio · \(Int(round(pending.durationSeconds)))s · \(pending.style.displayName)")
-                                                .font(.subheadline.weight(.semibold))
-                                            Spacer()
-                                            if viewModel.retryingPendingID == pending.id {
-                                                ProgressView()
-                                                    .controlSize(.small)
-                                            } else {
-                                                Button("Réessayer") {
-                                                    Task { await viewModel.retryPendingAudio(pending) }
-                                                }
-                                                .buttonStyle(.borderedProminent)
-                                                .controlSize(.mini)
+                        if recoveryCount > 0 {
+                            Section("Audios à récupérer (\(recoveryCount))") {
+                                ForEach(viewModel.failedPendingAudios) { pending in
+                                    localRecoveryRow(pending)
+                                        .swipeActions(edge: .trailing) {
+                                            Button(role: .destructive) {
+                                                viewModel.deletePendingAudio(id: pending.id)
+                                            } label: {
+                                                Label("Supprimer", systemImage: "trash")
                                             }
                                         }
-                                        Text(pending.lastError)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                    }
-                                    .padding(.vertical, 2)
-                                    .swipeActions(edge: .trailing) {
-                                        Button(role: .destructive) {
-                                            viewModel.deletePendingAudio(id: pending.id)
-                                        } label: {
-                                            Label("Supprimer", systemImage: "trash")
+                                }
+
+                                ForEach(viewModel.serverAudioBackups) { backup in
+                                    serverBackupRow(backup)
+                                        .swipeActions(edge: .trailing) {
+                                            Button(role: .destructive) {
+                                                Task { await viewModel.deleteServerAudioBackup(backup) }
+                                            } label: {
+                                                Label("Supprimer", systemImage: "trash")
+                                            }
                                         }
-                                    }
                                 }
                             }
                         }
@@ -141,63 +146,27 @@ struct HistoryView: View {
                                         .listRowBackground(Color.clear)
                                 }
                                 ForEach(filteredHistory) { record in
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack(alignment: .top) {
-                                            Text(record.text)
-                                                .font(.body)
-                                                .lineLimit(4)
-                                            Spacer(minLength: 8)
-                                            Button {
-                                                viewModel.toggleKeepHistoryRecord(record)
-                                            } label: {
-                                                Image(systemName: record.isKept ? "pin.fill" : "pin")
-                                                    .foregroundStyle(record.isKept ? Color.orange : Color.secondary)
-                                            }
-                                            .buttonStyle(.borderless)
-                                            .accessibilityLabel(record.isKept ? "Ne plus garder" : "Garder")
-                                        }
-
-                                        HStack {
-                                            Text(record.createdAt, style: .relative)
-                                            Text("•")
-                                            Text("\(Int(round(record.durationSeconds)))s")
-                                            if let style = record.style {
-                                                Text("•")
-                                                Text(style.displayName)
-                                            }
-                                            Spacer()
-                                            Button {
-                                                viewModel.copyText(record.text)
-                                            } label: {
-                                                Label("Copier", systemImage: "doc.on.doc")
-                                                    .font(.caption.weight(.semibold))
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.mini)
-                                        }
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    }
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        viewModel.selectHistoryRecord(record)
-                                    }
-                                    .swipeActions(edge: .leading) {
-                                        Button {
-                                            viewModel.toggleKeepHistoryRecord(record)
-                                        } label: {
-                                            Label(record.isKept ? "Ne plus garder" : "Garder", systemImage: record.isKept ? "pin.slash" : "pin")
-                                        }
-                                        .tint(.orange)
-                                    }
-                                    .swipeActions(edge: .trailing) {
-                                        Button(role: .destructive) {
-                                            viewModel.deleteHistoryRecord(id: record.id)
-                                        } label: {
-                                            Label("Supprimer", systemImage: "trash")
-                                        }
-                                    }
+                                    historyRow(record)
                                 }
+                            }
+                        }
+
+                        if !unattachedSavedLocalAudios.isEmpty {
+                            Section {
+                                ForEach(unattachedSavedLocalAudios) { pending in
+                                    savedLocalAudioRow(pending)
+                                        .swipeActions(edge: .trailing) {
+                                            Button(role: .destructive) {
+                                                viewModel.deletePendingAudio(id: pending.id)
+                                            } label: {
+                                                Label("Supprimer", systemImage: "trash")
+                                            }
+                                        }
+                                }
+                            } header: {
+                                Text("Audios sauvegardés (7 j)")
+                            } footer: {
+                                Text("Enregistrements locaux conservés temporairement (ex. dictées clavier hors ligne ou avant synchro).")
                             }
                         }
                     }
@@ -211,12 +180,26 @@ struct HistoryView: View {
             }
             .onAppear {
                 viewModel.syncKeyboardHistory()
+                if viewModel.isServerLoggedIn && viewModel.availableServerModels.isEmpty {
+                    Task { _ = try? await viewModel.fetchServerModelCatalog() }
+                }
+            }
+            .onDisappear {
+                viewModel.stopAudioPlayback()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     viewModel.syncKeyboardHistory()
                 }
             }
+            .overlay(alignment: .top) {
+                if viewModel.showCopiedBanner {
+                    copiedToast
+                        .padding(.top, 8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(reduceMotion ? nil : .snappy, value: viewModel.showCopiedBanner)
             .confirmationDialog("Vider l'historique ?", isPresented: $showClearConfirmation, titleVisibility: .visible) {
                 Button("Vider", role: .destructive) {
                     viewModel.clearHistory()
@@ -245,5 +228,345 @@ struct HistoryView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Rows
+
+    @ViewBuilder
+    private func localRecoveryRow(_ pending: PendingAudioRecord) -> some View {
+        let playbackKey = pending.id.uuidString
+        let isBusy = viewModel.retryingPendingID == pending.id
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(pending.sourceWasKeyboard ? "Clavier" : "App")
+                            .fontWeight(.semibold)
+                        Text("·")
+                        Text("\(Int(round(pending.durationSeconds)))s")
+                        Text("·")
+                        Text(pending.style.displayName)
+                    }
+                    .font(.subheadline)
+
+                    Text(pending.createdAt, style: .relative)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                playbackButton(key: playbackKey) {
+                    viewModel.togglePlayback(forLocal: pending)
+                }
+
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button("Réessayer") {
+                        Task { await viewModel.retryPendingAudio(pending) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+
+                    if !viewModel.availableServerModels.isEmpty {
+                        modelRetryMenu(title: "Réessayer avec un autre modèle") { modelID in
+                            Task { await viewModel.retryPendingAudio(pending, model: modelID) }
+                        }
+                    }
+                }
+            }
+
+            if !pending.lastError.isEmpty {
+                Text(pending.lastError)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func serverBackupRow(_ backup: ServerAudioBackup) -> some View {
+        let playbackKey = backup.id
+        let isBusy = viewModel.retryingServerBackupID == backup.id
+        let sourceLabel = backup.device.lowercased() == "keyboard" ? "Serveur · Clavier" : "Serveur"
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "icloud.and.arrow.down.fill")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(sourceLabel)
+                            .fontWeight(.semibold)
+                        Text("·")
+                        Text("\(Int(round(backup.durationSeconds)))s")
+                        Text("·")
+                        Text(backup.parsedStyle.displayName)
+                    }
+                    .font(.subheadline)
+
+                    Text(backup.parsedCreatedAt, style: .relative)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                playbackButton(key: playbackKey) {
+                    viewModel.togglePlayback(forServerBackup: backup)
+                }
+
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button("Réessayer") {
+                        Task { await viewModel.retryServerAudioBackup(backup) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+
+                    if !viewModel.availableServerModels.isEmpty {
+                        modelRetryMenu(title: "Réessayer avec un autre modèle") { modelID in
+                            Task { await viewModel.retryServerAudioBackup(backup, model: modelID) }
+                        }
+                    }
+                }
+            }
+
+            if !backup.lastError.isEmpty {
+                Text(backup.lastError)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func historyRow(_ record: TranscriptionRecord) -> some View {
+        let canAccessAudio = record.hasAudio || viewModel.localAudioRecord(for: record) != nil
+        let isRetranscribing = viewModel.retranscribingRecordID == record.id
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                Text(record.text)
+                    .font(.body)
+                    .lineLimit(4)
+                Spacer(minLength: 8)
+                Button {
+                    viewModel.toggleKeepHistoryRecord(record)
+                } label: {
+                    Image(systemName: record.isKept ? "pin.fill" : "pin")
+                        .foregroundStyle(record.isKept ? Color.orange : Color.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(record.isKept ? "Ne plus garder" : "Garder")
+            }
+
+            HStack(spacing: 6) {
+                Text(record.createdAt, style: .relative)
+                Text("•")
+                Text("\(Int(round(record.durationSeconds)))s")
+                if let style = record.style {
+                    Text("•")
+                    Text(style.displayName)
+                }
+                Spacer(minLength: 4)
+
+                if canAccessAudio {
+                    playbackButton(key: record.id.uuidString) {
+                        viewModel.togglePlayback(forHistory: record)
+                    }
+
+                    if isRetranscribing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        retranscribeMenu(
+                            activeAction: {
+                                Task { await viewModel.retranscribeHistoryRecord(record) }
+                            },
+                            modelAction: { modelID in
+                                Task { await viewModel.retranscribeHistoryRecord(record, model: modelID) }
+                            }
+                        )
+                    }
+                }
+
+                Button {
+                    viewModel.copyText(record.text)
+                } label: {
+                    Label("Copier", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            viewModel.selectHistoryRecord(record)
+        }
+        .swipeActions(edge: .leading) {
+            Button {
+                viewModel.toggleKeepHistoryRecord(record)
+            } label: {
+                Label(record.isKept ? "Ne plus garder" : "Garder", systemImage: record.isKept ? "pin.slash" : "pin")
+            }
+            .tint(.orange)
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                viewModel.deleteHistoryRecord(id: record.id)
+            } label: {
+                Label("Supprimer", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func savedLocalAudioRow(_ pending: PendingAudioRecord) -> some View {
+        let isBusy = viewModel.retryingPendingID == pending.id
+
+        VStack(alignment: .leading, spacing: 6) {
+            if let text = pending.transcriptionText, !text.isEmpty {
+                Text(text)
+                    .font(.subheadline)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 6) {
+                Text(pending.sourceWasKeyboard ? "Clavier" : "App")
+                    .fontWeight(.medium)
+                Text("•")
+                Text(pending.createdAt, style: .relative)
+                Text("•")
+                Text("\(Int(round(pending.durationSeconds)))s")
+                Text("•")
+                Text(pending.style.displayName)
+                Spacer(minLength: 4)
+
+                playbackButton(key: pending.id.uuidString) {
+                    viewModel.togglePlayback(forLocal: pending)
+                }
+
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    retranscribeMenu(
+                        activeAction: {
+                            Task { await viewModel.retryPendingAudio(pending) }
+                        },
+                        modelAction: { modelID in
+                            Task { await viewModel.retryPendingAudio(pending, model: modelID) }
+                        }
+                    )
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Reusable Controls
+
+    @ViewBuilder
+    private func playbackButton(key: String, action: @escaping () -> Void) -> some View {
+        let isLoading = viewModel.loadingAudioKey == key
+        let isPlaying = viewModel.playingAudioKey == key
+
+        Button(action: action) {
+            if isLoading {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    .font(.caption.weight(.semibold))
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .disabled(isLoading)
+        .accessibilityLabel(isPlaying ? "Mettre en pause l'audio" : "Écouter l'audio")
+    }
+
+    @ViewBuilder
+    private func modelRetryMenu(title: String, onSelect: @escaping (String) -> Void) -> some View {
+        Menu {
+            Section(title) {
+                ForEach(viewModel.availableServerModels) { model in
+                    Button {
+                        onSelect(model.id)
+                    } label: {
+                        Text(model.label)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.caption.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .accessibilityLabel(title)
+    }
+
+    @ViewBuilder
+    private func retranscribeMenu(
+        activeAction: @escaping () -> Void,
+        modelAction: @escaping (String) -> Void
+    ) -> some View {
+        Menu {
+            Button {
+                activeAction()
+            } label: {
+                Label("Retranscrire (\(viewModel.activeModelDisplay))", systemImage: "arrow.clockwise")
+            }
+
+            if !viewModel.availableServerModels.isEmpty {
+                Section("Choisir un modèle") {
+                    ForEach(viewModel.availableServerModels) { model in
+                        Button {
+                            modelAction(model.id)
+                        } label: {
+                            if model.id == viewModel.settings.activeModel {
+                                Label(model.label, systemImage: "checkmark")
+                            } else {
+                                Text(model.label)
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.clockwise")
+                .font(.caption.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .accessibilityLabel("Retranscrire")
+    }
+
+    private var copiedToast: some View {
+        Label("Copié dans le presse-papier", systemImage: "checkmark.circle.fill")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.green, in: Capsule())
+            .shadow(radius: 4, y: 2)
     }
 }

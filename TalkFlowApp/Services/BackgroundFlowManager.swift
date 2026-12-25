@@ -57,4 +57,11 @@ final class FlowSessionBridgeHandler: FlowSessionRequestHandling, @unchecked Sen
             viewModel?.currentKeyboardConfig()
         }
     }
+
+    func handleAudioBackup(_ payload: FlowAudioBackupPayload) async -> FlowActionResponse {
+        guard let vm = viewModel else {
+            return FlowActionResponse(ok: false, error: "App inactive")
+        }
+        return await vm.handleIncomingKeyboardAudioBackup(payload)
+    }
 }

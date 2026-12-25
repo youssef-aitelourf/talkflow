@@ -24,9 +24,11 @@ public struct ServerHistoryItem: Decodable, Sendable, Equatable {
     public let totalTokens: Int?
     public let costUSD: Double?
     public let app: String?
+    public let hasAudio: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id, text, style, provider, model, device, app
+        case hasAudio = "has_audio"
         case inputTokens = "input_tokens"
         case outputTokens = "output_tokens"
         case totalTokens = "total_tokens"
@@ -35,6 +37,82 @@ public struct ServerHistoryItem: Decodable, Sendable, Equatable {
         case wordCount = "word_count"
         case latencyMs = "latency_ms"
         case createdAt = "created_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.text = try c.decode(String.self, forKey: .text)
+        self.style = try c.decodeIfPresent(String.self, forKey: .style)
+        self.provider = try c.decodeIfPresent(String.self, forKey: .provider)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.device = try c.decodeIfPresent(String.self, forKey: .device)
+        self.durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        self.wordCount = try c.decodeIfPresent(Int.self, forKey: .wordCount)
+        self.latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs)
+        self.createdAt = try c.decode(String.self, forKey: .createdAt)
+        self.inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens)
+        self.outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens)
+        self.totalTokens = try c.decodeIfPresent(Int.self, forKey: .totalTokens)
+        self.costUSD = try c.decodeIfPresent(Double.self, forKey: .costUSD)
+        self.app = try c.decodeIfPresent(String.self, forKey: .app)
+        self.hasAudio = try c.decodeIfPresent(Bool.self, forKey: .hasAudio) ?? false
+    }
+}
+
+/// A recording stored on the server without (successful) transcription: `/v1/audio-backups`.
+public struct ServerAudioBackup: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let createdAt: String
+    public let durationSeconds: Double
+    public let style: String
+    public let device: String
+    public let audioFormat: String
+    public let lastError: String
+
+    public init(
+        id: String,
+        createdAt: String,
+        durationSeconds: Double,
+        style: String,
+        device: String,
+        audioFormat: String,
+        lastError: String
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.durationSeconds = durationSeconds
+        self.style = style
+        self.device = device
+        self.audioFormat = audioFormat
+        self.lastError = lastError
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, style, device
+        case createdAt = "created_at"
+        case durationSeconds = "duration_seconds"
+        case audioFormat = "audio_format"
+        case lastError = "last_error"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        self.durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? 0
+        self.style = try c.decodeIfPresent(String.self, forKey: .style) ?? DictationStyle.natural.rawValue
+        self.device = try c.decodeIfPresent(String.self, forKey: .device) ?? ""
+        self.audioFormat = try c.decodeIfPresent(String.self, forKey: .audioFormat) ?? "wav"
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+    }
+
+    public var parsedCreatedAt: Date {
+        ServerHistoryMapper.parseCreatedAt(createdAt) ?? Date()
+    }
+
+    public var parsedStyle: DictationStyle {
+        DictationStyle(rawValue: style.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .natural
     }
 }
 
@@ -115,7 +193,8 @@ public enum ServerHistoryMapper {
             model: item.model,
             style: style,
             isKept: false,
-            serverID: item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            serverID: item.id.trimmingCharacters(in: .whitespacesAndNewlines),
+            hasAudio: item.hasAudio
         )
     }
 }
