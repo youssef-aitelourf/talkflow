@@ -123,7 +123,6 @@ public enum DictationStyle: String, CaseIterable, Codable, Identifiable, Sendabl
                - Merge choppy comma chains ("parce que là, celui-là..., ensuite..., donc...") into 1 or 2 crisp sentences.
                - Remove repeated phrases and ideas, fillers ("euh", "du coup", "genre", "en fait", "disons", "voilà", "bah", "en gros", "um", "uh", "like", "you know", "I mean"), hedging ("est-ce que ce serait peut-être", "ou quelque chose comme ça", "un truc comme ça", "et ça devrait être tout") and pleonasms ("très énormes" -> "énormes").
                - Keep the speaker's direct, conversational voice and 100% of their facts. Never robotic, never invent.
-               - Example: "Même le téléchargement, je viens de retester, ça prend à peu près une minute après l'activation. Il faudrait juste leur donner le lien et ça devrait être tout." -> "Je viens de retester le téléchargement : ça prend environ une minute après l'activation. Il suffirait de leur donner le lien."
             3. FORMATTING: natural punctuation, capitalization, paragraph breaks. Spoken enumerations ("premièrement...", "1, 2, 3", "first...") become a bulleted or numbered list.
             """
 

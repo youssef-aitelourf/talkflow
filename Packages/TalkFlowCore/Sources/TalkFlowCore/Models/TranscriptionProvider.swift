@@ -45,6 +45,9 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
         }
     }
 
+    /// Set to `true` to re-enable secondary models in pickers and local direct mode.
+    public static let allowSecondaryModels = false
+
     public var defaultModel: String {
         switch self {
         case .talkflowServer:
@@ -56,7 +59,7 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
         }
     }
 
-    public var suggestedModels: [String] {
+    public var allSuggestedModels: [String] {
         switch self {
         case .talkflowServer:
             return [
@@ -79,10 +82,20 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
         }
     }
 
+    public var suggestedModels: [String] {
+        Self.allowSecondaryModels ? allSuggestedModels : [defaultModel]
+    }
+
     /// Suggested models plus the saved model when it is no longer in the catalog (legacy installs).
-    public func modelPickerChoices(savedModel: String) -> [String] {
+    public func modelPickerChoices(
+        savedModel: String,
+        allowSecondary: Bool = TranscriptionProvider.allowSecondaryModels
+    ) -> [String] {
+        guard allowSecondary else {
+            return [defaultModel]
+        }
         let trimmed = savedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        var choices = suggestedModels
+        var choices = allSuggestedModels
         if !trimmed.isEmpty, !choices.contains(trimmed) {
             choices.insert(trimmed, at: 0)
         }
@@ -91,27 +104,40 @@ public enum TranscriptionProvider: String, CaseIterable, Codable, Identifiable, 
 
     public func normalizedServerModelList(
         catalog: ServerModelsListResponse,
-        savedModel: String
+        savedModel: String,
+        allowSecondary: Bool = TranscriptionProvider.allowSecondaryModels
     ) -> (models: [ServerModel], selectedID: String) {
         let trimmedSaved = savedModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let defaultID = catalog.defaultModelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackID = defaultID.isEmpty ? defaultModel : defaultID
 
         var models = catalog.models
-        if !trimmedSaved.isEmpty, !models.contains(where: { $0.id == trimmedSaved }) {
-            let legacy = ServerModel(
-                id: trimmedSaved,
-                label: trimmedSaved,
-                provider: "legacy",
-                description: "Modèle enregistré localement (hors catalogue serveur).",
-                speed: "moyen",
-                costPerMinCents: 0
-            )
-            models.insert(legacy, at: 0)
+        if allowSecondary {
+            if !trimmedSaved.isEmpty, !models.contains(where: { $0.id == trimmedSaved }) {
+                let legacy = ServerModel(
+                    id: trimmedSaved,
+                    label: trimmedSaved,
+                    provider: "legacy",
+                    description: "Modèle enregistré localement (hors catalogue serveur).",
+                    speed: "moyen",
+                    costPerMinCents: 0
+                )
+                models.insert(legacy, at: 0)
+            }
+
+            let selected: String
+            if !trimmedSaved.isEmpty {
+                selected = trimmedSaved
+            } else if models.contains(where: { $0.id == fallbackID }) {
+                selected = fallbackID
+            } else {
+                selected = models.first?.id ?? fallbackID
+            }
+            return (models, selected)
         }
 
         let selected: String
-        if !trimmedSaved.isEmpty {
+        if !trimmedSaved.isEmpty, models.contains(where: { $0.id == trimmedSaved }) {
             selected = trimmedSaved
         } else if models.contains(where: { $0.id == fallbackID }) {
             selected = fallbackID

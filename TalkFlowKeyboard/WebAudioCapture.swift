@@ -220,10 +220,16 @@ final class WebAudioCapture: NSObject {
         }
         const track = stream.getAudioTracks()[0];
         if (track) track.onended = () => interrupted('track-ended');
-        context = new AudioContext({ latencyHint: 'interactive' });
+        try {
+          context = new AudioContext({ sampleRate: targetRate, latencyHint: 'interactive' });
+        } catch (_) {
+          context = new AudioContext({ latencyHint: 'interactive' });
+        }
         await context.resume();
-        // 4096 frames (~85 ms) per callback: 4x fewer base64 messages across the WebKit IPC bridge.
-        processor = context.createScriptProcessor(4096, 1, 1);
+        const isNativeTargetRate = context.sampleRate === targetRate;
+        // ~85-128 ms per callback across the WebKit IPC bridge.
+        const bufferSize = isNativeTargetRate ? 2048 : 4096;
+        processor = context.createScriptProcessor(bufferSize, 1, 1);
         sink = context.createGain();
         sink.gain.value = 0;
         processor.connect(sink);
@@ -243,24 +249,41 @@ final class WebAudioCapture: NSObject {
           if (performance.now() - lastHeartbeat > 3500) interrupted('heartbeat-expired');
         }, 500);
         const step = context.sampleRate / targetRate;
-        let position = 0, sum = 0, count = 0;
+        let nextIndex = 0;
+        let prevSample = 0;
         processor.onaudioprocess = event => {
           if (stopping) return;
           const input = event.inputBuffer.getChannelData(0);
-          const output = new Int16Array(Math.ceil(input.length / step) + 1);
-          let written = 0;
-          for (let i = 0; i < input.length; i++) {
-            sum += input[i];
-            count += 1;
-            position += 1;
-            if (position >= step) {
-              position -= step;
-              const avg = sum / count;
-              output[written++] = Math.max(-1, Math.min(1, avg)) * 32767;
-              sum = 0;
-              count = 0;
+          const len = input.length;
+          if (len === 0) return;
+          if (isNativeTargetRate) {
+            const output = new Int16Array(len);
+            for (let i = 0; i < len; i++) {
+              const clamped = Math.max(-1, Math.min(1, input[i]));
+              output[i] = clamped < 0 ? clamped * 32768 : clamped * 32767;
             }
+            post({ type: 'audio', data: encodeInt16(output) });
+            return;
           }
+          const output = new Int16Array(Math.ceil(len / step) + 2);
+          let written = 0;
+          while (nextIndex < len - 1) {
+            let sample;
+            if (nextIndex < 0) {
+              const frac = nextIndex + 1;
+              sample = prevSample + (input[0] - prevSample) * frac;
+            } else {
+              const idx = Math.floor(nextIndex);
+              const frac = nextIndex - idx;
+              const s0 = input[idx];
+              sample = s0 + (input[idx + 1] - s0) * frac;
+            }
+            const clamped = Math.max(-1, Math.min(1, sample));
+            output[written++] = clamped < 0 ? clamped * 32768 : clamped * 32767;
+            nextIndex += step;
+          }
+          prevSample = input[len - 1];
+          nextIndex -= len;
           if (written > 0) {
             post({ type: 'audio', data: encodeInt16(output.subarray(0, written)) });
           }

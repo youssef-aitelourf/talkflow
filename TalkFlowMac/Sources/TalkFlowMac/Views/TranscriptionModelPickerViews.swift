@@ -28,6 +28,14 @@ struct MacServerCatalogModelPicker: View {
                     }
                     .controlSize(.small)
                 }
+            } else if models.count == 1, let single = models.first {
+                LabeledContent("Modèle audio", value: single.label)
+
+                if let loadError {
+                    Text(loadError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             } else {
                 Picker("Modèle audio", selection: $selectedModelID) {
                     ForEach(models) { model in
@@ -92,19 +100,14 @@ struct MacServerCatalogModelPicker: View {
             if selectedModelID != newSelection {
                 selectedModelID = newSelection
             }
-            let saved = viewModel.settings.activeModel
-            if saved.isEmpty || !models.contains(where: { $0.id == saved }) {
-                let fallbackRaw = fetched.defaultModelID.trimmingCharacters(in: .whitespacesAndNewlines)
-                let resolved = fallbackRaw.isEmpty ? TranscriptionProvider.talkflowServer.defaultModel : fallbackRaw
-                if viewModel.settings.activeModel != resolved {
-                    viewModel.settings.activeModel = resolved
-                }
+            if viewModel.settings.activeModel != newSelection {
+                viewModel.settings.setModel(newSelection, for: .talkflowServer)
             }
         } catch {
             loadError = error.localizedDescription
             let fallback = TranscriptionProvider.talkflowServer.defaultModel
             let saved = viewModel.settings.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
-            let id = saved.isEmpty ? fallback : saved
+            let id = (TranscriptionProvider.allowSecondaryModels && !saved.isEmpty) ? saved : fallback
             models = [
                 ServerModel(
                     id: id,
@@ -116,8 +119,8 @@ struct MacServerCatalogModelPicker: View {
                 ),
             ]
             selectedModelID = id
-            if saved.isEmpty {
-                viewModel.settings.activeModel = fallback
+            if viewModel.settings.activeModel != id {
+                viewModel.settings.setModel(id, for: .talkflowServer)
             }
         }
     }

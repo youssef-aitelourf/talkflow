@@ -1375,4 +1375,93 @@ struct MeetingTranscriptionTests {
         let remainingFiles = try FileManager.default.contentsOfDirectory(at: tempCheckpointDir, includingPropertiesForKeys: nil)
         #expect(remainingFiles.isEmpty)
     }
+
+    @Test("parseSegmentsJSON tolerates numeric string timestamps and missing/null speaker")
+    func parseSegmentsToleratesStringTimestampsAndNullSpeaker() throws {
+        let raw = """
+        {
+          "segments": [
+            {"start_seconds": "1.5", "end_seconds": "4.25", "speaker": null, "text": "Bonjour à tous."},
+            {"start_seconds": " 5,5 ", "end_seconds": 8.0, "text": "Deuxième réplique."}
+          ]
+        }
+        """
+        let segments = try MeetingTranscriptionService.parseSegmentsJSON(raw, offsetSeconds: 10.0)
+        #expect(segments.count == 2)
+        #expect(segments[0].startSeconds == 11.5)
+        #expect(segments[0].endSeconds == 14.25)
+        #expect(segments[0].speaker == "Intervenant")
+        #expect(segments[0].text == "Bonjour à tous.")
+        #expect(segments[1].startSeconds == 15.5)
+        #expect(segments[1].endSeconds == 18.0)
+        #expect(segments[1].speaker == "Intervenant")
+
+        #expect(throws: TranscriptionError.invalidResponse) {
+            _ = try MeetingTranscriptionService.parseSegmentsJSON(
+                #"{"segments":[{"start_seconds":"NaN","end_seconds":5,"speaker":"A","text":"X"}]}"#,
+                offsetSeconds: 0
+            )
+        }
+        #expect(throws: TranscriptionError.invalidResponse) {
+            _ = try MeetingTranscriptionService.parseSegmentsJSON(
+                #"{"segments":[{"start_seconds":"abc","end_seconds":5,"speaker":"A","text":"X"}]}"#,
+                offsetSeconds: 0
+            )
+        }
+    }
+
+    @Test("MeetingTranscriptionService retries transient invalidResponse malformed JSON from provider")
+    func retriesTransientInvalidResponse() async throws {
+        defer { MeetingMockURLProtocol.reset() }
+
+        #expect(MeetingTranscriptionService.isRetryableError(TranscriptionError.invalidResponse))
+
+        let tempCheckpointDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MeetingRetryInvalidJSON-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempCheckpointDir) }
+
+        let attempts = LockedBox<Int>(0)
+        MeetingMockURLProtocol.setHandler { request in
+            let attempt = attempts.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if attempt == 1 {
+                // Truncated/malformed segments JSON triggers TranscriptionError.invalidResponse
+                let malformed = #"{"candidates":[{"content":{"parts":[{"text":"{\"segments\":[{\"start_seconds\":0.0"}]}}]}"#
+                return (resp, Data(malformed.utf8))
+            }
+            if attempt == 2 {
+                let validChunk = #"{"candidates":[{"content":{"parts":[{"text":"{\"segments\":[{\"start_seconds\":\"1.0\",\"end_seconds\":\"4.5\",\"speaker\":null,\"text\":\"Récupéré après retry.\"}]}"}]}}]}"#
+                return (resp, Data(validChunk.utf8))
+            }
+            if attempt == 3 {
+                let reconcile = #"{"candidates":[{"content":{"parts":[{"text":"{\"speaker_map\":[],\"segment_overrides\":[],\"notes\":\"\"}"}]}}]}"#
+                return (resp, Data(reconcile.utf8))
+            }
+            let summary = #"{"candidates":[{"content":{"parts":[{"text":"{\"title\":\"OK\",\"executive_summary\":\"Résumé\",\"key_points\":[],\"decisions\":[],\"action_items\":[]}"}]}}]}"#
+            return (resp, Data(summary.utf8))
+        }
+
+        let service = MeetingTranscriptionService(
+            session: makeSession(),
+            retryDelays: [0.01],
+            checkpointDirectoryURL: tempCheckpointDir
+        )
+        let req = MeetingTranscriptionRequest(
+            sourceFileName: "transient-invalid.m4a",
+            totalDurationSeconds: 10,
+            chunks: [MeetingAudioChunk(data: Data([0x01]), audioFormat: "m4a", offsetSeconds: 0, durationSeconds: 10, chunkIndex: 0, totalChunks: 1)],
+            provider: .googleAIStudio,
+            model: "gemini-3.8-flash",
+            apiKeyOrToken: "AIza-test"
+        )
+
+        let record = try await service.transcribeAndSummarize(req)
+        #expect(attempts.withLock { $0 } == 4)
+        #expect(record.segments.count == 1)
+        #expect(record.segments[0].speaker == "Intervenant")
+        #expect(record.segments[0].text == "Récupéré après retry.")
+    }
 }

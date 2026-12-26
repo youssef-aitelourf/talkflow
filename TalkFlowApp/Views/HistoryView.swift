@@ -273,7 +273,7 @@ struct HistoryView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
 
-                    if !viewModel.availableServerModels.isEmpty {
+                    if viewModel.availableServerModels.count > 1 {
                         modelRetryMenu(title: "Réessayer avec un autre modèle") { modelID in
                             Task { await viewModel.retryPendingAudio(pending, model: modelID) }
                         }
@@ -333,7 +333,7 @@ struct HistoryView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
 
-                    if !viewModel.availableServerModels.isEmpty {
+                    if viewModel.availableServerModels.count > 1 {
                         modelRetryMenu(title: "Réessayer avec un autre modèle") { modelID in
                             Task { await viewModel.retryServerAudioBackup(backup, model: modelID) }
                         }
@@ -529,14 +529,22 @@ struct HistoryView: View {
         activeAction: @escaping () -> Void,
         modelAction: @escaping (String) -> Void
     ) -> some View {
-        Menu {
-            Button {
-                activeAction()
-            } label: {
-                Label("Retranscrire (\(viewModel.activeModelDisplay))", systemImage: "arrow.clockwise")
+        if viewModel.availableServerModels.count <= 1 {
+            Button(action: activeAction) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
             }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .accessibilityLabel("Retranscrire")
+        } else {
+            Menu {
+                Button {
+                    activeAction()
+                } label: {
+                    Label("Retranscrire (\(viewModel.activeModelDisplay))", systemImage: "arrow.clockwise")
+                }
 
-            if !viewModel.availableServerModels.isEmpty {
                 Section("Choisir un modèle") {
                     ForEach(viewModel.availableServerModels) { model in
                         Button {
@@ -550,14 +558,14 @@ struct HistoryView: View {
                         }
                     }
                 }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
             }
-        } label: {
-            Image(systemName: "arrow.clockwise")
-                .font(.caption.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .accessibilityLabel("Retranscrire")
         }
-        .buttonStyle(.bordered)
-        .controlSize(.mini)
-        .accessibilityLabel("Retranscrire")
     }
 
     private var copiedToast: some View {

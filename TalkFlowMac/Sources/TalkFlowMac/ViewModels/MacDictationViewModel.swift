@@ -90,7 +90,18 @@ final class MacDictationViewModel {
 
     var settings: TranscriptionSettings {
         didSet {
+            guard oldValue != settings else { return }
             settingsStore.save(settings)
+            let serverProfileFieldsChanged = oldValue.style != settings.style
+                || oldValue.customDictionary != settings.customDictionary
+                || oldValue.snippets != settings.snippets
+                || oldValue.customInstructions != settings.customInstructions
+            if serverProfileFieldsChanged
+                && !isApplyingServerProfile
+                && settings.provider == .talkflowServer
+                && isServerLoggedIn {
+                scheduleServerProfileSync()
+            }
         }
     }
 
@@ -163,6 +174,9 @@ final class MacDictationViewModel {
     private var startGeneration: UInt64 = 0
     private var transcriptionGeneration: UInt64 = 0
     private var activePendingAudioID: UUID?
+    private var isWriteAheadInFlight: Bool = false
+    private var isApplyingServerProfile: Bool = false
+    private var profileSyncTask: Task<Void, Never>?
     private var hudController: FloatingHUDController?
     private var cachedServerToken: String?
     /// Localized name of the frontmost app when the current dictation started.
@@ -266,11 +280,14 @@ final class MacDictationViewModel {
         }
         permissionPollTask?.cancel()
         permissionPollTask = nil
+        profileSyncTask?.cancel()
+        profileSyncTask = nil
         startGeneration &+= 1
         transcriptionGeneration &+= 1
         transcriptionTask?.cancel()
         transcriptionTask = nil
         activePendingAudioID = nil
+        isWriteAheadInFlight = false
         hotkeyMonitor.stop()
         if state.isRecording {
             recorder.cancelRecording()
@@ -667,24 +684,14 @@ final class MacDictationViewModel {
 
             guard generation == self.transcriptionGeneration, !Task.isCancelled else { return }
 
-            // Write-ahead: persist audio on disk before upload so a crash, cancel, or network failure never loses a dictation
-            let pendingRecord = await self.savePendingAudio(
+            // Parallel write-ahead: persist audio on disk concurrently with network upload so a crash,
+            // cancel, or network failure never loses a dictation without delaying the upload.
+            let writeAheadTask = self.startWriteAhead(
                 audio: audio,
                 style: style,
-                lastError: "En attente de transcription…"
+                targetApp: targetApp,
+                generation: generation
             )
-            if let pendingRecord {
-                self.savePendingApp(targetApp, for: pendingRecord.id)
-            }
-            guard generation == self.transcriptionGeneration, !Task.isCancelled else {
-                // Cancelled while the audio was being written: keep the file, flag it as cancelled.
-                if let pendingRecord {
-                    let id = pendingRecord.id
-                    self.updatePendingAudios { $0.updateError(id: id, message: "Transcription annulée") }
-                }
-                return
-            }
-            self.activePendingAudioID = pendingRecord?.id
 
             let apiKey = self.serverToken()
             do {
@@ -707,6 +714,8 @@ final class MacDictationViewModel {
                 if TranscriptionClient.looksLikePromptLeak(text) {
                     throw DictationValidationError.promptLeakDetected
                 }
+                let pendingRecord = await writeAheadTask.value
+                guard generation == self.transcriptionGeneration, !Task.isCancelled else { return }
                 if let pendingRecord {
                     let id = pendingRecord.id
                     let serverRecordID = output.serverRecordID
@@ -714,6 +723,7 @@ final class MacDictationViewModel {
                     self.removePendingApp(for: id)
                 }
                 self.activePendingAudioID = nil
+                self.isWriteAheadInFlight = false
                 self.transcriptionTask = nil
                 self.currentText = text
                 let record = TranscriptionRecord(
@@ -739,17 +749,22 @@ final class MacDictationViewModel {
             } catch {
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                     if generation == self.transcriptionGeneration {
-                        if let pendingRecord {
-                            let id = pendingRecord.id
-                            self.updatePendingAudios { $0.updateError(id: id, message: "Transcription annulée") }
+                        let pendingRecord = await writeAheadTask.value
+                        if generation == self.transcriptionGeneration {
+                            if let pendingRecord {
+                                let id = pendingRecord.id
+                                self.updatePendingAudios { $0.updateError(id: id, message: "Transcription annulée") }
+                            }
+                            self.activePendingAudioID = nil
+                            self.isWriteAheadInFlight = false
+                            self.transcriptionTask = nil
+                            self.state = .idle
+                            self.syncHUDVisibility()
                         }
-                        self.activePendingAudioID = nil
-                        self.transcriptionTask = nil
-                        self.state = .idle
-                        self.syncHUDVisibility()
                     }
                     return
                 }
+                let pendingRecord = await writeAheadTask.value
                 guard generation == self.transcriptionGeneration else { return }
                 self.handleServerSessionError(error)
                 let message = error.localizedDescription
@@ -760,12 +775,14 @@ final class MacDictationViewModel {
                     self.updatePendingAudios { $0.updateError(id: id, message: message) }
                 } else {
                     let saved = await self.savePendingAudio(audio: audio, style: style, lastError: message)
+                    guard generation == self.transcriptionGeneration else { return }
                     if let saved {
                         self.savePendingApp(targetApp, for: saved.id)
                         retryID = saved.id
                     }
                 }
                 self.activePendingAudioID = nil
+                self.isWriteAheadInFlight = false
                 self.transcriptionTask = nil
                 self.state = .idle
                 self.showToast(
@@ -844,6 +861,36 @@ final class MacDictationViewModel {
         return record
     }
 
+    private func startWriteAhead(
+        audio: MacRecordedAudio,
+        style: DictationStyle,
+        targetApp: String?,
+        generation: UInt64
+    ) -> Task<PendingAudioRecord?, Never> {
+        isWriteAheadInFlight = true
+        return Task { @MainActor [weak self] in
+            guard let self else { return nil }
+            let saved = await self.savePendingAudio(
+                audio: audio,
+                style: style,
+                lastError: "En attente de transcription…"
+            )
+            if let saved {
+                self.savePendingApp(targetApp, for: saved.id)
+                if generation == self.transcriptionGeneration && self.state == .transcribing {
+                    self.activePendingAudioID = saved.id
+                    self.isWriteAheadInFlight = false
+                } else {
+                    let id = saved.id
+                    self.updatePendingAudios { $0.updateError(id: id, message: "Transcription annulée") }
+                }
+            } else if generation == self.transcriptionGeneration {
+                self.isWriteAheadInFlight = false
+            }
+            return saved
+        }
+    }
+
     func cancelRecording(toast: String? = nil) {
         startGeneration &+= 1
         if state.isRecording {
@@ -866,7 +913,8 @@ final class MacDictationViewModel {
         if recorder.isRecording {
             recorder.cancelRecording()
         }
-        let hadPendingAudio = (activePendingAudioID != nil)
+        let hadPendingAudio = (activePendingAudioID != nil) || isWriteAheadInFlight
+        isWriteAheadInFlight = false
         if let activeID = activePendingAudioID {
             updatePendingAudios { $0.updateError(id: activeID, message: "Transcription annulée") }
             activePendingAudioID = nil
@@ -890,6 +938,14 @@ final class MacDictationViewModel {
         if settings.provider != .talkflowServer {
             settings.provider = .talkflowServer
             needsSave = true
+        }
+        if !TranscriptionProvider.allowSecondaryModels {
+            for provider in TranscriptionProvider.allCases {
+                if settings.model(for: provider) != provider.defaultModel {
+                    settings.setModel(provider.defaultModel, for: provider)
+                    needsSave = true
+                }
+            }
         }
         if !UserDefaults.standard.bool(forKey: apiKeysPurgedKey) {
             for provider in [TranscriptionProvider.googleAIStudio, .openRouter] {
@@ -961,7 +1017,7 @@ final class MacDictationViewModel {
             )
             serverUser = me.user
             serverAccountStore.saveUser(me.user)
-            applyServerProfileModel(me.profile)
+            applyServerProfile(me.profile)
         } catch {
             handleServerSessionError(error)
         }
@@ -1007,6 +1063,15 @@ final class MacDictationViewModel {
             try await self.client.talkFlowServerAPI.listModels(baseURL: baseURL, token: token)
         }
         availableServerModels = response.models
+        if !TranscriptionProvider.allowSecondaryModels {
+            let normalized = TranscriptionProvider.talkflowServer.normalizedServerModelList(
+                catalog: response,
+                savedModel: settings.model(for: .talkflowServer)
+            )
+            if settings.model(for: .talkflowServer) != normalized.selectedID {
+                settings.setModel(normalized.selectedID, for: .talkflowServer)
+            }
+        }
         return response
     }
 
@@ -1015,7 +1080,7 @@ final class MacDictationViewModel {
         let profile = try await withServerToken { token in
             try await self.client.talkFlowServerAPI.updateProfileModel(baseURL: baseURL, token: token, model: id)
         }
-        applyServerProfileModel(profile)
+        applyServerProfile(profile)
         if settings.model(for: .talkflowServer) != id {
             settings.setModel(id, for: .talkflowServer)
         }
@@ -1026,8 +1091,8 @@ final class MacDictationViewModel {
         cachedServerToken = session.accessToken
         serverUser = session.user
         serverAccountStore.saveUser(session.user)
-        applyServerProfileModel(session.profile)
         refreshLoginState()
+        applyServerProfile(session.profile)
         connectionTestState = .idle
         Task {
             await refreshServerHistory(force: true)
@@ -1035,16 +1100,90 @@ final class MacDictationViewModel {
         }
     }
 
-    private func applyServerProfileModel(_ profile: ServerUserProfile) {
-        guard let model = profile.model?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !model.isEmpty
-        else {
-            return
+    private func applyServerProfile(_ profile: ServerUserProfile) {
+        isApplyingServerProfile = true
+        defer { isApplyingServerProfile = false }
+
+        if let model = profile.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !model.isEmpty {
+            if TranscriptionProvider.allowSecondaryModels {
+                settings.setModel(model, for: .talkflowServer)
+            } else {
+                let allowedIDs = Set(availableServerModels.map(\.id))
+                let resolvedModel: String
+                if !allowedIDs.isEmpty {
+                    resolvedModel = allowedIDs.contains(model)
+                        ? model
+                        : (availableServerModels.first?.id ?? TranscriptionProvider.talkflowServer.defaultModel)
+                } else {
+                    resolvedModel = (model == TranscriptionProvider.talkflowServer.defaultModel)
+                        ? model
+                        : TranscriptionProvider.talkflowServer.defaultModel
+                }
+                settings.setModel(resolvedModel, for: .talkflowServer)
+            }
         }
-        settings.setModel(model, for: .talkflowServer)
+
+        if settings.customDictionary.isEmpty, let remoteDictionary = profile.customDictionary {
+            let cleaned = remoteDictionary
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !cleaned.isEmpty {
+                settings.customDictionary = cleaned
+            }
+        }
+
+        if settings.snippets.isEmpty, let remoteSnippets = profile.snippets {
+            let cleaned = remoteSnippets.compactMap { snippet -> VoiceSnippet? in
+                let trigger = snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+                let expansion = snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trigger.isEmpty, !expansion.isEmpty else { return nil }
+                return VoiceSnippet(id: snippet.id, trigger: trigger, expansion: expansion)
+            }
+            if !cleaned.isEmpty {
+                settings.snippets = cleaned
+            }
+        }
+
+        if settings.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let remoteInstructions = profile.customInstructions?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !remoteInstructions.isEmpty {
+            settings.customInstructions = remoteInstructions
+        }
+    }
+
+    private func scheduleServerProfileSync() {
+        profileSyncTask?.cancel()
+        profileSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.0))
+            guard !Task.isCancelled, let self else { return }
+            await self.pushProfileToServerBestEffort()
+        }
+    }
+
+    private func pushProfileToServerBestEffort() async {
+        guard settings.provider == .talkflowServer,
+              isServerLoggedIn,
+              let token = try? requireServerToken()
+        else { return }
+        let snapshot = settings
+        do {
+            _ = try await client.talkFlowServerAPI.updateProfile(
+                baseURL: snapshot.resolvedTalkflowServerBaseURL,
+                token: token,
+                style: snapshot.style,
+                customDictionary: snapshot.customDictionary,
+                snippets: snapshot.snippets,
+                customInstructions: snapshot.customInstructions
+            )
+        } catch {
+            handleServerSessionError(error)
+        }
     }
 
     private func clearServerSession() {
+        profileSyncTask?.cancel()
+        profileSyncTask = nil
         stopAudioPlayback()
         try? secretStore.deleteSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)
         cachedServerToken = ""

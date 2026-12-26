@@ -135,6 +135,95 @@ private enum InPlaceWAV {
     }
 }
 
+/// Low-memory off-main-thread M4A AAC 32 kbps encoder for keyboard recordings >= 2.0 s.
+/// Streams 1-second slices through `AVAudioFile` with a single reusable 64 KB buffer to stay well below Jetsam,
+/// falling back to in-place WAV if AAC encoding fails.
+private enum KeyboardAudioEncoder {
+    static let minimumM4ADuration: TimeInterval = 2.0
+    private static let sampleRate = 16_000
+    private static let queue = DispatchQueue(
+        label: "com.youssef.talkflow.keyboard.audio-encoder",
+        qos: .userInitiated
+    )
+
+    struct EncodedAudio: Sendable {
+        let data: Data
+        let format: String
+    }
+
+    private enum EncodeError: Error {
+        case emptyAudio
+        case bufferAllocationFailed
+    }
+
+    static func encodeInPlaceWAVBuffer(_ inPlaceBuffer: Data) async -> EncodedAudio {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                if let m4a = try? encodeM4A(fromInPlaceBuffer: inPlaceBuffer), !m4a.isEmpty {
+                    continuation.resume(returning: EncodedAudio(data: m4a, format: "m4a"))
+                    return
+                }
+                var fallback = inPlaceBuffer
+                InPlaceWAV.finalize(&fallback)
+                continuation.resume(returning: EncodedAudio(data: fallback, format: "wav"))
+            }
+        }
+    }
+
+    private static func encodeM4A(fromInPlaceBuffer buffer: Data) throws -> Data {
+        let pcmByteCount = InPlaceWAV.pcmByteCount(buffer)
+        let totalFrames = pcmByteCount / MemoryLayout<Int16>.size
+        guard totalFrames > 0 else {
+            throw EncodeError.emptyAudio
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("talkflow-kb-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try writeM4A(fromInPlaceBuffer: buffer, totalFrames: totalFrames, to: url)
+        return try Data(contentsOf: url)
+    }
+
+    /// Streams 1-second slices into `AVAudioFile` and closes the file when leaving scope so MP4 atoms finalize cleanly.
+    private static func writeM4A(fromInPlaceBuffer buffer: Data, totalFrames: Int, to url: URL) throws {
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 32_000,
+        ]
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        let sliceFrames = min(sampleRate, totalFrames)
+        guard let pcmBuffer = AVAudioPCMBuffer(
+            pcmFormat: file.processingFormat,
+            frameCapacity: AVAudioFrameCount(sliceFrames)
+        ),
+              let channel = pcmBuffer.floatChannelData?[0]
+        else {
+            throw EncodeError.bufferAllocationFailed
+        }
+
+        var offset = 0
+        try buffer.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            while offset < totalFrames {
+                let count = min(sliceFrames, totalFrames - offset)
+                pcmBuffer.frameLength = AVAudioFrameCount(count)
+                for index in 0..<count {
+                    let byteOffset = InPlaceWAV.headerSize + (offset + index) * MemoryLayout<Int16>.size
+                    let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self))
+                    channel[index] = Float(sample) / 32_768.0
+                }
+                try file.write(from: pcmBuffer)
+                offset += count
+            }
+        }
+    }
+}
+
 /// The vault store is internally locked, so sharing it with a background task is safe.
 private struct VaultStoreBox: @unchecked Sendable {
     let store: PendingAudioStore
@@ -599,6 +688,7 @@ final class KeyboardViewController: UIInputViewController {
             let bridge = self.bridge
             let pendingStore = self.pendingAudioStore
             let client = self.transcriptionClient
+            let flowClient = self.flowClient
             dictationSession.disappearGraceTask?.cancel()
             dictationSession.disappearGraceTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(1200))
@@ -617,16 +707,20 @@ final class KeyboardViewController: UIInputViewController {
                 session.webAudioCapture?.tearDown()
                 session.webAudioCapture = nil
 
-                if hadSpeech, InPlaceWAV.pcmByteCount(wav) >= 3200, let config, config.isUsable {
-                    InPlaceWAV.finalize(&wav)
-                    Self.runCrashProofSessionTranscription(
-                        wavData: wav,
+                if hadSpeech,
+                   InPlaceWAV.pcmByteCount(wav) >= 3200,
+                   SpeechActivityMonitor.containsSpeech(inPCM16: InPlaceWAV.pcm(of: wav)),
+                   let config,
+                   config.isUsable {
+                    Self.encodeAndRunCrashProofSessionTranscription(
+                        inPlaceWAV: &wav,
                         durationSeconds: TimeInterval(elapsed),
                         config: config,
                         style: style,
                         bridge: bridge,
                         pendingStore: pendingStore,
-                        client: client
+                        client: client,
+                        flowClient: flowClient
                     )
                 } else {
                     session.dictationMode = .idle
@@ -1506,7 +1600,9 @@ final class KeyboardViewController: UIInputViewController {
             let hadSpeech = self.dictationSession.speechMonitor?.hasDetectedSpeech ?? false
             let elapsed = max(1, self.recordingSeconds)
             self.tearDownWebAudioCapture()
-            if hadSpeech && InPlaceWAV.pcmByteCount(wav) >= 3200 {
+            if hadSpeech,
+               InPlaceWAV.pcmByteCount(wav) >= 3200,
+               SpeechActivityMonitor.containsSpeech(inPCM16: InPlaceWAV.pcm(of: wav)) {
                 self.transcribeCapturedAudio(&wav, durationSeconds: TimeInterval(elapsed))
             } else {
                 self.setDictationMode(.idle)
@@ -1594,6 +1690,13 @@ final class KeyboardViewController: UIInputViewController {
         // Release spellchecker memory before starting WebKit capture to stay far below Jetsam cap
         textCheckerBacking.releaseMemory()
         correctionEngine.clearCache()
+        if config.provider == .talkflowServer {
+            let client = transcriptionClient
+            let serverBaseURL = config.resolvedServerBaseURL
+            Task.detached(priority: .utility) {
+                await client.talkFlowServerAPI.warmUpConnection(baseURL: serverBaseURL)
+            }
+        }
         dictationSession.capturedAudio = InPlaceWAV.emptyBuffer()
         dictationSession.usingWebAudioCapture = true
         dictationSession.activeConfig = config
@@ -1697,7 +1800,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// `wav` is an `InPlaceWAV` buffer; its header is patched in place, then ownership moves to the upload.
+    /// `wav` is an `InPlaceWAV` buffer; `< 2.0` s patches the WAV header in place, `>= 2.0` s streams PCM to M4A AAC 32 kbps off the main thread.
     private func transcribeCapturedAudio(_ wav: inout Data, durationSeconds: TimeInterval) {
         guard InPlaceWAV.pcmByteCount(wav) >= 1600 else {
             setDictationMode(.idle)
@@ -1711,18 +1814,67 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         setDictationMode(.transcribing)
-        InPlaceWAV.finalize(&wav)
-        let wavData = wav
-        wav = Data()
-        Self.runCrashProofSessionTranscription(
-            wavData: wavData,
+        Self.encodeAndRunCrashProofSessionTranscription(
+            inPlaceWAV: &wav,
             durationSeconds: durationSeconds,
             config: config,
             style: dictationSession.activeStyle,
             bridge: bridge,
             pendingStore: pendingAudioStore,
-            client: transcriptionClient
+            client: transcriptionClient,
+            flowClient: flowClient
         )
+    }
+
+    @MainActor
+    private static func encodeAndRunCrashProofSessionTranscription(
+        inPlaceWAV: inout Data,
+        durationSeconds: TimeInterval,
+        config: SharedKeyboardTranscriptionConfig,
+        style: DictationStyle,
+        bridge: SharedTranscriptionBridge,
+        pendingStore: PendingAudioStore,
+        client: TranscriptionClient,
+        flowClient: FlowSessionClient?
+    ) {
+        if durationSeconds < KeyboardAudioEncoder.minimumM4ADuration {
+            InPlaceWAV.finalize(&inPlaceWAV)
+            let wavData = inPlaceWAV
+            inPlaceWAV = Data()
+            runCrashProofSessionTranscription(
+                wavData: wavData,
+                durationSeconds: durationSeconds,
+                config: config,
+                style: style,
+                bridge: bridge,
+                pendingStore: pendingStore,
+                client: client,
+                audioFormat: "wav",
+                flowClient: flowClient
+            )
+            return
+        }
+
+        let session = KeyboardDictationSession.shared
+        session.dictationMode = .transcribing
+        session.activeController?.setDictationMode(.transcribing)
+        var ownedBuffer = inPlaceWAV
+        inPlaceWAV = Data()
+        session.activeTranscriptionTask = Task { @MainActor in
+            let encoded = await KeyboardAudioEncoder.encodeInPlaceWAVBuffer(ownedBuffer)
+            ownedBuffer = Data()
+            runCrashProofSessionTranscription(
+                wavData: encoded.data,
+                durationSeconds: durationSeconds,
+                config: config,
+                style: style,
+                bridge: bridge,
+                pendingStore: pendingStore,
+                client: client,
+                audioFormat: encoded.format,
+                flowClient: flowClient
+            )
+        }
     }
 
     /// Process-scoped, rotation-proof and crash-proof transcription pipeline:
@@ -1841,8 +1993,16 @@ final class KeyboardViewController: UIInputViewController {
                     )
                 }
             } catch {
-                // Keep the write-ahead WAV on disk and record the exact failure reason for 1-tap retry
-                let isInvalidResponse = (error as? KeyboardVaultError) == .invalidModelResponse
+                // Keep the write-ahead audio on disk and record the exact failure reason for 1-tap retry
+                let isInvalidResponse: Bool = {
+                    if (error as? KeyboardVaultError) == .invalidModelResponse { return true }
+                    if case TranscriptionError.invalidResponse = error { return true }
+                    if case TranscriptionError.serverError(statusCode: 502, let msg) = error,
+                       msg.contains("Réponse invalide") || msg.contains("Réponse incomplète") {
+                        return true
+                    }
+                    return false
+                }()
                 let failureMessage = isInvalidResponse
                     ? KeyboardVaultError.invalidModelResponse.localizedDescription
                     : error.localizedDescription

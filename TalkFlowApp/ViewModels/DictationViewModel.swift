@@ -128,6 +128,8 @@ final class DictationViewModel {
     private var lastModelCatalog: (response: ServerModelsListResponse, baseURL: String, fetchedAt: Date)?
     /// Write-ahead pending file of the last recording, reused by `retryLastAudio()`.
     private var lastWriteAheadPendingID: UUID?
+    private var isApplyingServerProfile = false
+    private var profileSyncTask: Task<Void, Never>?
 
     init(
         audioRecorder: AudioRecorderService = AudioRecorderService(),
@@ -205,6 +207,16 @@ final class DictationViewModel {
             || oldValue.customInstructions != settings.customInstructions
         if keyboardConfigChanged {
             syncKeyboardTranscriptionConfig()
+        }
+        let serverProfileFieldsChanged = oldValue.style != settings.style
+            || oldValue.customDictionary != settings.customDictionary
+            || oldValue.snippets != settings.snippets
+            || oldValue.customInstructions != settings.customInstructions
+        if serverProfileFieldsChanged
+            && !isApplyingServerProfile
+            && settings.provider == .talkflowServer
+            && isServerLoggedIn {
+            scheduleServerProfileSync()
         }
         if oldValue.provider != settings.provider {
             refreshSetupStatus()
@@ -1912,7 +1924,7 @@ final class DictationViewModel {
             )
             serverUser = me.user
             serverAccountStore.saveUser(me.user)
-            applyServerProfileModel(me.profile)
+            applyServerProfile(me.profile)
         } catch {
             handleServerSessionError(error)
         }
@@ -1949,6 +1961,15 @@ final class DictationViewModel {
         let response = try await task.value
         availableServerModels = response.models
         lastModelCatalog = (response, baseURL, Date())
+        if !TranscriptionProvider.allowSecondaryModels {
+            let normalized = TranscriptionProvider.talkflowServer.normalizedServerModelList(
+                catalog: response,
+                savedModel: settings.model(for: .talkflowServer)
+            )
+            if settings.model(for: .talkflowServer) != normalized.selectedID {
+                settings.setModel(normalized.selectedID, for: .talkflowServer)
+            }
+        }
         return response
     }
 
@@ -1957,7 +1978,7 @@ final class DictationViewModel {
         let profile = try await withServerToken { token in
             try await self.client.talkFlowServerAPI.updateProfileModel(baseURL: baseURL, token: token, model: id)
         }
-        applyServerProfileModel(profile)
+        applyServerProfile(profile)
         if settings.model(for: .talkflowServer) != id {
             settings.setModel(id, for: .talkflowServer)
         }
@@ -2010,8 +2031,8 @@ final class DictationViewModel {
         try secretStore.saveSecret(session.accessToken, for: TranscriptionProvider.talkflowServer.keychainAccount)
         serverUser = session.user
         serverAccountStore.saveUser(session.user)
-        applyServerProfileModel(session.profile)
         refreshAPIKeyStatuses()
+        applyServerProfile(session.profile)
         refreshSetupStatus()
         syncKeyboardTranscriptionConfig()
         connectionTestState = .idle
@@ -2019,16 +2040,90 @@ final class DictationViewModel {
         Task { await refreshServerHistory(force: true) }
     }
 
-    private func applyServerProfileModel(_ profile: ServerUserProfile) {
-        guard let model = profile.model?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !model.isEmpty
-        else {
-            return
+    private func applyServerProfile(_ profile: ServerUserProfile) {
+        isApplyingServerProfile = true
+        defer { isApplyingServerProfile = false }
+
+        if let model = profile.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !model.isEmpty {
+            if TranscriptionProvider.allowSecondaryModels {
+                settings.setModel(model, for: .talkflowServer)
+            } else {
+                let allowedIDs = Set(availableServerModels.map(\.id))
+                let resolvedModel: String
+                if !allowedIDs.isEmpty {
+                    resolvedModel = allowedIDs.contains(model)
+                        ? model
+                        : (availableServerModels.first?.id ?? TranscriptionProvider.talkflowServer.defaultModel)
+                } else {
+                    resolvedModel = (model == TranscriptionProvider.talkflowServer.defaultModel)
+                        ? model
+                        : TranscriptionProvider.talkflowServer.defaultModel
+                }
+                settings.setModel(resolvedModel, for: .talkflowServer)
+            }
         }
-        settings.setModel(model, for: .talkflowServer)
+
+        if settings.customDictionary.isEmpty, let remoteDictionary = profile.customDictionary {
+            let cleaned = remoteDictionary
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !cleaned.isEmpty {
+                settings.customDictionary = cleaned
+            }
+        }
+
+        if settings.snippets.isEmpty, let remoteSnippets = profile.snippets {
+            let cleaned = remoteSnippets.compactMap { snippet -> VoiceSnippet? in
+                let trigger = snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+                let expansion = snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trigger.isEmpty, !expansion.isEmpty else { return nil }
+                return VoiceSnippet(id: snippet.id, trigger: trigger, expansion: expansion)
+            }
+            if !cleaned.isEmpty {
+                settings.snippets = cleaned
+            }
+        }
+
+        if settings.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let remoteInstructions = profile.customInstructions?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !remoteInstructions.isEmpty {
+            settings.customInstructions = remoteInstructions
+        }
+    }
+
+    private func scheduleServerProfileSync() {
+        profileSyncTask?.cancel()
+        profileSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.0))
+            guard !Task.isCancelled, let self else { return }
+            await self.pushProfileToServerBestEffort()
+        }
+    }
+
+    private func pushProfileToServerBestEffort() async {
+        guard settings.provider == .talkflowServer,
+              isServerLoggedIn,
+              let token = try? requireServerToken()
+        else { return }
+        let snapshot = settings
+        do {
+            _ = try await client.talkFlowServerAPI.updateProfile(
+                baseURL: snapshot.resolvedTalkflowServerBaseURL,
+                token: token,
+                style: snapshot.style,
+                customDictionary: snapshot.customDictionary,
+                snippets: snapshot.snippets,
+                customInstructions: snapshot.customInstructions
+            )
+        } catch {
+            handleServerSessionError(error)
+        }
     }
 
     private func clearServerSession() {
+        profileSyncTask?.cancel()
+        profileSyncTask = nil
         try? secretStore.deleteSecret(for: TranscriptionProvider.talkflowServer.keychainAccount)
         serverUser = nil
         serverAccountStore.clear()
@@ -2084,6 +2179,14 @@ final class DictationViewModel {
         if settings.provider != .talkflowServer {
             settings.provider = .talkflowServer
             needsSave = true
+        }
+        if !TranscriptionProvider.allowSecondaryModels {
+            for provider in TranscriptionProvider.allCases {
+                if settings.model(for: provider) != provider.defaultModel {
+                    settings.setModel(provider.defaultModel, for: provider)
+                    needsSave = true
+                }
+            }
         }
         if !UserDefaults.standard.bool(forKey: iosAPIKeysPurgedKey) {
             for provider in [TranscriptionProvider.googleAIStudio, .openRouter] {

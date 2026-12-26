@@ -700,7 +700,7 @@ public struct MeetingTranscriptionService: Sendable {
     static func isRetryableError(_ error: Error) -> Bool {
         if let transcriptionError = error as? TranscriptionError {
             switch transcriptionError {
-            case .networkUnavailable, .timeout, .quotaExceeded:
+            case .networkUnavailable, .timeout, .quotaExceeded, .invalidResponse:
                 return true
             case .serverError(let statusCode, _):
                 return statusCode == 429 || (500...599).contains(statusCode)
@@ -933,6 +933,42 @@ public struct MeetingTranscriptionService: Sendable {
             let end_seconds: Double
             let speaker: String
             let text: String
+
+            enum CodingKeys: String, CodingKey {
+                case start_seconds
+                case end_seconds
+                case speaker
+                case text
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                self.start_seconds = try Self.decodeFiniteSeconds(from: container, forKey: .start_seconds)
+                self.end_seconds = try Self.decodeFiniteSeconds(from: container, forKey: .end_seconds)
+                self.speaker = (try? container.decodeIfPresent(String.self, forKey: .speaker)) ?? ""
+                self.text = (try? container.decodeIfPresent(String.self, forKey: .text)) ?? ""
+            }
+
+            private static func decodeFiniteSeconds(
+                from container: KeyedDecodingContainer<CodingKeys>,
+                forKey key: CodingKeys
+            ) throws -> Double {
+                if let number = try? container.decode(Double.self, forKey: key), number.isFinite {
+                    return number
+                }
+                if let rawString = try? container.decode(String.self, forKey: key) {
+                    let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let parsed = Double(trimmed) ?? Double(trimmed.replacingOccurrences(of: ",", with: "."))
+                    if let parsed, parsed.isFinite {
+                        return parsed
+                    }
+                }
+                throw DecodingError.dataCorruptedError(
+                    forKey: key,
+                    in: container,
+                    debugDescription: "Expected finite numeric seconds"
+                )
+            }
         }
         struct WireEnvelope: Decodable {
             let segments: [WireSegment]

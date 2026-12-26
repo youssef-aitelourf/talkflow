@@ -10,6 +10,19 @@ public struct VoiceSnippet: Codable, Equatable, Identifiable, Sendable {
         self.trigger = trigger
         self.expansion = expansion
     }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case trigger
+        case expansion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        self.trigger = try container.decode(String.self, forKey: .trigger)
+        self.expansion = try container.decode(String.self, forKey: .expansion)
+    }
 }
 
 public struct DictationStats: Equatable, Sendable {
