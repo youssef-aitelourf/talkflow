@@ -34,13 +34,31 @@ public struct ServerUserProfile: Codable, Equatable, Sendable {
     public var style: DictationStyle?
     public var model: String?
     public var customDictionary: [String]?
+    public var snippets: [VoiceSnippet]?
     public var customInstructions: String?
     public var updatedAt: String?
+
+    public init(
+        style: DictationStyle? = nil,
+        model: String? = nil,
+        customDictionary: [String]? = nil,
+        snippets: [VoiceSnippet]? = nil,
+        customInstructions: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.style = style
+        self.model = model
+        self.customDictionary = customDictionary
+        self.snippets = snippets
+        self.customInstructions = customInstructions
+        self.updatedAt = updatedAt
+    }
 
     enum CodingKeys: String, CodingKey {
         case style
         case model
         case customDictionary = "custom_dictionary"
+        case snippets
         case customInstructions = "custom_instructions"
         case updatedAt = "updated_at"
     }

@@ -569,6 +569,117 @@ struct TalkFlowServerClientTests {
         #expect(requests[0].url?.path == "/health")
         #expect(requests[0].timeoutInterval == 5)
     }
+
+    @Test("updateProfile sends style, dictionary, snippets (without id), instructions and decodes ServerUserProfile.snippets")
+    func updateProfileFullPayloadAndSnippetsDecoding() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let recorder = RequestRecorder()
+        let responsePayload = """
+        {
+          "style": "professional",
+          "model": "gemini-3.8-flash",
+          "custom_dictionary": ["TalkFlow", "SideStore"],
+          "snippets": [{"trigger": "mon mail", "expansion": "youssef@example.com"}],
+          "custom_instructions": "Toujours tutoyer."
+        }
+        """
+        ServerMockURLProtocol.setHandler { request in
+            recorder.record(request, body: requestBodyData(from: request))
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(responsePayload.utf8))
+        }
+
+        let client = TalkFlowServerClient(session: makeSession())
+        let localID = UUID()
+        let updated = try await client.updateProfile(
+            baseURL: base,
+            token: "tok_profile",
+            style: .professional,
+            model: "gemini-3.8-flash",
+            customDictionary: ["TalkFlow", "SideStore"],
+            snippets: [VoiceSnippet(id: localID, trigger: "mon mail", expansion: "youssef@example.com")],
+            customInstructions: "Toujours tutoyer."
+        )
+
+        #expect(updated.style == .professional)
+        #expect(updated.model == "gemini-3.8-flash")
+        #expect(updated.customDictionary == ["TalkFlow", "SideStore"])
+        #expect(updated.customInstructions == "Toujours tutoyer.")
+        #expect(updated.snippets?.count == 1)
+        #expect(updated.snippets?.first?.trigger == "mon mail")
+        #expect(updated.snippets?.first?.expansion == "youssef@example.com")
+
+        let req = try #require(recorder.requests.first)
+        #expect(req.httpMethod == "PUT")
+        #expect(req.url?.path == "/v1/profile")
+        let sentBody = try #require(recorder.bodies.first)
+        let sentJSON = try #require(JSONSerialization.jsonObject(with: sentBody) as? [String: Any])
+        #expect(sentJSON["style"] as? String == "professional")
+        #expect(sentJSON["model"] as? String == "gemini-3.8-flash")
+        #expect(sentJSON["custom_dictionary"] as? [String] == ["TalkFlow", "SideStore"])
+        #expect(sentJSON["custom_instructions"] as? String == "Toujours tutoyer.")
+        let sentSnippets = try #require(sentJSON["snippets"] as? [[String: Any]])
+        #expect(sentSnippets.count == 1)
+        #expect(sentSnippets[0]["trigger"] as? String == "mon mail")
+        #expect(sentSnippets[0]["expansion"] as? String == "youssef@example.com")
+        #expect(sentSnippets[0]["id"] == nil)
+
+        // Backward-compatible decoding when snippets is absent + VoiceSnippet preserves explicit UUID when present
+        let legacyProfile = try JSONDecoder().decode(ServerUserProfile.self, from: Data(#"{"model":"gemini-3.8-flash"}"#.utf8))
+        #expect(legacyProfile.snippets == nil)
+        let roundTrippedSnippet = try JSONDecoder().decode(
+            VoiceSnippet.self,
+            from: try JSONEncoder().encode(VoiceSnippet(id: localID, trigger: "t", expansion: "e"))
+        )
+        #expect(roundTrippedSnippet.id == localID)
+    }
+
+    @Test("transcribeMeetingChunk caps request timeout at 205s under Caddy read_timeout")
+    func transcribeMeetingChunkCapsTimeoutAt205() async throws {
+        defer { ServerMockURLProtocol.reset() }
+        let recorder = RequestRecorder()
+        ServerMockURLProtocol.setHandler { request in
+            recorder.record(request, body: nil)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let payload = #"{"segments":[{"start_seconds":0.0,"end_seconds":2.0,"speaker":"A","text":"Bonjour"}]}"#
+            return (response, Data(payload.utf8))
+        }
+
+        let chunk = MeetingAudioChunk(
+            data: Data([0x01, 0x02]),
+            audioFormat: "m4a",
+            offsetSeconds: 0,
+            durationSeconds: 10,
+            chunkIndex: 0,
+            totalChunks: 1
+        )
+
+        let highTimeoutClient = TalkFlowServerClient(session: makeSession(), timeoutSeconds: 240)
+        _ = try await highTimeoutClient.transcribeMeetingChunk(
+            baseURL: base,
+            token: "tok",
+            chunk: chunk,
+            participants: [],
+            meetingContext: "",
+            previousContext: "",
+            model: "gemini-3.8-flash"
+        )
+
+        let defaultTimeoutClient = TalkFlowServerClient(session: makeSession(), timeoutSeconds: 90)
+        _ = try await defaultTimeoutClient.transcribeMeetingChunk(
+            baseURL: base,
+            token: "tok",
+            chunk: chunk,
+            participants: [],
+            meetingContext: "",
+            previousContext: "",
+            model: "gemini-3.8-flash"
+        )
+
+        try #require(recorder.requests.count == 2)
+        #expect(recorder.requests[0].timeoutInterval == 205)
+        #expect(recorder.requests[1].timeoutInterval == 180)
+    }
 }
 
 private final class RequestRecorder: @unchecked Sendable {

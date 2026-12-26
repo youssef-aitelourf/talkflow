@@ -189,18 +189,14 @@ struct DictationView: View {
         }
     }
 
-    /// 1-tap model switcher: readable model name, synchronised with the account profile.
+    /// 1-tap model switcher when multiple models are enabled; opens Settings directly in single-model mode.
     @ViewBuilder
     private var modelPill: some View {
-        if viewModel.isServerLoggedIn {
+        if viewModel.isServerLoggedIn && viewModel.availableServerModels.count > 1 {
             Menu {
-                if viewModel.availableServerModels.isEmpty {
-                    Text("Chargement des modèles…")
-                } else {
-                    Picker("Modèle audio", selection: modelSelection) {
-                        ForEach(viewModel.availableServerModels) { model in
-                            Text(model.label).tag(model.id)
-                        }
+                Picker("Modèle audio", selection: modelSelection) {
+                    ForEach(viewModel.availableServerModels) { model in
+                        Text(model.label).tag(model.id)
                     }
                 }
                 Divider()
@@ -222,6 +218,7 @@ struct DictationView: View {
                 modelPillLabel(showsChevron: false)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Modèle audio : \(viewModel.activeModelDisplay)")
         }
     }
 

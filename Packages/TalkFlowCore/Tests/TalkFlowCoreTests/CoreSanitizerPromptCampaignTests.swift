@@ -90,6 +90,12 @@ struct CoreSanitizerPromptCampaignTests {
             TranscriptionClient.extractTranscriptFromJSON("Bonjour {monde}") == "Bonjour {monde}"
         )
         #expect(
+            TranscriptionClient.extractTranscriptStrict("Bonjour {monde}") == ("Bonjour {monde}", true)
+        )
+        #expect(
+            TranscriptionClient.extractTranscriptStrict(#"{"transcript": "non terminé"#).valid == false
+        )
+        #expect(
             TranscriptionClient.extractTranscriptFromJSON(
                 "```json\n```"
             ) == ""
@@ -98,12 +104,16 @@ struct CoreSanitizerPromptCampaignTests {
 
     @Test("All four styles keep the bilingual, orthography and strict JSON contract")
     func allStylePromptInvariants() {
-        let expectedMarkers: [(DictationStyle, String)] = [
-            (.natural, "STYLE: NATURAL FLOW"),
-            (.message, "STYLE: QUICK MESSAGE"),
-            (.professional, "EXECUTIVE-READY WRITTEN PROSE"),
-            (.verbatim, "STYLE: VERBATIM"),
-        ]
+        #expect(!DictationStyle.natural.buildSystemPrompt().contains("Même le téléchargement, je viens de retester"))
+
+        let expectedMarkers: [(DictationStyle, String)] = {
+            [
+                (.natural, "STYLE: NATURAL FLOW"),
+                (.message, "STYLE: QUICK MESSAGE"),
+                (.professional, "EXECUTIVE-READY WRITTEN PROSE"),
+                (.verbatim, "STYLE: VERBATIM"),
+            ]
+        }()
 
         for (style, marker) in expectedMarkers {
             let prompt = style.buildSystemPrompt()

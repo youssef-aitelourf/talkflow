@@ -79,8 +79,13 @@ final class IOSMeetingViewModel {
         self.records = recordStore.load()
         self.availableServerModels = dictationViewModel.availableServerModels
 
-        let active = dictationViewModel.settings.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.selectedModelID = active.isEmpty ? dictationViewModel.settings.provider.defaultModel : active
+        if !TranscriptionProvider.allowSecondaryModels {
+            self.selectedModelID = dictationViewModel.availableServerModels.first?.id
+                ?? dictationViewModel.settings.provider.defaultModel
+        } else {
+            let active = dictationViewModel.settings.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.selectedModelID = active.isEmpty ? dictationViewModel.settings.provider.defaultModel : active
+        }
         dictationViewModel.onClearServerSession = { [weak self] in
             self?.clearForLogout()
         }
@@ -143,9 +148,11 @@ final class IOSMeetingViewModel {
                     costPerMinCents: model.costPerMinCents > 0 ? model.costPerMinCents : nil
                 )
             }
-            let trimmedSelected = selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedSelected.isEmpty && !choices.contains(where: { $0.id == trimmedSelected }) {
-                choices.insert(ModelChoice(id: trimmedSelected, label: trimmedSelected, detail: nil, costPerMinCents: nil), at: 0)
+            if TranscriptionProvider.allowSecondaryModels {
+                let trimmedSelected = selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedSelected.isEmpty && !choices.contains(where: { $0.id == trimmedSelected }) {
+                    choices.insert(ModelChoice(id: trimmedSelected, label: trimmedSelected, detail: nil, costPerMinCents: nil), at: 0)
+                }
             }
             return choices
         }
@@ -202,6 +209,7 @@ final class IOSMeetingViewModel {
                 selectedModelID = active
             }
         }
+        normalizeSelectedModelIfNeeded()
         await loadServerCatalogIfNeeded()
     }
 
@@ -284,6 +292,7 @@ final class IOSMeetingViewModel {
         guard dictationViewModel.isServerLoggedIn, !isLoadingCatalog else { return }
         if !dictationViewModel.availableServerModels.isEmpty {
             availableServerModels = dictationViewModel.availableServerModels
+            normalizeSelectedModelIfNeeded()
             updateCostEstimate()
             return
         }
@@ -296,9 +305,22 @@ final class IOSMeetingViewModel {
                 let active = dictationViewModel.settings.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
                 selectedModelID = active.isEmpty ? response.defaultModelID : active
             }
+            normalizeSelectedModelIfNeeded()
             updateCostEstimate()
         } catch {
             // Keep graceful fallback to activeModel if offline.
+            normalizeSelectedModelIfNeeded()
+        }
+    }
+
+    private func normalizeSelectedModelIfNeeded() {
+        guard !TranscriptionProvider.allowSecondaryModels else { return }
+        if activeProvider == .talkflowServer, !availableServerModels.isEmpty {
+            if !availableServerModels.contains(where: { $0.id == selectedModelID }) {
+                selectedModelID = availableServerModels.first?.id ?? TranscriptionProvider.talkflowServer.defaultModel
+            }
+        } else if selectedModelID != activeProvider.defaultModel {
+            selectedModelID = activeProvider.defaultModel
         }
     }
 

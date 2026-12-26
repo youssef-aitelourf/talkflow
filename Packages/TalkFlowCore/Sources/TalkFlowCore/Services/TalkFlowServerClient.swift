@@ -148,30 +148,69 @@ public struct TalkFlowServerClient: Sendable {
         }
     }
 
-    public func updateProfileModel(
+    public func updateProfile(
         baseURL: String,
         token: String,
-        model: String
+        style: DictationStyle? = nil,
+        model: String? = nil,
+        customDictionary: [String]? = nil,
+        snippets: [VoiceSnippet]? = nil,
+        customInstructions: String? = nil
     ) async throws -> ServerUserProfile {
+        struct SnippetWire: Encodable {
+            let trigger: String
+            let expansion: String
+        }
         struct Body: Encodable {
-            let model: String
+            let style: String?
+            let model: String?
+            let custom_dictionary: [String]?
+            let snippets: [SnippetWire]?
+            let custom_instructions: String?
         }
-        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TranscriptionError.serverError(statusCode: 0, message: "Modèle vide.")
+        let trimmedToken = try requireToken(token)
+        let trimmedModel: String?
+        if let model {
+            let clean = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            trimmedModel = clean.isEmpty ? nil : clean
+        } else {
+            trimmedModel = nil
         }
+        let wireSnippets = snippets?.map { SnippetWire(trigger: $0.trigger, expansion: $0.expansion) }
         let endpoint = try Self.endpointURL(baseURL: baseURL, path: "/v1/profile")
         let data = try await sendJSON(
             url: endpoint,
             method: "PUT",
-            token: token.trimmingCharacters(in: .whitespacesAndNewlines),
-            body: Body(model: trimmed)
+            token: trimmedToken,
+            body: Body(
+                style: style?.rawValue,
+                model: trimmedModel,
+                custom_dictionary: customDictionary,
+                snippets: wireSnippets,
+                custom_instructions: customInstructions
+            )
         )
         do {
             return try JSONDecoder().decode(ServerUserProfile.self, from: data)
         } catch {
             throw TranscriptionError.invalidResponse
         }
+    }
+
+    public func updateProfileModel(
+        baseURL: String,
+        token: String,
+        model: String
+    ) async throws -> ServerUserProfile {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranscriptionError.serverError(statusCode: 0, message: "Modèle vide.")
+        }
+        return try await updateProfile(
+            baseURL: baseURL,
+            token: token,
+            model: trimmed
+        )
     }
 
     public func fetchMe(baseURL: String, token: String) async throws -> ServerMeResponse {
@@ -391,7 +430,7 @@ public struct TalkFlowServerClient: Sendable {
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
-        request.timeoutInterval = max(timeoutSeconds, 240)
+        request.timeoutInterval = min(max(timeoutSeconds, 180), 205)
         request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body

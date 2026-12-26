@@ -120,6 +120,12 @@ public struct TranscriptionClient: Sendable {
             guard !cleaned.isEmpty else {
                 throw TranscriptionError.emptyResponse
             }
+            if Self.looksLikePromptLeak(cleaned) {
+                throw TranscriptionError.serverError(
+                    statusCode: 502,
+                    message: "Réponse invalide du modèle — audio sauvegardé"
+                )
+            }
             return Output(text: cleaned, serverRecordID: serverResult.id, hasAudio: serverResult.hasAudio)
         case .googleAIStudio:
             rawText = try await sendNativeGeminiGenerateContent(
@@ -129,17 +135,20 @@ public struct TranscriptionClient: Sendable {
                 userText: "Transcribe and clean this audio dictation into the JSON transcript field.",
                 audioData: audioData,
                 audioFormat: audioFormat,
-                temperature: 0.15,
+                temperature: 0.0,
                 maxOutputTokens: nil,
                 structuredJSON: true
             )
         case .openRouter:
             let reasoningEffort = Self.defaultReasoningEffort(for: resolvedModel, provider: provider)
+            let responseFormat = Self.supportsOpenRouterJSONResponseFormat(for: resolvedModel)
+                ? ChatResponseFormat(type: "json_object")
+                : nil
             let payload = ChatCompletionRequest(
                 model: resolvedModel,
-                temperature: 0.15,
+                temperature: 0.0,
                 reasoningEffort: reasoningEffort,
-                responseFormat: ChatResponseFormat(type: "json_object"),
+                responseFormat: responseFormat,
                 messages: [
                     .text(role: "system", text: systemPrompt),
                     .multimodal(
@@ -157,10 +166,19 @@ public struct TranscriptionClient: Sendable {
             rawText = try await sendOpenAICompat(payload: payload, provider: provider, apiKey: trimmedKey)
         }
 
-        let extracted = Self.extractTranscriptFromJSON(rawText)
+        let (extracted, isValid) = Self.extractTranscriptStrict(rawText)
+        guard isValid else {
+            throw TranscriptionError.invalidResponse
+        }
         let cleaned = Self.sanitizeOutput(extracted)
         guard !cleaned.isEmpty else {
             throw TranscriptionError.emptyResponse
+        }
+        if Self.looksLikePromptLeak(cleaned) {
+            throw TranscriptionError.serverError(
+                statusCode: 502,
+                message: "Réponse invalide du modèle — audio sauvegardé"
+            )
         }
         return Output(text: cleaned, serverRecordID: nil)
     }
@@ -219,17 +237,104 @@ public struct TranscriptionClient: Sendable {
         provider: TranscriptionProvider
     ) -> String? {
         let lower = model.lowercased()
+        if lower.contains("gemini-3.8") {
+            return "minimal"
+        }
         if lower.contains("gemini-3") || lower.contains("gemini-2.5") {
             return "none"
         }
         return nil
     }
 
-    /// Parses structured JSON output `{"transcript": "..."}`, handling optional markdown fences and safe plain-text fallback.
-    static func extractTranscriptFromJSON(_ rawText: String) -> String {
-        var cleaned = stripInlineThoughtTags(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return "" }
+    static func supportsOpenRouterJSONResponseFormat(for model: String) -> Bool {
+        let lower = model.lowercased()
+        if lower.contains("gpt-audio") || lower.contains("voxtral") {
+            return false
+        }
+        return true
+    }
 
+    private static let transcriptPriorityKeys: [String] = [
+        "transcript", "transcription", "text", "cleaned_text", "output", "result",
+    ]
+
+    private static let excludedSingleDictKeys: Set<String> = [
+        "error", "errors", "status", "code", "language", "lang",
+    ]
+
+    private static func extractTextFromJSONValue(_ value: Any, depth: Int = 0) -> String? {
+        guard depth < 6 else { return nil }
+        if let str = value as? String {
+            return str
+        }
+        if let list = value as? [Any] {
+            if list.isEmpty {
+                return depth > 0 ? "" : nil
+            }
+            var extractedItems: [String] = []
+            var recognizedAny = false
+            for item in list {
+                if let itemStr = item as? String {
+                    recognizedAny = true
+                    if !itemStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        extractedItems.append(itemStr)
+                    }
+                } else if let itemDict = item as? [String: Any],
+                          let sub = extractTextFromJSONValue(itemDict, depth: depth + 1) {
+                    recognizedAny = true
+                    if !sub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        extractedItems.append(sub)
+                    }
+                } else if let itemList = item as? [Any],
+                          let sub = extractTextFromJSONValue(itemList, depth: depth + 1) {
+                    recognizedAny = true
+                    if !sub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        extractedItems.append(sub)
+                    }
+                }
+            }
+            guard recognizedAny else { return nil }
+            if extractedItems.count == 1 {
+                return extractedItems[0]
+            }
+            return extractedItems.joined(separator: "\n")
+        }
+        if let dict = value as? [String: Any] {
+            for key in transcriptPriorityKeys {
+                guard let rawVal = dict[key] else { continue }
+                if let str = rawVal as? String {
+                    return str
+                }
+                if rawVal is NSNull {
+                    return ""
+                }
+                if let arr = rawVal as? [Any],
+                   let sub = extractTextFromJSONValue(arr, depth: depth + 1) {
+                    return sub
+                }
+                if let nested = rawVal as? [String: Any],
+                   let sub = extractTextFromJSONValue(nested, depth: depth + 1) {
+                    return sub
+                }
+            }
+            if dict.count == 1,
+               let (onlyKey, onlyVal) = dict.first,
+               !excludedSingleDictKeys.contains(onlyKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                if let str = onlyVal as? String {
+                    return str
+                }
+                if onlyVal is NSNull {
+                    return ""
+                }
+            }
+            return nil
+        }
+        return nil
+    }
+
+    /// Strictly parses structured JSON output (or clean plain text) and flags malformed/truncated JSON or keyless dicts/arrays.
+    static func extractTranscriptStrict(_ rawText: String) -> (text: String, valid: Bool) {
+        var cleaned = stripInlineThoughtTags(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("```") {
             cleaned = cleaned.replacingOccurrences(
                 of: #"^```(?:json)?\s*"#,
@@ -243,36 +348,58 @@ public struct TranscriptionClient: Sendable {
             )
             cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        guard !cleaned.isEmpty else { return ("", true) }
 
-        func decodeTranscript(from jsonString: String) -> String? {
-            guard let data = jsonString.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data)
-            else {
-                return nil
+        if let data = cleaned.data(using: .utf8) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) {
+                if let extracted = extractTextFromJSONValue(obj) {
+                    return (extracted, true)
+                }
+                return (cleaned, false)
             }
-            if let dict = obj as? [String: Any], let transcript = dict["transcript"] as? String {
-                return transcript
+            if cleaned.hasPrefix("\""),
+               let str = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? String {
+                return (str, true)
             }
-            if let str = obj as? String {
-                return str
-            }
-            return nil
-        }
-
-        if let direct = decodeTranscript(from: cleaned) {
-            return direct
         }
 
         if let start = cleaned.firstIndex(of: "{"),
            let end = cleaned.lastIndex(of: "}"),
            start < end {
             let candidate = String(cleaned[start...end])
-            if let extracted = decodeTranscript(from: candidate) {
-                return extracted
+            if candidate != cleaned,
+               let data = candidate.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data),
+               let extracted = extractTextFromJSONValue(obj) {
+                return (extracted, true)
             }
         }
 
-        return cleaned
+        if let start = cleaned.firstIndex(of: "["),
+           let end = cleaned.lastIndex(of: "]"),
+           start < end {
+            let candidate = String(cleaned[start...end])
+            if candidate != cleaned,
+               let data = candidate.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data),
+               let extracted = extractTextFromJSONValue(obj) {
+                return (extracted, true)
+            }
+        }
+
+        let looksLikeMalformedJSON = cleaned.hasPrefix("{")
+            || cleaned.hasPrefix("[")
+            || (cleaned.contains("\"transcript\"") && cleaned.contains(":"))
+        if looksLikeMalformedJSON {
+            return (cleaned, false)
+        }
+
+        return (cleaned, true)
+    }
+
+    /// Parses structured JSON output `{"transcript": "..."}`, handling optional markdown fences and safe plain-text fallback.
+    static func extractTranscriptFromJSON(_ rawText: String) -> String {
+        extractTranscriptStrict(rawText).text
     }
 
     private struct CompiledReplacement: Sendable {
@@ -337,11 +464,13 @@ public struct TranscriptionClient: Sendable {
         return result
     }
 
-    /// Lite / preview Gemini 3 models reject `thinkingBudget: 0` (HTTP 400) and need `thinkingLevel: "minimal"`.
+    /// Lite / preview / 3.6 Gemini 3 models reject `thinkingBudget: 0` (HTTP 400) and need `thinkingLevel: "minimal"`.
     static func thinkingConfig(for model: String) -> GeminiThinkingConfig? {
         let lower = model.lowercased()
         if lower.contains("gemini-3") {
-            if lower.contains("flash-lite") || lower.contains("gemini-3-flash-preview") {
+            if lower.contains("flash-lite")
+                || lower.contains("gemini-3-flash-preview")
+                || lower.contains("gemini-3.6-flash") {
                 return GeminiThinkingConfig(thinkingLevel: "minimal", includeThoughts: false)
             }
             return GeminiThinkingConfig(thinkingBudget: 0, includeThoughts: false)
@@ -358,6 +487,31 @@ public struct TranscriptionClient: Sendable {
         "structured json format with refined transcript",
         "you are an elite voice dictation editor",
         "return a json object with a single string field",
+        "voice dictation editor",
+        "style: natural flow",
+        "style: quick message",
+        "style: professional",
+        "style: verbatim",
+        "self corrections (highest priority)",
+        "fluid written sentences (critical)",
+        "orthography & typography (strict)",
+        "bilingual fr/en (strict)",
+        "output (strict json)",
+        "executive ready written prose",
+        "additional user instructions:",
+        "moroccan darija (strict)",
+        "transcribe and clean this audio dictation",
+        "turn the spoken audio into clean, ready to send written text",
+        "custom dictionary (exact spelling/casing",
+        "custom dictionary (use exact spelling/casing",
+        "voice snippets (replace",
+        "je viens de retester le téléchargement",
+        "je viens de retester le telechargement",
+        "mardi 19h plutôt lundi",
+        "mardi 19h... plutôt lundi",
+        "mardi 19h… plutôt lundi",
+        "send it to john, actually sarah",
+        "bghit nmchi 3lach",
     ]
 
     /// Detects a model echoing its own system prompt instead of transcribing (seen on near-silent audio).
@@ -397,7 +551,9 @@ public struct TranscriptionClient: Sendable {
         maxOutputTokens: Int?,
         structuredJSON: Bool
     ) async throws -> String {
-        try await sendNativeGeminiGenerateContentWithUsage(
+        // Omit responseSchema for gemini-3.8 dictations (halves latency while responseMimeType enforces JSON).
+        let useSchema = structuredJSON && !model.lowercased().contains("gemini-3.8")
+        return try await sendNativeGeminiGenerateContentWithUsage(
             model: model,
             apiKey: apiKey,
             systemPrompt: systemPrompt,
@@ -406,7 +562,7 @@ public struct TranscriptionClient: Sendable {
             audioFormat: audioFormat,
             temperature: temperature,
             maxOutputTokens: maxOutputTokens,
-            responseSchema: structuredJSON ? .transcriptObject : nil,
+            responseSchema: useSchema ? .transcriptObject : nil,
             responseMimeType: structuredJSON ? "application/json" : nil
         ).text
     }
@@ -522,7 +678,18 @@ public struct TranscriptionClient: Sendable {
             throw TranscriptionError.invalidResponse
         }
 
-        guard let parts = decoded.candidates?.first?.content?.parts else {
+        guard let candidate = decoded.candidates?.first else {
+            throw TranscriptionError.emptyResponse
+        }
+        if let reason = candidate.finishReason?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           !reason.isEmpty,
+           reason != "STOP" {
+            throw TranscriptionError.serverError(
+                statusCode: 502,
+                message: "Réponse incomplète du modèle (\(reason))"
+            )
+        }
+        guard let parts = candidate.content?.parts else {
             throw TranscriptionError.emptyResponse
         }
         let nonThoughtText = parts
@@ -659,12 +826,15 @@ public struct TranscriptionClient: Sendable {
         } else {
             userMessage = .text(role: "user", text: userText)
         }
+        let responseFormat = Self.supportsOpenRouterJSONResponseFormat(for: model)
+            ? ChatResponseFormat(type: "json_object")
+            : nil
         let payload = ChatCompletionRequest(
             model: model,
             temperature: temperature,
             maxTokens: maxTokens,
             reasoningEffort: reasoningEffort,
-            responseFormat: ChatResponseFormat(type: "json_object"),
+            responseFormat: responseFormat,
             messages: [
                 .text(role: "system", text: systemPrompt),
                 userMessage,
@@ -686,30 +856,67 @@ public struct TranscriptionClient: Sendable {
         provider: TranscriptionProvider,
         apiKey: String
     ) async throws -> (text: String, usage: MeetingTokenUsage) {
-        var request = URLRequest(url: provider.endpointURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = timeoutSeconds
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        func send(_ currentPayload: ChatCompletionRequest) async throws -> (Data, HTTPURLResponse) {
+            var request = URLRequest(url: provider.endpointURL)
+            request.httpMethod = "POST"
+            request.timeoutInterval = timeoutSeconds
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-        for (header, value) in provider.extraHeaders {
-            request.setValue(value, forHTTPHeaderField: header)
+            for (header, value) in provider.extraHeaders {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+
+            request.httpBody = try JSONEncoder().encode(currentPayload)
+
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch let urlError as URLError {
+                throw mapURLError(urlError)
+            } catch {
+                throw TranscriptionError.networkUnavailable
+            }
+
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw TranscriptionError.invalidResponse
+            }
+            return (data, httpResponse)
         }
 
-        request.httpBody = try JSONEncoder().encode(payload)
+        var currentPayload = payload
+        var (data, httpResponse) = try await send(currentPayload)
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let urlError as URLError {
-            throw mapURLError(urlError)
-        } catch {
-            throw TranscriptionError.networkUnavailable
-        }
+        for _ in 0..<3 where httpResponse.statusCode == 400 {
+            let errText = (extractAPIErrorMessage(from: data) + " " + (String(data: data, encoding: .utf8) ?? ""))
+                .lowercased()
+            let mentionsResponseFormat = errText.contains("response_format") || errText.contains("response format")
+            let mentionsReasoning = errText.contains("reasoning")
 
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw TranscriptionError.invalidResponse
+            if mentionsResponseFormat, currentPayload.responseFormat != nil {
+                currentPayload = ChatCompletionRequest(
+                    model: currentPayload.model,
+                    temperature: currentPayload.temperature,
+                    maxTokens: currentPayload.maxTokens,
+                    reasoningEffort: currentPayload.reasoningEffort,
+                    responseFormat: nil,
+                    messages: currentPayload.messages
+                )
+            } else if mentionsReasoning, let effort = currentPayload.reasoningEffort {
+                let nextEffort: String? = (effort == "none") ? "minimal" : nil
+                currentPayload = ChatCompletionRequest(
+                    model: currentPayload.model,
+                    temperature: currentPayload.temperature,
+                    maxTokens: currentPayload.maxTokens,
+                    reasoningEffort: nextEffort,
+                    responseFormat: currentPayload.responseFormat,
+                    messages: currentPayload.messages
+                )
+            } else {
+                break
+            }
+            (data, httpResponse) = try await send(currentPayload)
         }
 
         guard (200...299).contains(httpResponse.statusCode) else {
@@ -1152,6 +1359,7 @@ private struct GeminiGenerateContentResponse: Decodable {
         }
 
         let content: Content?
+        let finishReason: String?
     }
 
     struct UsageMetadata: Decodable {

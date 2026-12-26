@@ -750,10 +750,10 @@ private struct MacModelActionButton: View {
         if isBusy {
             ProgressView()
                 .controlSize(.small)
-        } else if models.isEmpty {
+        } else if models.count <= 1 {
             if isProminent {
                 Button {
-                    action(nil)
+                    action(models.first?.id)
                 } label: {
                     Label(title, systemImage: systemImage)
                         .font(.caption.weight(.medium))
@@ -763,7 +763,7 @@ private struct MacModelActionButton: View {
                 .disabled(isDisabled)
             } else {
                 Button {
-                    action(nil)
+                    action(models.first?.id)
                 } label: {
                     Label(title, systemImage: systemImage)
                         .font(.caption.weight(.medium))

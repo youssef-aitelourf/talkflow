@@ -118,6 +118,7 @@ final class MacMeetingViewModel {
         dictationViewModel.onClearServerSession = { [weak self] in
             self?.clearForLogout()
         }
+        normalizeSelectedModelIfNeeded()
     }
 
     func clearForLogout() {
@@ -171,9 +172,11 @@ final class MacMeetingViewModel {
                         costPerMinCents: model.costPerMinCents > 0 ? model.costPerMinCents : nil
                     )
                 }
-                let trimmedSelected = selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedSelected.isEmpty && !choices.contains(where: { $0.id == trimmedSelected }) {
-                    choices.insert(ModelChoice(id: trimmedSelected, label: trimmedSelected, detail: nil, costPerMinCents: nil), at: 0)
+                if TranscriptionProvider.allowSecondaryModels {
+                    let trimmedSelected = selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedSelected.isEmpty && !choices.contains(where: { $0.id == trimmedSelected }) {
+                        choices.insert(ModelChoice(id: trimmedSelected, label: trimmedSelected, detail: nil, costPerMinCents: nil), at: 0)
+                    }
                 }
                 return choices
             }
@@ -324,6 +327,7 @@ final class MacMeetingViewModel {
         guard dictationViewModel.isServerLoggedIn, !isLoadingCatalog else { return }
         if !dictationViewModel.availableServerModels.isEmpty {
             availableServerModels = dictationViewModel.availableServerModels
+            normalizeSelectedModelIfNeeded()
             updateCostEstimate()
             return
         }
@@ -337,9 +341,22 @@ final class MacMeetingViewModel {
                 let active = dictationViewModel.settings.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
                 selectedModelID = active.isEmpty ? response.defaultModelID : active
             }
+            normalizeSelectedModelIfNeeded()
             updateCostEstimate()
         } catch {
             // Keep graceful fallback to activeModel if offline
+            normalizeSelectedModelIfNeeded()
+        }
+    }
+
+    private func normalizeSelectedModelIfNeeded() {
+        guard !TranscriptionProvider.allowSecondaryModels else { return }
+        if selectedProvider == .talkflowServer, !availableServerModels.isEmpty {
+            if !availableServerModels.contains(where: { $0.id == selectedModelID }) {
+                selectedModelID = availableServerModels.first?.id ?? TranscriptionProvider.talkflowServer.defaultModel
+            }
+        } else if selectedModelID != selectedProvider.defaultModel {
+            selectedModelID = selectedProvider.defaultModel
         }
     }
 
@@ -774,6 +791,7 @@ final class MacMeetingViewModel {
             selectedModelID = dictationViewModel.settings.model(for: selectedProvider)
             directAPIKey = dictationViewModel.credential(for: selectedProvider)
         }
+        normalizeSelectedModelIfNeeded()
     }
 
     private func pushMeetingInBackground(_ record: MeetingRecord) {

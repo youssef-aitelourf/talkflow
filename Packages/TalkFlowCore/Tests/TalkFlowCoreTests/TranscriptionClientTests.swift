@@ -96,6 +96,7 @@ struct TranscriptionClientTests {
             let bodyData = try #require(requestBodyData(from: request))
             let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
             #expect(json["model"] as? String == "google/gemini-3.8-flash")
+            #expect(json["temperature"] as? Double == 0.0)
 
             let messages = try #require(json["messages"] as? [[String: Any]])
             #expect(messages.count == 2)
@@ -142,15 +143,15 @@ struct TranscriptionClientTests {
         #expect(result == "On va shipper la feature demain, let's go!")
     }
 
-    @Test("Thinking parts and inline thought tags are stripped and reasoning_effort is none on OpenRouter for Gemini 3.8")
-    func stripsThinkingPartsAndUsesNoneEffort() async throws {
+    @Test("Thinking parts and inline thought tags are stripped and reasoning_effort is minimal on OpenRouter for Gemini 3.8")
+    func stripsThinkingPartsAndUsesMinimalEffortForGemini38() async throws {
         defer { MockURLProtocol.reset() }
 
         let sampleAudio = Data([0x01, 0x02, 0x03, 0x04])
         MockURLProtocol.setHandler { request in
             let bodyData = try #require(requestBodyData(from: request))
             let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
-            #expect(json["reasoning_effort"] as? String == "none")
+            #expect(json["reasoning_effort"] as? String == "minimal")
 
             let responseJSON = """
             {
@@ -188,7 +189,7 @@ struct TranscriptionClientTests {
         #expect(result == "OK, ça marche bien.")
     }
 
-    @Test("Google AI Studio uses native generateContent with Structured JSON Schema, thinkingBudget=0 & filters thought parts")
+    @Test("Google AI Studio uses native generateContent with JSON mode (no schema on 3.8), thinkingBudget=0 & filters thought parts")
     func googleAIStudioRouting() async throws {
         defer { MockURLProtocol.reset() }
 
@@ -202,9 +203,9 @@ struct TranscriptionClientTests {
             let bodyData = try #require(requestBodyData(from: request))
             let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
             let genCfg = try #require(json["generationConfig"] as? [String: Any])
+            #expect(genCfg["temperature"] as? Double == 0.0)
             #expect(genCfg["responseMimeType"] as? String == "application/json")
-            let schema = try #require(genCfg["responseSchema"] as? [String: Any])
-            #expect(schema["required"] as? [String] == ["transcript"])
+            #expect(genCfg["responseSchema"] == nil)
             let thinkCfg = try #require(genCfg["thinkingConfig"] as? [String: Any])
             #expect(thinkCfg["thinkingBudget"] as? Int == 0)
             #expect(thinkCfg["includeThoughts"] as? Bool == false)
@@ -473,9 +474,9 @@ struct TranscriptionClientTests {
         #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.5-flash-lite") == minimal)
         #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.1-flash-lite") == minimal)
         #expect(TranscriptionClient.thinkingConfig(for: "gemini-3-flash-preview") == minimal)
+        #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.6-flash") == minimal)
         #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.8-flash") == budgetZero)
         #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.7-flash") == budgetZero)
-        #expect(TranscriptionClient.thinkingConfig(for: "gemini-3.6-flash") == budgetZero)
         #expect(TranscriptionClient.thinkingConfig(for: "gemini-2.5-flash") == budgetZero)
         #expect(TranscriptionClient.thinkingConfig(for: "gemini-2.5-flash-lite") == budgetZero)
         #expect(TranscriptionClient.thinkingConfig(for: "gemma-3-27b") == nil)
@@ -545,6 +546,241 @@ struct TranscriptionClientTests {
         #expect(TranscriptionClient.sanitizeOutput("Entre 10–15 minutes") == "Entre 10-15 minutes")
         #expect(TranscriptionClient.sanitizeOutput("Pages 3 – 7") == "Pages 3-7")
         #expect(TranscriptionClient.sanitizeOutput("Oui – bien sûr") == "Oui, bien sûr")
+    }
+
+    @Test("extractTranscriptStrict handles priority keys, lists, single-key dicts, plain text braces, and rejects malformed JSON")
+    func extractTranscriptStrictVariants() {
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"transcript":"Bonjour"}"#) == ("Bonjour", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"transcription":"Salut"}"#) == ("Salut", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"cleaned_text":["Ligne 1","Ligne 2"]}"#) == ("Ligne 1\nLigne 2", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"output":{"text":"Imbriqué"}}"#) == ("Imbriqué", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"transcript":null}"#) == ("", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"custom_single":"Unique"}"#) == ("Unique", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"custom_single":null}"#) == ("", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"[{"transcript":"Un"},{"text":"Deux"}]"#) == ("Un\nDeux", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"[{"transcript":"Seul"}]"#) == ("Seul", true))
+        #expect(TranscriptionClient.extractTranscriptStrict(#"["Alpha","Beta"]"#) == ("Alpha\nBeta", true))
+        #expect(TranscriptionClient.extractTranscriptStrict("Bonjour {monde}") == ("Bonjour {monde}", true))
+        #expect(TranscriptionClient.extractTranscriptStrict("Tableau [1, 2] ok") == ("Tableau [1, 2] ok", true))
+
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"transcript": "coupé"#).valid == false)
+        #expect(TranscriptionClient.extractTranscriptStrict("```json\n{\"transcript\": \"coupé").valid == false)
+        #expect(TranscriptionClient.extractTranscriptStrict(#"[{"transcript": "coupé"#).valid == false)
+        #expect(TranscriptionClient.extractTranscriptStrict(#"Voici: "transcript": "cassé"#).valid == false)
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"error": 500, "detail": "bad"}"#).valid == false)
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{"count": 42}"#).valid == false)
+        #expect(TranscriptionClient.extractTranscriptStrict(#"{}"#).valid == false)
+        #expect(TranscriptionClient.extractTranscriptStrict(#"[]"#).valid == false)
+    }
+
+    @Test("transcribeDetailed rejects malformed/truncated JSON with invalidResponse")
+    func transcribeDetailedRejectsTruncatedJSON() async {
+        defer { MockURLProtocol.reset() }
+
+        MockURLProtocol.setHandler { request in
+            let responseJSON = #"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"transcript\":\"Tronqué sans fin"}]}}]}"#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(responseJSON.utf8))
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        await #expect(throws: TranscriptionError.invalidResponse) {
+            _ = try await client.transcribeDetailed(
+                audioData: Data([0x01, 0x02]),
+                provider: .googleAIStudio,
+                model: "gemini-3.8-flash",
+                apiKey: "AIza-test",
+                systemPrompt: "Prompt"
+            )
+        }
+    }
+
+    @Test("Google AI Studio checks candidate finishReason and throws 502 when non-STOP")
+    func googleFinishReasonValidation() async throws {
+        defer { MockURLProtocol.reset() }
+
+        MockURLProtocol.setHandler { request in
+            let payload = #"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"{\"transcript\":\"Partiel\"}"}]}}]}"#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(payload.utf8))
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        await #expect(
+            throws: TranscriptionError.serverError(
+                statusCode: 502,
+                message: "Réponse incomplète du modèle (MAX_TOKENS)"
+            )
+        ) {
+            _ = try await client.transcribe(
+                audioData: Data([0x01, 0x02]),
+                provider: .googleAIStudio,
+                model: "gemini-3.8-flash",
+                apiKey: "AIza-test",
+                systemPrompt: "Prompt"
+            )
+        }
+
+        MockURLProtocol.setHandler { request in
+            let payload = #"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{\"transcript\":\"Complet.\"}"}]}}]}"#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(payload.utf8))
+        }
+        let ok = try await client.transcribe(
+            audioData: Data([0x01, 0x02]),
+            provider: .googleAIStudio,
+            model: "gemini-3.8-flash",
+            apiKey: "AIza-test",
+            systemPrompt: "Prompt"
+        )
+        #expect(ok == "Complet.")
+    }
+
+    @Test("transcribeDetailed catches prompt leaks across providers at Core layer")
+    func transcribeDetailedCatchesPromptLeaks() async {
+        defer { MockURLProtocol.reset() }
+
+        MockURLProtocol.setHandler { request in
+            let payload = #"{"candidates":[{"content":{"parts":[{"text":"{\"transcript\":\"STYLE: NATURAL FLOW - SELF-CORRECTIONS (HIGHEST PRIORITY)\"}"}]}}]}"#
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(payload.utf8))
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        await #expect(
+            throws: TranscriptionError.serverError(
+                statusCode: 502,
+                message: "Réponse invalide du modèle — audio sauvegardé"
+            )
+        ) {
+            _ = try await client.transcribeDetailed(
+                audioData: Data([0x01, 0x02]),
+                provider: .googleAIStudio,
+                model: "gemini-3.8-flash",
+                apiKey: "AIza-test",
+                systemPrompt: "Prompt"
+            )
+        }
+    }
+
+    @Test("OpenRouter skips response_format for gpt-audio and voxtral models and retries 400 on response_format/reasoning")
+    func openRouterAudioModelsAnd400Fallbacks() async throws {
+        defer { MockURLProtocol.reset() }
+
+        // 1. gpt-audio-mini omits response_format upfront
+        let bodies = LockedBodies()
+        MockURLProtocol.setHandler { request in
+            let body = String(decoding: requestBodyData(from: request) ?? Data(), as: UTF8.self)
+            _ = bodies.append(body)
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let payload = #"{"choices":[{"message":{"content":"{\"transcript\":\"Audio direct.\"}"}}]}"#
+            return (resp, Data(payload.utf8))
+        }
+
+        let client = TranscriptionClient(session: makeSession())
+        let out1 = try await client.transcribe(
+            audioData: Data([0x01, 0x02]),
+            provider: .openRouter,
+            model: "openai/gpt-audio-mini",
+            apiKey: "sk-or-test",
+            systemPrompt: "Prompt"
+        )
+        #expect(out1 == "Audio direct.")
+        try #require(bodies.values.count == 1)
+        #expect(!bodies.values[0].contains("response_format"))
+
+        // 2. HTTP 400 mentioning response_format then reasoning_effort steps cleanly to success
+        let retryBodies = LockedBodies()
+        MockURLProtocol.setHandler { request in
+            let body = String(decoding: requestBodyData(from: request) ?? Data(), as: UTF8.self)
+            let attempt = retryBodies.append(body)
+            if attempt == 1 {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(#"{"error":{"message":"response_format json_object is not supported"}}"#.utf8))
+            }
+            if attempt == 2 {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(#"{"error":{"message":"reasoning_effort 'none' is not valid"}}"#.utf8))
+            }
+            if attempt == 3 {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(#"{"error":{"message":"reasoning parameter unsupported"}}"#.utf8))
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"choices":[{"message":{"content":"{\"transcript\":\"Fallback réussi.\"}"}}]}"#.utf8))
+        }
+
+        let out2 = try await client.transcribe(
+            audioData: Data([0x01, 0x02]),
+            provider: .openRouter,
+            model: "google/gemini-3.6-flash",
+            apiKey: "sk-or-test",
+            systemPrompt: "Prompt"
+        )
+        #expect(out2 == "Fallback réussi.")
+        let attempts = retryBodies.values
+        try #require(attempts.count == 4)
+        #expect(attempts[0].contains("response_format"))
+        #expect(attempts[0].contains(#""reasoning_effort":"none""#))
+        #expect(!attempts[1].contains("response_format"))
+        #expect(attempts[1].contains(#""reasoning_effort":"none""#))
+        #expect(attempts[2].contains(#""reasoning_effort":"minimal""#))
+        #expect(!attempts[3].contains("reasoning_effort"))
+    }
+
+    @Test("extractTranscriptStrict rejects single-key error and language metadata JSON objects")
+    func extractTranscriptStrictRejectsMetadataKeys() {
+        for payload in [
+            #"{"error":"bad audio"}"#,
+            #"{"errors":"timeout"}"#,
+            #"{"status":"ok"}"#,
+            #"{"code":"500"}"#,
+            #"{"language":"fr"}"#,
+            #"{"lang":"en"}"#,
+        ] {
+            let result = TranscriptionClient.extractTranscriptStrict(payload)
+            #expect(!result.valid, "Expected invalid for \(payload)")
+        }
+    }
+
+    @Test("TranscriptionProvider locks pickers to Gemini 3.8 Flash by default and re-enables secondary models via flag")
+    func providerSingleModelLockAndReenable() {
+        #expect(TranscriptionProvider.allowSecondaryModels == false)
+        #expect(TranscriptionProvider.talkflowServer.suggestedModels == ["gemini-3.8-flash"])
+        #expect(TranscriptionProvider.googleAIStudio.suggestedModels == ["gemini-3.8-flash"])
+        #expect(TranscriptionProvider.openRouter.suggestedModels == ["google/gemini-3.8-flash"])
+        #expect(TranscriptionProvider.googleAIStudio.allSuggestedModels.count > 1)
+        #expect(TranscriptionProvider.googleAIStudio.modelPickerChoices(savedModel: "gemini-3.6-flash") == ["gemini-3.8-flash"])
+        #expect(TranscriptionProvider.googleAIStudio.modelPickerChoices(savedModel: "custom-model", allowSecondary: true).first == "custom-model")
+
+        let catalog = ServerModelsListResponse(
+            defaultModelID: "gemini-3.8-flash",
+            models: [
+                ServerModel(
+                    id: "gemini-3.8-flash",
+                    label: "Gemini 3.8 Flash",
+                    provider: "gemini",
+                    description: "Défaut",
+                    speed: "moyen",
+                    costPerMinCents: 0.26
+                ),
+            ]
+        )
+
+        let locked = TranscriptionProvider.talkflowServer.normalizedServerModelList(
+            catalog: catalog,
+            savedModel: "gemini-3.6-flash"
+        )
+        #expect(locked.models.map(\.id) == ["gemini-3.8-flash"])
+        #expect(locked.selectedID == "gemini-3.8-flash")
+
+        let unlocked = TranscriptionProvider.talkflowServer.normalizedServerModelList(
+            catalog: catalog,
+            savedModel: "gemini-3.6-flash",
+            allowSecondary: true
+        )
+        #expect(unlocked.models.map(\.id) == ["gemini-3.6-flash", "gemini-3.8-flash"])
+        #expect(unlocked.selectedID == "gemini-3.6-flash")
     }
 }
 
